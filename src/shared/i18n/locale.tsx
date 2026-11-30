@@ -17,8 +17,8 @@ export function getUiLanguage(): UiLanguage {
   return language;
 }
 
-export function applyLanguage(value?: LanguageChoice) {
-  const next: UiLanguage = value?.ui === 'English' ? 'English' : '中文';
+export function applyLanguage(value?: LanguageChoice, fallback: UiLanguage = '中文') {
+  const next = value?.ui === '中文' || value?.ui === 'English' ? value.ui : fallback;
   const summary = value?.summary ?? '跟随界面';
   const nextContent = summary === 'English' || (summary === '跟随界面' && next === 'English');
   if (next === language && nextContent === contentEnglish) return;

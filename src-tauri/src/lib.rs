@@ -5001,14 +5001,24 @@ async fn devify_sync_now(app: AppHandle, scope_confirmation: Option<String>) -> 
 
 static TASK_WAKE:tokio::sync::Notify=tokio::sync::Notify::const_new();
 
+#[derive(Serialize)]
+struct AppSettingsView {
+    #[serde(flatten)]
+    settings: settings::AppSettings,
+    system_ui_language: &'static str,
+}
+
 #[tauri::command]
-fn app_settings_get(app: AppHandle) -> Result<settings::AppSettings, String> {
+fn app_settings_get(app: AppHandle) -> Result<AppSettingsView, String> {
     let mut value = settings::load(&app_data(&app))?;
     // Present the same effective state as the task switch, without silently
     // enabling a legacy profile or mutating it merely by opening settings.
     let enabled = config_runtime::backup_enabled(&value);
     config_runtime::set_backup_enabled(&mut value, enabled);
-    Ok(value)
+    Ok(AppSettingsView {
+        system_ui_language: settings::system_ui_language(),
+        settings: value,
+    })
 }
 
 #[tauri::command]

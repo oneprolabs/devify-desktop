@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { type AppSettings, defaultSettings, mergeSettings } from './settingsModel';
+import { type AppSettings, type AppSettingsView, defaultSettings, mergeSettings } from './settingsModel';
 import { applyLanguage, t, tf, ctf } from '../../shared/i18n/locale';
 import { errorText } from '../../shared/i18n/errorText';
 import { createSettingsSaveQueue, settingsSaveFailure, settingsUserRevision, type SettingsSaveQueue } from '../../shared/state/settingsSaveQueue';
 
 type Option = { label: string; disabled?: boolean; hint?: string };
 
+const FOLLOW_SYSTEM = '跟随系统';
+
 const UI_OPTIONS: Option[] = [
+  { label: FOLLOW_SYSTEM },
   { label: '中文', hint: '界面以简体中文显示' },
   { label: 'English', hint: '界面以英文显示' },
 ];
@@ -47,7 +50,7 @@ export function LanguageSettings() {
     const request = ++loadId.current;
     setLoading(true);
     try {
-      const stored = await invoke<AppSettings>('app_settings_get');
+      const { system_ui_language, ...stored } = await invoke<AppSettingsView>('app_settings_get');
       settingsUserRevision(stored);
       if (!active.current || request !== loadId.current) return;
       const next = createSettingsSaveQueue({
@@ -58,13 +61,13 @@ export function LanguageSettings() {
       queue.current = next;
       unsubscribe.current = next.subscribe(state => {
         if (!active.current) return;
+        applyLanguage(state.draft.language, system_ui_language);
         setSettings(state.draft);
         setBlocked(state.blocked);
         if (state.blocked) setError(settingsSaveFailure(state.error));
       });
       setError('');
       setReady(true);
-      applyLanguage(mergeSettings(stored).language);
     } catch (e) {
       if (active.current && request === loadId.current) setError(tf("无法加载设置：{0}", errorText(e)));
     } finally {
@@ -82,11 +85,9 @@ export function LanguageSettings() {
     queue.current?.enqueue(change);
   }, []);
 
-  const setLanguage = (patch: Partial<AppSettings['language']>) => update(current => {
-    const language = { ...current.language, ...patch };
-    applyLanguage(language);
-    return { ...current, language };
-  });
+  const setLanguage = (patch: Partial<AppSettings['language']>) => update(current => ({
+    ...current, language: { ...current.language, ...patch },
+  }));
 
   if (!ready) return <div className="settings-page settings-refreshed language-settings"><h2>{t("语言")}</h2><p>{loading ? t("正在加载设置…") : t("设置尚未加载，无法安全保存。")}</p>{error && <div className="error" role="alert">{errorText(error)}</div>}{!loading && <button type="button" onClick={() => void load()}>{t("重新加载")}</button>}</div>;
 
@@ -100,7 +101,12 @@ export function LanguageSettings() {
     <section className="settings-group" aria-label={t('界面语言')}>
       <div className="settings-row">
         <div className="settings-row-label"><span>{t('界面语言')}</span><small>{t('菜单、按钮和提示的显示语言。')}</small></div>
-        <Pills label={t("界面语言")} options={UI_OPTIONS} value={settings.language.ui} onChange={ui => setLanguage({ ui })}/>
+        <Pills
+          label={t("界面语言")}
+          options={UI_OPTIONS}
+          value={settings.language.ui ?? FOLLOW_SYSTEM}
+          onChange={ui => setLanguage({ ui: ui === FOLLOW_SYSTEM ? undefined : ui })}
+        />
       </div>
     </section>
     <section className="settings-group" aria-label={t('内容语言')}>

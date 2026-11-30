@@ -274,7 +274,7 @@ pub(crate) async fn summary_config_get(
     Ok(serde_json::json!({
         "config": config,
         "language": settings.language.summary_language(),
-        "ui_language": settings.language.ui,
+        "ui_language": settings.language.ui_language(),
         "instructions": settings.agent.instructions
     }))
 }

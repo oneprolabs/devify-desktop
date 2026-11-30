@@ -97,25 +97,68 @@ pub const ATTACHMENT_LIMIT_BYTES: u64 = 25 * 1024 * 1024;
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct LanguageSettings {
-    pub ui: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui: Option<String>,
     pub summary: String,
     pub ask: String,
 }
 
 impl LanguageSettings {
+    pub fn ui_language(&self) -> &'static str {
+        match self.ui.as_deref() {
+            Some("中文") => "中文",
+            Some("English") => "English",
+            _ => system_ui_language(),
+        }
+    }
+
     pub fn summary_language(&self) -> &str {
         if self.summary == "跟随界面" {
-            &self.ui
+            self.ui_language()
         } else {
             &self.summary
         }
     }
 }
 
+const FALLBACK_UI_LANGUAGE: &str = "中文";
+
+#[cfg(any(target_os = "macos", test))]
+fn preferred_ui_language(preferred: impl IntoIterator<Item = impl AsRef<str>>) -> &'static str {
+    preferred
+        .into_iter()
+        .find_map(|tag| {
+            let language = tag.as_ref().split('-').next()?;
+            if language.eq_ignore_ascii_case("en") {
+                Some("English")
+            } else if language.eq_ignore_ascii_case("zh") {
+                Some("中文")
+            } else {
+                None
+            }
+        })
+        .unwrap_or(FALLBACK_UI_LANGUAGE)
+}
+
+pub(crate) fn system_ui_language() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        static LANGUAGE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        LANGUAGE.get_or_init(|| {
+            let preferred = objc2_foundation::NSLocale::preferredLanguages();
+            preferred_ui_language(preferred.to_vec().into_iter().map(|tag| tag.to_string()))
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        FALLBACK_UI_LANGUAGE
+    }
+}
+
 impl Default for LanguageSettings {
     fn default() -> Self {
         Self {
-            ui: "中文".into(),
+            ui: None,
             summary: "跟随界面".into(),
             ask: "跟随提问".into(),
         }
@@ -980,7 +1023,10 @@ pub fn validate(settings: &AppSettings) -> Result<(), String> {
     if !matches!(backup.attachments.as_str(), "text" | "images" | "all") {
         return Err("附件范围必须是仅文本、文本 + 图片或全部。".into());
     }
-    if !matches!(settings.language.ui.as_str(), "中文" | "English") {
+    if !matches!(
+        settings.language.ui.as_deref(),
+        None | Some("中文" | "English")
+    ) {
         return Err("界面语言必须是中文或 English。".into());
     }
     if !matches!(
@@ -1532,15 +1578,75 @@ mod tests {
     }
 
     #[test]
+    fn startup_language_uses_first_supported_locale_or_chinese_fallback() {
+        assert_eq!(preferred_ui_language(["en-GB"]), "English");
+        assert_eq!(preferred_ui_language(["zh-Hans-CN"]), "中文");
+        assert_eq!(
+            preferred_ui_language(["ja-JP", "en-US", "zh-CN"]),
+            "English"
+        );
+        assert_eq!(preferred_ui_language(["ja-JP", "zh-CN", "en-US"]), "中文");
+        assert_eq!(preferred_ui_language(["ja-JP", "fr-FR"]), "中文");
+        assert_eq!(preferred_ui_language([] as [&str; 0]), "中文");
+    }
+
+    #[test]
+    fn startup_language_is_not_saved_by_unrelated_settings_updates() {
+        let data = tempfile::tempdir().unwrap();
+        let fresh = load(data.path()).unwrap();
+        assert_eq!(fresh.language.ui, None);
+        assert!(serde_json::to_value(&fresh.language)
+            .unwrap()
+            .get("ui")
+            .is_none());
+        update(data.path(), |settings| {
+            settings.sync.enabled = true;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(load(data.path()).unwrap().language.ui, None);
+
+        for choice in ["中文", "English"] {
+            let legacy_path = tempfile::tempdir().unwrap();
+            fs::write(
+                path(legacy_path.path()),
+                serde_json::json!({"language":{"ui":choice}}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                load(legacy_path.path()).unwrap().language.ui_language(),
+                choice
+            );
+            update(legacy_path.path(), |settings| {
+                settings.sync.enabled = true;
+                Ok(())
+            })
+            .unwrap();
+            let reopened = load(legacy_path.path()).unwrap();
+            assert_eq!(reopened.language.ui.as_deref(), Some(choice));
+            assert_eq!(reopened.language.ui_language(), choice);
+
+            update(legacy_path.path(), |settings| {
+                settings.language.ui = None;
+                Ok(())
+            })
+            .unwrap();
+            let reset = load(legacy_path.path()).unwrap();
+            assert_eq!(reset.language.ui, None);
+            assert_eq!(reset.language.ui_language(), system_ui_language());
+        }
+    }
+
+    #[test]
     fn local_summary_language_respects_explicit_and_follow_interface_choices() {
         let mut language = LanguageSettings::default();
-        assert_eq!(language.summary_language(), "中文");
-        language.ui = "English".into();
+        assert_eq!(language.summary_language(), system_ui_language());
+        language.ui = Some("English".into());
         assert_eq!(language.summary_language(), "English");
         for choice in ["中文", "English", "按原文语言"] {
             language.summary = choice.into();
             assert_eq!(language.summary_language(), choice);
-            language.ui = "中文".into();
+            language.ui = Some("中文".into());
             assert_eq!(language.summary_language(), choice);
         }
     }

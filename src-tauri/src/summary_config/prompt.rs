@@ -20,7 +20,7 @@ pub(crate) fn language(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| saved.summary_language());
     let selected = if selected == "跟随界面" {
-        saved.ui.as_str()
+        saved.ui_language()
     } else {
         selected
     }

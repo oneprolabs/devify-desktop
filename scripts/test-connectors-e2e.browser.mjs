@@ -1,5 +1,68 @@
 import assert from 'node:assert/strict';
 
+export async function runStartupLanguageE2E(task, base = 'http://localhost:1420') {
+  const page = task.page('p1');
+  for (const [system, options, lang, button] of [
+    ['English', 'unset-language', 'en', 'Sign in…'],
+    ['中文', 'unset-language', 'zh-CN', '登录…'],
+    ['中文', 'english', 'en', 'Sign in…'],
+    ['English', '', 'zh-CN', '登录…'],
+    ['English', 'unset-language&settings-read-error', 'zh-CN', '登录…'],
+  ]) {
+    await page.goto(`${base}/scripts/connectors-e2e.html?anonymous&startup-language=${encodeURIComponent(system)}&${options}`);
+    await page.waitForFunction(() => !!window.__E2E__?.resumeStartupSettings);
+    assert.equal(await page.evaluate(() => document.querySelector('#root').childElementCount), 0,
+      'the shell must not render before the initial settings read settles');
+    const firstRenderLanguage = await page.evaluate(() => {
+      const rendered = new Promise(resolve => {
+        const observer = new MutationObserver(() => {
+          observer.disconnect();
+          resolve(document.documentElement.lang);
+        });
+        observer.observe(document.querySelector('#root'), { childList: true });
+      });
+      window.__E2E__.resumeStartupSettings();
+      return rendered;
+    });
+    assert.equal(firstRenderLanguage, lang);
+    await page.waitForSelector('.auth-login-gate .auth-gate-primary:not(:disabled)');
+    assert.equal(await page.evaluate(() => document.querySelector('.auth-gate-primary').textContent.trim()), button);
+  }
+
+  // An upgrade can have a Chinese value from an unrelated legacy save.
+  await page.goto(`${base}/scripts/connectors-e2e.html?startup-language=English`);
+  await page.waitForFunction(() => !!window.__E2E__?.resumeStartupSettings);
+  await page.evaluate(() => window.__E2E__.resumeStartupSettings());
+  await page.click('loc=role:button[name="设置"]');
+  await page.click('loc=role:button[name="语言"]');
+  const ui = name => `loc=role:button[name="${name}"]`;
+  await page.waitForSelector('.language-settings .plan-pills button[aria-pressed="true"]');
+  assert.ok(await page.evaluate(() =>
+    [...document.querySelectorAll('.language-settings .plan-pills button')]
+      .some(button => button.textContent.trim() === '跟随系统')),
+  'a saved Chinese preference must be resettable to the system language');
+  await page.click(ui('跟随系统'));
+  await page.waitForFunction(() => document.documentElement.lang === 'en'
+    && window.__E2E__.settings.language.ui === undefined);
+  const interfaceGroup = '.language-settings .plan-pills[aria-label="Interface language"]';
+  assert.equal(await page.evaluate(group =>
+    document.querySelector(`${group} button[aria-pressed="true"]`).textContent.trim(),
+  interfaceGroup), 'Follow system');
+  await page.click('.language-settings [aria-label="Chat summary language"] button:nth-child(2)');
+  await page.waitForFunction(() => window.__E2E__.settings.language.summary === '中文');
+  assert.ok(await page.evaluate(() => window.__E2E__.settings.language.ui === undefined),
+    'changing summary language must not save the inferred interface language');
+  await page.click(`${interfaceGroup} button:text-is("English")`);
+  await page.waitForFunction(() => window.__E2E__.settings.language.ui === 'English');
+  await page.click(`${interfaceGroup} button:text-is("Chinese")`);
+  await page.waitForFunction(() => document.documentElement.lang === 'zh-CN'
+    && window.__E2E__.settings.language.ui === '中文');
+  await page.click(ui('跟随系统'));
+  await page.waitForFunction(() => document.documentElement.lang === 'en'
+    && window.__E2E__.settings.language.ui === undefined);
+  return 'Startup language: first render, persisted preferences and return to system passed';
+}
+
 // Login UI checks use the production gate and isolated IPC, never personal credentials.
 export async function runLoginUiE2E(task, base = 'http://localhost:1420', pageLabel = 'p1') {
   const page = task.page(pageLabel);

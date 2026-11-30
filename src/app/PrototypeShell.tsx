@@ -11,7 +11,7 @@ import { About, UpdatePanel } from '../features/settings/About';
 import { checkForUpdates, useUpdater } from '../features/updates/updater';
 import { HistoryPage } from '../features/chat/summary/History';
 import { DevifySettings, WhitelistSettings } from '../features/settings/Settings';
-import type { AppSettings } from '../features/settings/settingsModel';
+import type { AppSettings, AppSettingsView } from '../features/settings/settingsModel';
 import { BackupSchedule } from '../features/backup/BackupSchedule';
 import { AnalysisSettings } from '../features/analysis/AnalysisSettings';
 import { LanguageSettings } from '../features/settings/LanguageSettings';
@@ -90,12 +90,21 @@ const settingsIcons: Record<SettingsPage, ReactNode> = {
 };
 
 export default function PrototypeShell() {
-  useUiLanguage();
+  const [languageReady, setLanguageReady] = useState(false);
   useEffect(() => {
     let active = true;
-    void invoke<AppSettings>('app_settings_get').then(value => { if (active) applyLanguage(value.language); }).catch(() => {});
+    void invoke<AppSettingsView>('app_settings_get').catch(() => undefined).then(value => {
+      if (!active) return;
+      applyLanguage(value?.language, value?.system_ui_language);
+      setLanguageReady(true);
+    });
     return () => { active = false; };
   }, []);
+  return languageReady ? <Shell /> : null;
+}
+
+function Shell() {
+  useUiLanguage();
   const [section, setSection] = useState<Section>('chat');
   const [feedbackRequest, setFeedbackRequest] = useState<{ category: string; page: string; relatedBatchIds: number[] } | null>(null);
   useEffect(() => {

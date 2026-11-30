@@ -1,4 +1,4 @@
-import { t, tf } from '../../shared/i18n/locale';
+import { t, tf, type UiLanguage } from '../../shared/i18n/locale';
 import type { UploadOwner } from '../tasks/taskCloud';
 
 
@@ -41,7 +41,7 @@ export type AppSettings = {
     /** text = no attachments, images = pictures, all = every attachment up to 25 MB. */
     attachments: 'text' | 'images' | 'all';
   };
-  language: { ui: string; summary: string; ask: string };
+  language: { ui?: string; summary: string; ask: string };
   automation: {
     enabled: boolean;
     daily_summary_enabled: boolean;
@@ -67,6 +67,8 @@ export type AppSettings = {
   };
 };
 
+export type AppSettingsView = AppSettings & { system_ui_language: UiLanguage };
+
 export function defaultSettings(): AppSettings {
   return {
     user_settings_revision: 0,
@@ -76,7 +78,7 @@ export function defaultSettings(): AppSettings {
     devify: { base_url: 'https://aimychats.com/', device_label: 'AIMyChats', device_id: '', platform: '', active_space_id: null, recipient: '', subject: t("微信工作日报") },
     voice: { auto_transcribe: true, upload_transcripts: true },
     sync: { enabled: false, last_run_at: null, last_status: null, last_error: null, last_message_count: 0 },
-    language: { ui: '中文', summary: '跟随界面', ask: '跟随提问' },
+    language: { summary: '跟随界面', ask: '跟随提问' },
     backup: {
       mode: 'interval',
       times: ['18:00'],
