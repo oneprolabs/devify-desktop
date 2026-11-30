@@ -177,8 +177,7 @@ pub(crate) async fn summary_task_enqueue(
         return Err("无效的总结请求标识。".into());
     }
     let messages = body["messages"].as_array().ok_or("缺少总结消息。")?;
-    let all_messages = engine == "local" && crate::summary_config::prompt::is_all_messages(&body);
-    if messages.is_empty() || (!all_messages && messages.len() > 2000) {
+    if messages.is_empty() || (engine == "cloud" && messages.len() > 2000) {
         return Err("请选择 1 至 2000 条文字消息。".into());
     }
     let allowed = if whatsapp::is_account(&account_id) {
@@ -473,11 +472,7 @@ async fn execute_local(app: &AppHandle, data: &Path, job: &mut Job) -> Result<St
         validate_local_owner(data, &job.owner)?;
         let step = match job.batches.as_mut() {
             Some(progress) => progress.next(&snapshot, &job.body)?,
-            None => batches::Step::Final(prompt::local_prompt(
-                &snapshot,
-                &job.body,
-                &prompt::local_input(&job.body)?,
-            )?),
+            None => batches::Step::Final(batches::single_prompt(&snapshot, &job.body)?),
         };
         let (agent, run_root, request) =
             (selected.clone(), root.clone(), step.prompt().to_string());

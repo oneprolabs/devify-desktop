@@ -847,7 +847,39 @@ export async function runSummaryDateUiE2E(task, base = 'http://127.0.0.1:1422', 
   await page.click(generate);
   await page.waitForFunction(()=>document.querySelector('.summary-feedback.error')?.textContent.includes('没有可总结'));
   assert.equal(await page.evaluate(()=>window.__E2E__.calls.filter(call=>call.command==='summary_task_enqueue').length),6);
-  console.log('PASS chat summary dates: configuration recovery, cloud guard, inclusive history, local date ranges and full history, selection, cancellation and duplicate confirmation (synthetic IPC)');
+  const yesterday = await page.evaluate(() => {
+    const state = window.__E2E__;
+    const now = new Date();
+    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime() / 1000;
+    const message = (local_id, time, text) => ({ local_id, time, text, kind: 1, source_shard: 'synthetic' });
+    state.chatMessageOverrides[state.settings.active_account_id] = [
+      message(302, end, 'Today, excluded'),
+      ...Array.from({ length: 300 }, (_, i) => message(301 - i, end - 1, '短消息用于复现昨天分批')),
+      message(1, start, 'First second of yesterday'),
+      message(0, start - 1, 'Earlier, excluded'),
+    ];
+    return { start: new Date(start * 1000).toISOString(), end: new Date((end - 1) * 1000).toISOString() };
+  });
+  await range('昨天');
+  await page.click(generate);
+  await page.waitForSelector('.summary-all-confirm:not(:disabled)');
+  assert.match(await page.evaluate(() => document.querySelector('.summary-feedback [role="status"]').textContent), /301 条文字消息，分 2 批/);
+  assert.equal(await page.evaluate(() => window.__E2E__.calls.filter(call => call.command === 'summary_task_enqueue').length), 6);
+  await range('今天');
+  assert.equal(await page.evaluate(() => document.querySelector('.summary-all-confirm')), null);
+  await range('昨天');
+  await page.click(generate);
+  await page.waitForSelector('.summary-all-confirm:not(:disabled)');
+  await page.click('.summary-all-confirm');
+  await page.waitForSelector('.chat-summary-cta');
+  const bounded = await page.evaluate(() => window.__E2E__.calls.filter(call => call.command === 'summary_task_enqueue').at(-1).args);
+  assert.equal(bounded.engine, 'local');
+  assert.equal(bounded.body.all_messages, undefined);
+  assert.equal(bounded.body.period_start, yesterday.start);
+  assert.equal(bounded.body.period_end, yesterday.end);
+  assert.deepEqual(bounded.body.messages.map(message => message.local_id), Array.from({ length: 301 }, (_, i) => i + 1));
+  console.log('PASS chat summary dates: cloud limits, local date batching, inclusive history, full history, selection, cancellation and duplicate confirmation (synthetic IPC)');
 }
 
 export async function runWechatBackupKeyRecoveryUiE2E(task, base, pageLabel = 'p1') {

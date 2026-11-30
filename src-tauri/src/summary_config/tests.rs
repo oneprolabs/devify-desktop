@@ -139,9 +139,8 @@ fn requests_freeze_scenario_language_instructions_and_original_template() {
     assert_eq!(body["instructions"], "Focus on deadlines");
     config.scenarios[4].template = "Changed later".into();
     config.version = "v8".into();
-    let generated =
-        prompt::local_prompt(&frozen, &body, &prompt::local_input(&body).unwrap()).unwrap();
-    assert!(plan.is_none());
+    let generated = super::batches::single_prompt(&frozen, &body).unwrap();
+    assert_eq!(plan.unwrap().ends, [1]);
     assert!(generated.starts_with("仅据资料"));
     assert!(!generated.contains("Changed later"));
     assert!(
@@ -267,14 +266,12 @@ fn all_messages_uses_the_prompt_budget_for_more_than_400_messages() {
             "is_group": true, "time": time, "text": if i == 400 { "last" } else { "ok" }
         }))
         .collect::<Vec<_>>());
-    assert!(prompt::freeze(&config, &mut body, &settings, "local", true)
-        .unwrap_err()
-        .contains("已超限"));
+    let (_, plan) = prompt::freeze(&config, &mut body, &settings, "local", true).unwrap();
+    assert_eq!(plan.unwrap().ends, [401]);
 
     body["all_messages"] = true.into();
     let (frozen, plan) = prompt::freeze(&config, &mut body, &settings, "local", true).unwrap();
-    let prompt =
-        prompt::local_prompt(&frozen, &body, &prompt::local_input(&body).unwrap()).unwrap();
+    let prompt = super::batches::single_prompt(&frozen, &body).unwrap();
     assert_eq!(plan.unwrap().bytes, prompt.len());
     let material: serde_json::Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
     let rows = material["messages_by_date"][0]["messages"]
@@ -368,6 +365,37 @@ fn all_messages_accepts_multiple_budgeted_batches() {
 }
 
 #[test]
+fn bounded_local_ranges_and_picks_share_batching_and_total_budget() {
+    let config = fixture();
+    let settings = settings::LanguageSettings::default();
+    for mode in ["time", "pick"] {
+        let mut body = input(&config, "summary");
+        body["mode"] = mode.into();
+        let time = body["messages"][0]["time"].as_i64().unwrap();
+        body["messages"] = json!((0..300)
+            .map(|i| json!({
+                "username": "group", "display": "Team", "sender": "Member",
+                "time": time, "text": format!("{i}:{}", "中".repeat(9))
+            }))
+            .collect::<Vec<_>>());
+        let (snapshot, plan) =
+            prompt::freeze(&config, &mut body, &settings, "local", true).unwrap();
+        let plan = plan.unwrap();
+        assert!(plan.ends.len() > 1);
+        assert_eq!(plan.ends.last(), Some(&300));
+        let mut progress = super::batches::Progress::new(plan);
+        let step = progress.next(&snapshot, &body).unwrap();
+        assert!(step.prompt().contains("messages_by_date"));
+        assert!(step.prompt().len() <= snapshot.scenario.budgets.local_cli.max_request_bytes);
+
+        body["messages"][0]["text"] = "x".repeat(4 * 1024 * 1024).into();
+        assert!(prompt::freeze(&config, &mut body, &settings, "local", true)
+            .unwrap_err()
+            .contains("4 MiB"));
+    }
+}
+
+#[test]
 fn each_batch_also_respects_the_character_limit() {
     let mut config = fixture();
     for scenario in &mut config.scenarios {
@@ -375,7 +403,6 @@ fn each_batch_also_respects_the_character_limit() {
     }
     let mut body = input(&config, "summary");
     body["mode"] = "time".into();
-    body["all_messages"] = true.into();
     let time = body["messages"][0]["time"].as_i64().unwrap();
     body["messages"] = json!([
         {"username": "group", "time": time, "text": "a".repeat(20_000)},

@@ -1,6 +1,5 @@
 //! Chat-summary-only prompt assembly. Other Agent callers keep their existing rules.
 use super::*;
-use crate::wechat::query::SummaryInput;
 use chrono::{DateTime, Datelike, Local, Months, TimeDelta};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -10,6 +9,8 @@ pub(crate) struct Frozen {
     pub version: String,
     pub scenario: Scenario,
     pub max_instructions_chars: usize,
+    #[serde(default)]
+    compact_local_history: bool,
 }
 
 pub(crate) fn language(
@@ -101,7 +102,7 @@ pub(crate) fn freeze(
     if messages.is_empty() || names.len() > 8 {
         return Err("请选择文字消息，单次最多总结 8 个聊天。".into());
     }
-    if messages.len() > 2000 && !(engine == "local" && is_all_messages(body)) {
+    if messages.len() > 2000 && engine == "cloud" {
         return Err("单次最多总结 8 个聊天、2000 条文字消息。".into());
     }
     validate_period(
@@ -150,15 +151,13 @@ pub(crate) fn freeze(
         version: config.version.clone(),
         scenario: selected.clone(),
         max_instructions_chars: config.max_instructions_chars,
+        compact_local_history: engine == "local",
     };
     let plan = if engine == "cloud" {
         validate_cloud(&snapshot, body)?;
         None
-    } else if is_all_messages(body) {
-        Some(super::batches::Plan::build(&snapshot, body)?)
     } else {
-        local_prompt(&snapshot, body, &local_input(body)?)?;
-        None
+        Some(super::batches::Plan::build(&snapshot, body)?)
     };
     Ok((snapshot, plan))
 }
@@ -206,34 +205,6 @@ pub(crate) fn validate_cloud(snapshot: &Frozen, body: &Value) -> Result<(), Stri
         return Err("所选内容与我的要求超过单次总结范围，请缩小范围或缩短要求。".into());
     }
     Ok(())
-}
-
-pub(crate) fn local_input(body: &Value) -> Result<SummaryInput, String> {
-    let values = body["messages"].as_array().ok_or("缺少总结消息。")?;
-    let characters = values.iter().try_fold(0usize, |sum, value| {
-        value["text"]
-            .as_str()
-            .map(|s| sum.saturating_add(s.chars().count()))
-            .ok_or("总结消息格式无效。")
-    })?;
-    let sessions = values
-        .iter()
-        .filter_map(|m| m["username"].as_str())
-        .collect::<std::collections::HashSet<_>>()
-        .len();
-    if values.is_empty()
-        || sessions > 8
-        || (!is_all_messages(body) && (values.len() > 400 || characters > 40_000))
-    {
-        return Err("本地工具的单次处理范围已超限，请减少选择后重试。".into());
-    }
-    Ok(SummaryInput {
-        transcript: serde_json::to_string(values).map_err(|_| "总结消息格式无效。")?,
-        sessions,
-        messages: values.len(),
-        characters,
-        truncated: false,
-    })
 }
 
 #[derive(Serialize)]
@@ -291,26 +262,6 @@ fn compact_local_history(messages: &[Value], material: &mut Value) -> Result<(),
     Ok(())
 }
 
-pub(crate) fn local_prompt(
-    snapshot: &Frozen,
-    body: &Value,
-    input: &SummaryInput,
-) -> Result<String, String> {
-    let messages = body["messages"].as_array().ok_or("缺少总结消息。")?;
-    if input.truncated {
-        return Err("本地工具的单次处理范围已超限，请减少选择后重试。".into());
-    }
-    render_local_prompt(
-        snapshot,
-        body,
-        messages,
-        input.characters,
-        input.sessions,
-        "",
-    )?
-    .ok_or_else(|| "所选内容与我的要求超过本地单次总结范围，请减少选择。".into())
-}
-
 pub(super) fn render_local_prompt(
     snapshot: &Frozen,
     body: &Value,
@@ -323,7 +274,7 @@ pub(super) fn render_local_prompt(
     material["statistics"] =
         json!({"sessions": sessions, "messages": messages.len(), "characters": characters});
     let mut format_note = "";
-    if is_all_messages(body) {
+    if snapshot.compact_local_history || is_all_messages(body) {
         compact_local_history(messages, &mut material)?;
         format_note = "messages_by_date 按时间顺序排列。每条消息是 [本地时间, 发言人索引, 会话索引, 原文]。索引从 0 开始，对应 speakers 和 chats。日期和 UTC 偏移由该组给出。\n";
     } else {

@@ -90,6 +90,11 @@ fn messages(body: &Value) -> Result<&[Value], String> {
         .ok_or_else(|| "缺少总结消息。".into())
 }
 
+pub(crate) fn single_prompt(snapshot: &Frozen, body: &Value) -> Result<String, String> {
+    batch_prompt(snapshot, body, messages(body)?, "")?
+        .ok_or_else(|| "所选内容与我的要求超过本地单次总结范围，请减少选择。".into())
+}
+
 fn batch_prompt(
     snapshot: &Frozen,
     body: &Value,
@@ -110,7 +115,7 @@ fn batch_prompt(
 }
 
 fn draft_note(max_bytes: usize) -> String {
-    format!("这是整个历史的一部分。生成用于后续汇总的简明摘要，保留日期、人物、决定、待办及可回查的线索。请控制在约 {} 字以内。\n", max_bytes / 4)
+    format!("这是所选消息的一部分。生成用于后续汇总的简明摘要，保留日期、人物、决定、待办及可回查的线索。请控制在约 {} 字以内。\n", max_bytes / 4)
 }
 
 fn merge_prompt(
