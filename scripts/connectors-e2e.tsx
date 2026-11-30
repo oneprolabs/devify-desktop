@@ -33,7 +33,8 @@ const feedbackDraft = () => ({client_id:'00000000-0000-4000-8000-000000000001',e
 const state = {
  summaryConfig:{schema_version:1,version:'fixture-v7',default_scenario:'three_part',max_instructions_chars:4000,scenarios:[['summary','总结','只概括主要内容、结论与当前结果。'],['action_items','待办','只列行动、负责人、期限及待确认项。'],['timeline','时间线','只按时间顺序整理事情经过。'],['three_part','综合分析','总结、时间线和待办三项都有。'],['custom','自定义','描述希望从聊天记录中得到什么，自定关注点和输出结构。']].map(([id,name,description])=>({id,name,description,requires_instructions:id==='custom',sha256:'fixture-'+id,budgets:{cloud:{unit:'utf8_bytes',max_request_bytes:12000,prompt_bytes:2000,reserved_overhead_bytes:64,max_content_bytes:9936},local_cli:{unit:'utf8_bytes',max_request_bytes:12000,prompt_bytes:1800,reserved_overhead_bytes:2048,max_content_bytes:8152}}}))},summaryConfigError:'',
  runtime:{context:'e2e',revision:1,paused:query.has('backup-disabled'),running:false,pending_config:0,jobs:[] as any[],sources:accounts.map(a=>({account_id:a.id,platform:a.source,setup_complete:true,backup_enabled:true,backup_needs_keys:false,wizard_step:null as 'sessions'|'backup'|null}))},
- settings:{...defaultSettings(),sync:{...defaultSettings().sync,enabled:!query.has('backup-disabled')},user_settings_revision:1,active_account_id:wx,devify:{...defaultSettings().devify,...(query.has('anonymous')?{base_url:query.has('no-server')?'':'https://example.invalid'}:{})},language:{...defaultSettings().language,ui:query.has('english')?'English':'中文'}},
+ settings:{...defaultSettings(),sync:{...defaultSettings().sync,enabled:!query.has('backup-disabled')},user_settings_revision:1,active_account_id:wx,devify:{...defaultSettings().devify,...(query.has('anonymous')?{base_url:query.has('no-server')?'':'https://example.invalid'}:{})},language:{...defaultSettings().language,ui:query.has('unset-language')?undefined:query.has('english')?'English':'中文'}},
+ resumeStartupSettings: null as (() => void) | null,
  calls:[] as Array<{command:string;args:unknown}>, errors:[] as string[], writes:[] as unknown[],
  permission:query.get('permission')!=='denied', keys:query.has('fresh')?0:1,
  capture, failNextSave:false, saveDelay:0, opened:0, whatsappError:'', accounts,
@@ -62,6 +63,8 @@ const state = {
  authStartError:'', authStartPaused:false, authStartResolvers:[] as Array<()=>void>,
  browserOpenPaused:false, browserOpenResolvers:[] as Array<()=>void>, networkMode:'auto',
 };
+const systemUiLanguage = query.get('startup-language') ?? '中文';
+const effectiveUiLanguage = () => state.settings.language.ui ?? systemUiLanguage;
 if (query.has('controlled-chat-poll')) {
  const setInterval = window.setInterval.bind(window), clearInterval = window.clearInterval.bind(window);
  let timer = 0;
@@ -92,7 +95,13 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
   const clone=<T,>(x:T):T=>structuredClone(x);
   switch(command){
    case 'plugin:resources|close':return null;
-   case 'app_settings_get':return clone({...state.settings,sync:{...state.settings.sync,enabled:state.settings.sync.enabled&&!state.runtime.paused}});
+   case 'app_settings_get':{
+    if(query.has('startup-language')&&!state.resumeStartupSettings){
+     await new Promise<void>(resolve=>{state.resumeStartupSettings=resolve;});
+     if(query.has('settings-read-error')) throw Error('simulated settings read failure');
+    }
+    return clone({...state.settings,system_ui_language:systemUiLanguage,sync:{...state.settings.sync,enabled:state.settings.sync.enabled&&!state.runtime.paused}});
+   }
    case 'network_connection_get':return state.networkMode;
    case 'network_connection_set':state.networkMode=args.mode;return state.networkMode;
    case 'devify_spaces':return [{id:'e2e-space',name:'个人空间',kind:'personal',role:'owner'}];
@@ -213,7 +222,7 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
    }
    case 'summary_config_get':{
     if(state.summaryConfigError)throw state.summaryConfigError;
-    return {config:clone(state.summaryConfig),language:state.settings.language.summary==='跟随界面'?state.settings.language.ui:state.settings.language.summary,ui_language:state.settings.language.ui,instructions:state.settings.agent.instructions};
+    return {config:clone(state.summaryConfig),language:state.settings.language.summary==='跟随界面'?effectiveUiLanguage():state.settings.language.summary,ui_language:effectiveUiLanguage(),instructions:state.settings.agent.instructions};
    }
    case 'summary_config_preview_local': {
     const encoder = new TextEncoder();

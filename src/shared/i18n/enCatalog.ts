@@ -718,6 +718,7 @@ export const en: Record<string, string> = {
   "界面暂只提供中文": "English isn't available yet",
   "按原文语言": "Match the chat",
   "界面语言": "Interface language",
+  "跟随系统": "Follow system",
   "简体中文": "Simplified Chinese",
   "界面以简体中文显示": "Menus, buttons, and messages in Simplified Chinese",
   "界面以英文显示": "Menus, buttons, and messages in English",

@@ -126,7 +126,7 @@ fn atomic_cache_keeps_valid_rules_when_replacement_is_invalid_or_interrupted() {
 fn requests_freeze_scenario_language_instructions_and_original_template() {
     let mut config = fixture();
     let settings = settings::LanguageSettings {
-        ui: "中文".into(),
+        ui: Some("中文".into()),
         summary: "English".into(),
         ask: "跟随提问".into(),
     };
