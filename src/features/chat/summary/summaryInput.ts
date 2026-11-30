@@ -91,7 +91,7 @@ export function isSummaryText(message:{kind:number;source_shard?:string;text:str
 }
 type ReadPage = (args: {accountId:string;username:string;limit:number;before?:number;beforeId?:number;beforeShard?:string;strictHistory?:true})=>Promise<RawMessage[]>;
 type HistoryBudget = { bytes: number; maxBytes: number };
-export const ALL_MESSAGES_MAX_HISTORY_BYTES = 4 * 1024 * 1024;
+export const LOCAL_SUMMARY_MAX_HISTORY_BYTES = 4 * 1024 * 1024;
 const LOCAL_SUMMARY_BUDGET_ERROR = '本次聊天记录超过本地任务的 4 MiB 上限，请缩小范围。';
 type MessagePosition = Pick<SummaryMessage,'time'|'local_id'|'source_shard'>;
 export function compareSummaryMessages(a:MessagePosition,b:MessagePosition) {
@@ -99,21 +99,21 @@ export function compareSummaryMessages(a:MessagePosition,b:MessagePosition) {
   return a.time-b.time || (a.local_id??0)-(b.local_id??0) || (left<right?-1:left>right?1:0);
 }
 
-export async function readSummaryRange(read:ReadPage, accountId:string, chat:SummaryChat, since:number|null, until:number|null, current:()=>boolean, allBudget?:HistoryBudget):Promise<SummaryMessage[]> {
+export async function readSummaryRange(read:ReadPage, accountId:string, chat:SummaryChat, since:number|null, until:number|null, current:()=>boolean, localBudget?:HistoryBudget):Promise<SummaryMessage[]> {
   const result: SummaryMessage[] = [];
   let characters=0;
   let previous:RawMessage|undefined;
   // Native `before` excludes that whole second unless an ID is supplied.
   let cursor: {before?:number;beforeId?:number;beforeShard?:string} = until===null?{}:{before:until+1};
   const encoder = new TextEncoder();
-  for (let page = 0; allBudget || page < 20; page++) {
+  for (let page = 0; localBudget || page < 20; page++) {
     if (!current()) throw Error('SUMMARY_SCOPE_CHANGED');
     // Native reads clamp to 100. Asking for 500 makes a full page look like EOF.
     const limit=100;
-    const batch=await read({accountId,username:chat.username,limit,...cursor,...(allBudget?{strictHistory:true as const}:{})});
+    const batch=await read({accountId,username:chat.username,limit,...cursor,...(localBudget?{strictHistory:true as const}:{})});
     if (!current()) throw Error('SUMMARY_SCOPE_CHANGED');
     for (const message of batch) {
-      if (allBudget) {
+      if (localBudget) {
         if (!Number.isSafeInteger(message.time) || !Number.isSafeInteger(message.local_id) || !message.source_shard ||
           (previous && compareSummaryMessages(message,previous)>=0)) throw Error('消息读取未能继续，请重试。');
         previous=message;
@@ -124,9 +124,9 @@ export async function readSummaryRange(read:ReadPage, accountId:string, chat:Sum
           sender: message.sender_name || message.sender || '', time: message.time,
           text: message.text, local_id: message.local_id, source_shard: message.source_shard,
         };
-        if (allBudget) {
-          allBudget.bytes += encoder.encode(JSON.stringify(item)).length + 1;
-          if (allBudget.bytes > allBudget.maxBytes) throw Error(LOCAL_SUMMARY_BUDGET_ERROR);
+        if (localBudget) {
+          localBudget.bytes += encoder.encode(JSON.stringify(item)).length + 1;
+          if (localBudget.bytes > localBudget.maxBytes) throw Error(LOCAL_SUMMARY_BUDGET_ERROR);
         } else {
           characters+=message.text.length;
           if(characters>120000)throw Error('消息内容过多，请缩小时间范围或减少选择。');
@@ -146,7 +146,7 @@ export async function readSummaryRange(read:ReadPage, accountId:string, chat:Sum
 export function validateSummaryMessages(messages:SummaryMessage[], primary:string, engine: 'cloud'|'local', all = false) {
   if (!messages.length) throw Error('这个范围没有可总结的文字消息。');
   if (!all && !messages.some(item=>item.username===primary)) throw Error('请选择当前会话的文字消息。');
-  if (!all && (messages.length>2000 || messages.reduce((sum,item)=>sum+item.text.length,0)>120000)) throw Error('消息内容过多，请缩小时间范围或减少选择。');
+  if (engine==='cloud' && (messages.length>2000 || messages.reduce((sum,item)=>sum+item.text.length,0)>120000)) throw Error('消息内容过多，请缩小时间范围或减少选择。');
   if (new Set(messages.map(item=>item.username)).size>8) throw Error('单次最多总结 8 个聊天。');
   let since = Infinity, until = -Infinity;
   for (const { time } of messages) {
