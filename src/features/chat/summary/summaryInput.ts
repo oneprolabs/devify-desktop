@@ -89,7 +89,16 @@ type RawMessage = {local_id:number;source_shard?:string;time:number;kind:number;
 export function isSummaryText(message:{kind:number;source_shard?:string;text:string}):boolean {
   return Boolean(message.text.trim()) && (message.source_shard==='whatsapp' ? message.kind===0 : (message.kind&0xffff)===1);
 }
-type ReadPage = (args: {accountId:string;username:string;limit:number;before?:number;beforeId?:number;beforeShard?:string;strictHistory?:true})=>Promise<RawMessage[]>;
+type ReadPage = (args: {
+  accountId: string;
+  username: string;
+  limit: number;
+  before?: number;
+  beforeId?: number;
+  beforeShard?: string;
+  since?: number;
+  strictHistory?: true;
+}) => Promise<RawMessage[]>;
 type HistoryBudget = { bytes: number; maxBytes: number };
 export const LOCAL_SUMMARY_MAX_HISTORY_BYTES = 4 * 1024 * 1024;
 const LOCAL_SUMMARY_BUDGET_ERROR = '本次聊天记录超过本地任务的 4 MiB 上限，请缩小范围。';
@@ -110,7 +119,10 @@ export async function readSummaryRange(read:ReadPage, accountId:string, chat:Sum
     if (!current()) throw Error('SUMMARY_SCOPE_CHANGED');
     // Native reads clamp to 100. Asking for 500 makes a full page look like EOF.
     const limit=100;
-    const batch=await read({accountId,username:chat.username,limit,...cursor,...(localBudget?{strictHistory:true as const}:{})});
+    const batch = await read({
+      accountId, username: chat.username, limit, ...cursor,
+      ...(localBudget && { strictHistory: true, since: since ?? undefined }),
+    });
     if (!current()) throw Error('SUMMARY_SCOPE_CHANGED');
     for (const message of batch) {
       if (localBudget) {

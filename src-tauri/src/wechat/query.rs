@@ -1247,6 +1247,7 @@ pub(crate) fn summary_messages(
     username: &str,
     limit: usize,
     before: Option<MessageCursor>,
+    since: Option<i64>,
 ) -> Result<Vec<MessageItem>, String> {
     let me = self_username(cache);
     messages_ordered(
@@ -1254,7 +1255,7 @@ pub(crate) fn summary_messages(
         username,
         limit,
         before,
-        None,
+        since,
         None,
         me.as_deref(),
         false,

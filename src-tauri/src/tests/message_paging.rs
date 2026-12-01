@@ -7,19 +7,20 @@ fn summary_history_preserves_same_second_shards_and_rejects_unreadable_shards() 
     let root = cache_with_messages(username, &[(1, 100)]);
     let dir = root.join("message");
     fs::copy(dir.join("message_0.db"), dir.join("message_1.db")).unwrap();
-    let first = query::summary_messages(&root, username, 1, None).unwrap();
+    let first = query::summary_messages(&root, username, 1, None, None).unwrap();
     assert_eq!(first[0].source_shard, "message_1.db");
     let second = query::summary_messages(
         &root,
         username,
         1,
         Some(query::MessageCursor::from_message(&first[0])),
+        None,
     )
     .unwrap();
     assert_eq!(second[0].source_shard, "message_0.db");
     fs::write(dir.join("message_1.db"), b"not a database").unwrap();
     assert!(query::messages(&root, username, 100, None).is_ok());
-    let result = query::summary_messages(&root, username, 100, None);
+    let result = query::summary_messages(&root, username, 100, None, None);
     let _ = fs::remove_dir_all(&root);
     assert!(
         result.is_err(),
@@ -44,7 +45,7 @@ fn summary_history_reads_full_text_without_display_placeholders() {
         [],
     )
     .unwrap();
-    let rows = query::summary_messages(&root, username, 2, None).unwrap();
+    let rows = query::summary_messages(&root, username, 2, None, None).unwrap();
     assert_eq!(rows[0].text, "");
     assert_eq!(rows[1].text, text);
     conn.execute(
@@ -52,7 +53,17 @@ fn summary_history_reads_full_text_without_display_placeholders() {
         [],
     )
     .unwrap();
-    let result = query::summary_messages(&root, username, 2, None);
+    conn.execute(
+        &format!("UPDATE {table} SET message_content='selected text' WHERE local_id=2"),
+        [],
+    )
+    .unwrap();
+    let bounded = query::summary_messages(&root, username, 2, None, Some(101)).unwrap();
+    assert_eq!(bounded.len(), 1);
+    assert_eq!(bounded[0].time, 101);
+    assert_eq!(bounded[0].text, "selected text");
+    assert!(query::summary_messages(&root, username, 2, None, Some(100)).is_err());
+    let result = query::summary_messages(&root, username, 2, None, None);
     drop(conn);
     let _ = fs::remove_dir_all(&root);
     assert!(result.is_err());

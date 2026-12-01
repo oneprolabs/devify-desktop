@@ -320,6 +320,7 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
     if(state.chatMessagesError)throw state.chatMessagesError;
     if(state.chatMessageOverrides[args.accountId]) {
      const rows=clone(state.chatMessageOverrides[args.accountId])
+       .filter((message:any)=>args.since==null || message.time>=args.since)
        .filter((message:any)=>!args.before||message.time<args.before||(message.time===args.before&&message.local_id<args.beforeId))
        .slice(0,args.limit??50);
      if(args.before&&state.chatOlderPaused)await new Promise<void>(resolve=>state.chatOlderResolvers.push(resolve));

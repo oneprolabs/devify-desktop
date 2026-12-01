@@ -220,6 +220,7 @@ pub(crate) async fn wechat_messages(
     before_shard: Option<String>,
     include_attachments: Option<bool>,
     strict_history: Option<bool>,
+    since: Option<i64>,
 ) -> Result<Vec<whatsapp::DesktopMessage>, String> {
     let strict_history = strict_history.unwrap_or(false);
     let include_attachments = include_attachments.unwrap_or(false) && !strict_history;
@@ -243,7 +244,9 @@ pub(crate) async fn wechat_messages(
         return tauri::async_runtime::spawn_blocking(move || {
             let limit = limit.unwrap_or(100).clamp(1, 100);
             let rows = if strict_history {
-                without_attachments(whatsapp::summary_messages(&data, &username, limit, cursor)?)
+                without_attachments(whatsapp::summary_messages(
+                    &data, &username, limit, cursor, since,
+                )?)
             } else if include_attachments {
                 let authorize = || {
                     let _identity = crate::UPLOAD_IDENTITY_LOCK.blocking_read();
@@ -291,7 +294,7 @@ pub(crate) async fn wechat_messages(
         let limit = limit.unwrap_or(100).clamp(1, 100);
         if strict_history {
             return Ok(without_attachments(query::summary_messages(
-                &cache, &username, limit, cursor,
+                &cache, &username, limit, cursor, since,
             )?));
         }
         if !query::chat_present(&cache, &username)? {
