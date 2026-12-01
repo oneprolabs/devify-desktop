@@ -22,6 +22,7 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::app_message::AppMessage;
 use super::query::{self, RawMessage};
 use super::{image_key, voice};
 
@@ -309,20 +310,6 @@ fn attr(xml: &str, name: &str) -> Option<String> {
         from = start + needle.len();
     }
     None
-}
-
-fn tag_value(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let rest = &xml[start..];
-    let end = rest.find(&close)?;
-    let value = rest[..end].trim();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_string())
-    }
 }
 
 fn num_attr(xml: &str, name: &str) -> Option<i64> {
@@ -679,13 +666,10 @@ pub fn resolve(
                 }
             }
             49 => {
-                let app_type = tag_value(xml, "type").and_then(|value| value.parse::<i64>().ok());
-                if app_type == Some(6) {
-                    let title = tag_value(xml, "title");
+                if let Some(card) = AppMessage::parse(xml).filter(|card| card.kind() == Some(6)) {
+                    let title = card.title();
                     let path = title
-                        .as_deref()
                         .and_then(|name| find_document(account_dir, &month, name));
-                    let total = tag_value(xml, "totallen").and_then(|v| v.parse::<u64>().ok());
                     if path.is_none() {
                         counts.missing += 1;
                     }
@@ -697,13 +681,13 @@ pub fn resolve(
                         source_shard: message.source_shard.clone(),
                         time: message.time,
                         kind: "file".to_string(),
-                        name: title,
+                        name: title.map(str::to_owned),
                         rel_path: path.as_deref().and_then(|p| relative_to(account_dir, p)),
                         size: path
                             .as_ref()
                             .and_then(|p| fs::metadata(p).ok())
                             .map(|m| m.len())
-                            .or(total),
+                            .or_else(|| card.file_size()),
                         exists: path.as_ref().map(|p| p.is_file()).unwrap_or(false),
                         encrypted: false,
                         decoded: false,
@@ -1154,8 +1138,42 @@ mod tests {
     #[test]
     fn app_message_fields_are_extracted() {
         let xml = "<msg><appmsg><title>预算.xlsx</title><type>6</type><totallen>1234</totallen></appmsg></msg>";
-        assert_eq!(tag_value(xml, "title").as_deref(), Some("预算.xlsx"));
-        assert_eq!(tag_value(xml, "type").as_deref(), Some("6"));
+        let card = AppMessage::parse(xml).unwrap();
+        assert_eq!(card.title(), Some("预算.xlsx"));
+        assert_eq!(card.kind(), Some(6));
+        assert_eq!(card.file_size(), Some(1234));
+    }
+
+    #[test]
+    fn app_card_attachments_ignore_quoted_files_and_use_the_outer_filename() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_dir = temp.path().join("msg/file").join(month_of(10));
+        fs::create_dir_all(&file_dir).unwrap();
+        fs::write(file_dir.join("A & B.log"), b"logs").unwrap();
+        let messages = [
+            "<msg><appmsg><refermsg><type>6</type><title>内层.log</title></refermsg><type>57</type></appmsg></msg>",
+            "<msg><appmsg><type>6</type><title>A &amp; B.log</title></appmsg></msg>",
+            "<msg><appmsg><type>6</type><title>缺失.log</title><refermsg><totallen>99</totallen></refermsg><appattach><totallen>42</totallen></appattach></appmsg></msg>",
+        ].into_iter().enumerate().map(|(index, xml)| RawMessage {
+            local_id: index as i64 + 1,
+            server_id: 0,
+            source_shard: String::new(),
+            time: 10,
+            kind: 49,
+            content: xml.into(),
+        }).collect::<Vec<_>>();
+        let report = resolve(temp.path(), "person", &messages, None);
+        assert_eq!(report.counts.files, 2);
+        assert_eq!(report.counts.missing, 1);
+        let available = &report.items[0];
+        assert_eq!(available.local_id, 2);
+        assert_eq!(available.name.as_deref(), Some("A & B.log"));
+        assert!(available.exists && available.rel_path.is_some());
+        assert_eq!(available.size, Some(4));
+        let missing = &report.items[1];
+        assert_eq!(missing.local_id, 3);
+        assert!(!missing.exists && missing.rel_path.is_none());
+        assert_eq!(missing.size, Some(42));
     }
 
     #[test]

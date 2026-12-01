@@ -42,6 +42,7 @@ tauri = { version = "2", features = ["protocol-asset"] }
 axum = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+quick-xml = { version = "0.42", features = ["serialize"] }
 iana-time-zone = "0.1"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc", "block-padding"] }
