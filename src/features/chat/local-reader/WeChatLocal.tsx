@@ -118,6 +118,24 @@ function isPlaceholder(text: string): boolean {
   return text.startsWith('[') && text.endsWith(']');
 }
 
+function weChatFileBody(text: string, attachments: MediaItem[]): string {
+  const summaryLimit = 160;
+  for (const item of attachments) {
+    if (item.kind !== 'file' || !item.name) continue;
+    const title = item.name.replace(/[\n\r\t]/g, ' ');
+    if (text === `[文件] ${title}`) return '';
+    // Rust clips title and description together, even when the title itself fits exactly.
+    const clippedTitle = Array.from(title).slice(0, summaryLimit);
+    if (clippedTitle.length === summaryLimit && text === `[文件] ${clippedTitle.join('')}…`) return '';
+    const prefix = `[文件] ${title}（`;
+    if (text.startsWith(prefix)) {
+      if (text.endsWith('）')) return text.slice(prefix.length, -1);
+      if (text.endsWith('…')) return text.slice(prefix.length);
+    }
+  }
+  return text;
+}
+
 function rangeStart(range: RangeKey): number | undefined {
   const now = new Date();
   if (range === 'all' || range === 'custom') return undefined;
@@ -1812,6 +1830,8 @@ export default function WeChatLocal({
         const imageMessage = !isWhatsApp && base === 3;
         const voiceMessage = !isWhatsApp && base === 34;
         const videoMessage = !isWhatsApp && base === 43;
+        const attachments = isWhatsApp ? [] : mediaFor(message);
+        const body = !isWhatsApp && base === 49 ? weChatFileBody(message.text, attachments) : message.text;
         const hit = !!highlightKeyword && contains(message.text, highlightKeyword);
         const selected = selectedMessages.some(item => messageKey(item.session.username, item.message) === messageKey(active?.username ?? '', message));
         const selectMessage = (extend = false) => toggleMessageSelection(message, extend);
@@ -1903,8 +1923,8 @@ export default function WeChatLocal({
                   <span className="wxv-sender">{message.is_self ? t("我") : (message.sender_name || sender || t("未知成员"))}{onChatState && <time className="wxv-message-time">{message.time > 0 ? new Date(message.time * 1000).toLocaleTimeString(dateLocale(), { hour: '2-digit', minute: '2-digit' }) : '—'}</time>}</span>
                 )}
                 <div className={`wxv-bubble ${imageMessage || videoMessage || whatsappMedia ? 'image-only' : ''} ${voiceMessage ? 'voice-only' : ''} ${placeholder ? 'media' : ''} ${media ? 'media' : ''} ${hit ? 'hit' : ''}`}>
-                  {imageMessage || voiceMessage || videoMessage || whatsappMedia ? null : (
-                    <Highlight text={message.text} keyword={highlightKeyword} />
+                  {imageMessage || voiceMessage || videoMessage || whatsappMedia || !body ? null : (
+                    <Highlight text={body} keyword={highlightKeyword} />
                   )}
                   {whatsappMedia && <WhatsAppAttachment
                     key={`${whatsappMedia.accountId}:${whatsappMedia.username}:${message.local_id}:${message.time}`}
@@ -1918,9 +1938,9 @@ export default function WeChatLocal({
                   {showWhatsAppCaption && (
                     <p className="wxv-attach-text"><Highlight text={whatsappCaption} keyword={highlightKeyword} /></p>
                   )}
-                  {imageMessage && !mediaFor(message).length && <div className="wxv-attach image"><span className="wxv-image-placeholder" role="status">{!mediaScanComplete && <i className="wxv-image-spinner" aria-hidden="true"/>}{mediaScanComplete ? t("图片不可用") : t("正在加载图片…")}</span></div>}
-                  {voiceMessage && !mediaFor(message).length && <span className="wxv-attach-chip" role="status">{!mediaScanComplete && <i className="wxv-image-spinner" aria-hidden="true" />}{mediaScanComplete ? t("语音暂不可用") : t("正在加载语音…")}</span>}
-                  {mediaFor(message).map(item => {
+                  {imageMessage && !attachments.length && <div className="wxv-attach image"><span className="wxv-image-placeholder" role="status">{!mediaScanComplete && <i className="wxv-image-spinner" aria-hidden="true"/>}{mediaScanComplete ? t("图片不可用") : t("正在加载图片…")}</span></div>}
+                  {voiceMessage && !attachments.length && <span className="wxv-attach-chip" role="status">{!mediaScanComplete && <i className="wxv-image-spinner" aria-hidden="true" />}{mediaScanComplete ? t("语音暂不可用") : t("正在加载语音…")}</span>}
+                  {attachments.map(item => {
                     if (item.kind === 'voice') {
                       const text = voiceText[item.server_id_exact];
                       const failure = voiceError[item.server_id_exact];
@@ -1972,7 +1992,7 @@ export default function WeChatLocal({
                       return (
                         <div className="wxv-attach file" key={`${item.local_id}-${item.server_id_exact}`} onClick={event => event.stopPropagation()}>
                           <span className="wxv-attach-chip">
-                            📄 {item.name ?? t("文件")}
+                            📄 <Highlight text={item.name ?? t("文件")} keyword={highlightKeyword} />
                             {item.size ? ` · ${formatSize(item.size)}` : ''}
                             {!item.exists ? t(" · 本地缺失") : ''}
                           </span>

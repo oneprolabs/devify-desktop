@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Local, TimeZone};
 
+use super::app_message::AppMessage;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionItem {
     pub username: String,
@@ -359,6 +361,79 @@ mod tests {
         );
         assert_eq!(sender.as_deref(), Some("wxid_column"));
     }
+
+    #[test]
+    fn app_cards_use_only_outer_fields_and_decode_xml_once() {
+        for (xml, expected) in [
+            (
+                r#"<?xml version="1.0"?><msg><appmsg appid=""><refermsg><type>3</type><title>内层标题</title><des>内层描述</des></refermsg><title>收到 &amp; 谢谢</title><type>57</type></appmsg></msg>"#,
+                "[引用] 收到 & 谢谢",
+            ),
+            (
+                "<msg><appmsg><type>3</type><title>试听</title><des>歌手</des></appmsg></msg>",
+                "[音乐] 试听（歌手）",
+            ),
+            (
+                "<appmsg><type>5</type><title>研发 &amp; 市场 &#x4f60; &amp;lt;</title><des><![CDATA[文档 <v2> &amp;]]></des></appmsg>",
+                "[链接] 研发 & 市场 你 &lt;（文档 <v2> &amp;）",
+            ),
+            (
+                "<msg><appmsg><type>6</type><title>报告 &amp; 日志.log</title><des /></appmsg></msg>",
+                "[文件] 报告 & 日志.log",
+            ),
+            (
+                "<msg><appmsg><recorditem><type>5</type><title>内层标题</title><des>内层描述</des></recorditem><title>合并聊天记录</title><des> </des><type>19</type></appmsg></msg>",
+                "[聊天记录] 合并聊天记录",
+            ),
+            (
+                "<msg><appmsg><refermsg><type>3</type><title>内层标题</title></refermsg><type> </type><title /></appmsg></msg>",
+                "[卡片消息]",
+            ),
+            (
+                "<msg><appmsg><type>5</type><title></title><des>仅描述</des></appmsg></msg>",
+                "[链接] 仅描述",
+            ),
+            (
+                "<msg><appmsg><type>57</type><title>截断</title></msg>",
+                "[卡片消息]",
+            ),
+            (
+                "<msg><appmsg><type>57</type><title>&unknown;</title></appmsg></msg>",
+                "[卡片消息]",
+            ),
+        ] {
+            let (_, text) = prepare_text(49, Some(xml.as_bytes().to_vec()), None, false, None);
+            assert_eq!(text, expected, "{xml}");
+        }
+    }
+
+    #[test]
+    fn app_card_preview_history_and_search_share_the_readable_reply() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path();
+        std::fs::create_dir(cache.join("session")).unwrap();
+        std::fs::create_dir(cache.join("message")).unwrap();
+        let session = Connection::open(cache.join("session/session.db")).unwrap();
+        let reply = "<msg><appmsg><refermsg><type>3</type><des>仅内层</des></refermsg><title>图片收到</title><type>57</type></appmsg></msg>";
+        session.execute_batch("CREATE TABLE SessionTable(username TEXT, last_timestamp INTEGER, last_msg_content TEXT);").unwrap();
+        session.execute("INSERT INTO SessionTable VALUES('person', 20, ?1)", [reply]).unwrap();
+        let conn = Connection::open(cache.join("message/message_0.db")).unwrap();
+        let table = format!("Msg_{}", md5_hex("person"));
+        conn.execute_batch(&format!(
+            "CREATE TABLE {table}(local_id INTEGER, create_time INTEGER, message_content TEXT, local_type INTEGER);"
+        )).unwrap();
+        let sql = format!("INSERT INTO {table} VALUES(?1, ?1, ?2, 49)");
+        conn.execute(&sql, params![20, reply]).unwrap();
+        conn.execute(&sql, params![10, "<msg><appmsg><type>3</type><title>坏卡片</title>"]).unwrap();
+
+        let history = messages(cache, "person", 10, None).unwrap();
+        assert_eq!(history[0].text, "[引用] 图片收到");
+        assert_eq!(history[1].text, "[卡片消息]");
+        assert_eq!(sessions(cache).unwrap()[0].preview.as_deref(), Some(history[0].text.as_str()));
+        let hits = search(cache, "图片收到", false, 10).unwrap().hits;
+        assert_eq!(hits[0].snippets[0].text, history[0].text);
+        assert!(search(cache, "仅内层", false, 10).unwrap().hits.is_empty());
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -685,6 +760,12 @@ fn clean_preview(value: Option<String>) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    let card_text = if is_markup(trimmed) {
+        AppMessage::parse(trimmed).map(|card| app_message_text(&card))
+    } else {
+        None
+    };
+    let trimmed = card_text.as_deref().unwrap_or(trimmed);
     // Guard against binary blobs leaking into the UI.
     if trimmed
         .chars()
@@ -898,12 +979,8 @@ fn upload_message_shards(cache: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(shards)
 }
 
-/// Pull a human-readable summary out of a WeChat app message (`<msg><appmsg>…`).
-///
-/// Links, files, quotes, solitaire and transfers are all stored as XML. Showing the raw
-/// markup makes both the message list and keyword snippets unreadable, so the title and
-/// description are extracted when they exist. When they do not, the raw text is kept.
-fn tag_text(text: &str, tag: &str) -> Option<String> {
+/// Legacy fallback for text messages containing non-card markup.
+fn tag_text<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let start = text.find(&open)? + open.len();
     let rest = &text[start..];
@@ -918,17 +995,12 @@ fn tag_text(text: &str, tag: &str) -> Option<String> {
     if inner.is_empty() {
         None
     } else {
-        Some(inner.to_string())
+        Some(inner)
     }
 }
 
 fn is_markup(text: &str) -> bool {
     text.trim_start().starts_with('<')
-}
-
-/// `<type>` of an app message (`<msg><appmsg><type>5</type>…`).
-fn app_type(text: &str) -> Option<i64> {
-    tag_text(text, "type")?.trim().parse().ok()
 }
 
 /// Human label for an `<appmsg><type>` value.
@@ -952,24 +1024,27 @@ fn app_label(app_type: Option<i64>) -> &'static str {
     }
 }
 
-fn markup_summary(text: &str) -> Option<String> {
-    if !is_markup(text) {
-        return None;
-    }
-    let title = tag_text(text, "title");
-    let des = tag_text(text, "des");
-    let mut summary = match (title, des) {
+fn markup_summary(title: Option<&str>, des: Option<&str>) -> Option<String> {
+    let summary = match (title, des) {
         (Some(title), Some(des)) if des != title => format!("{title}（{des}）"),
-        (Some(title), _) => title,
-        (None, Some(des)) => des,
+        (Some(title), _) => title.to_string(),
+        (None, Some(des)) => des.to_string(),
         (None, None) => return None,
     };
-    summary = summary.replace(['\n', '\r', '\t'], " ");
+    let mut summary = summary.replace(['\n', '\r', '\t'], " ");
     let chars: Vec<char> = summary.chars().collect();
     if chars.len() > 160 {
         summary = chars[..160].iter().collect::<String>() + "…";
     }
     Some(summary)
+}
+
+fn app_message_text(card: &AppMessage) -> String {
+    let label = app_label(card.kind());
+    match markup_summary(card.title(), card.description()) {
+        Some(summary) => format!("{label} {summary}"),
+        None => label.to_string(),
+    }
 }
 
 /// Decompress (when needed) and UTF-8 decode one `message_content` cell.
@@ -1017,7 +1092,8 @@ fn label_text(kind: i64, body: &str) -> String {
             return "[空文本]".to_string();
         }
         if is_markup(body) {
-            return markup_summary(body).unwrap_or_else(|| "[富文本消息]".to_string());
+            return markup_summary(tag_text(body, "title"), tag_text(body, "des"))
+                .unwrap_or_else(|| "[富文本消息]".to_string());
         }
         return body.to_string();
     }
@@ -1045,11 +1121,9 @@ fn label_text(kind: i64, body: &str) -> String {
     // Rich messages carry no display text beyond their XML: use the app type and the
     // title/description when present, never the raw markup.
     if base == 49 {
-        let typed = app_label(app_type(trimmed));
-        return match markup_summary(trimmed) {
-            Some(summary) => format!("{typed} {summary}"),
-            None => typed.to_string(),
-        };
+        return AppMessage::parse(trimmed)
+            .map(|card| app_message_text(&card))
+            .unwrap_or_else(|| app_label(None).to_string());
     }
     label.to_string()
 }

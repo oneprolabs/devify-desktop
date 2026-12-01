@@ -1,3 +1,4 @@
+mod app_message;
 pub mod avatar;
 pub mod capture;
 pub mod crypto;
