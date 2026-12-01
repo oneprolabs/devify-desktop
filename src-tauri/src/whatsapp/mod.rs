@@ -481,8 +481,9 @@ pub(crate) fn summary_messages(
     chat: &str,
     limit: usize,
     before: Option<MessageCursor>,
+    since: Option<i64>,
 ) -> Result<Vec<MessageItem>, String> {
-    summary_messages_from(&*open(app_data)?, chat, limit, before)
+    summary_messages_from(&*open(app_data)?, chat, limit, before, since)
 }
 
 fn summary_messages_from(
@@ -490,8 +491,9 @@ fn summary_messages_from(
     chat: &str,
     limit: usize,
     before: Option<MessageCursor>,
+    since: Option<i64>,
 ) -> Result<Vec<MessageItem>, String> {
-    messages_ordered(conn, chat, limit, before, None, None, false, None, true)
+    messages_ordered(conn, chat, limit, before, since, None, false, None, true)
 }
 
 #[derive(Serialize)]
@@ -1469,17 +1471,28 @@ mod tests {
             [],
         )
         .unwrap();
-        let first = summary_messages_from(&conn, chat, 1, None).unwrap();
+        let first = summary_messages_from(&conn, chat, 1, None, None).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].local_id, 3);
         assert!(first[0].text.is_empty());
-        let rest =
-            summary_messages_from(&conn, chat, 2, Some(MessageCursor::from_message(&first[0])))
-                .unwrap();
+        let rest = summary_messages_from(
+            &conn,
+            chat,
+            2,
+            Some(MessageCursor::from_message(&first[0])),
+            None,
+        )
+        .unwrap();
         assert_eq!(rest[0].time, CORE_DATA_EPOCH + 816590671);
         assert_eq!(
-            summary_messages_from(&conn, chat, 1, Some(MessageCursor::from_message(&rest[0])))
-                .unwrap()[0]
+            summary_messages_from(
+                &conn,
+                chat,
+                1,
+                Some(MessageCursor::from_message(&rest[0])),
+                None,
+            )
+            .unwrap()[0]
                 .local_id,
             1
         );
@@ -1489,7 +1502,11 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(summary_messages_from(&conn, chat, 10, None).is_err());
+        let since = CORE_DATA_EPOCH + 816590671;
+        let bounded = summary_messages_from(&conn, chat, 10, None, Some(since)).unwrap();
+        assert_eq!(bounded.iter().map(|row| row.local_id).collect::<Vec<_>>(), [3, 2]);
+        assert!(summary_messages_from(&conn, chat, 10, None, Some(since - 1)).is_err());
+        assert!(summary_messages_from(&conn, chat, 10, None, None).is_err());
     }
 
     #[test]

@@ -103,6 +103,19 @@ const all = (read, maxBytes = 1024 * 1024) =>
   readSummaryRange(read, 'account', chat, null, null, () => true, { bytes: 0, maxBytes });
 assert.deepEqual((await all(readAll)).slice(-3).map(m=>m.text),['newer shard','older shard','oldest']);
 assert.deepEqual(await all(async()=>[]),[]);
+
+const boundedHistoryCalls = [];
+const boundedHistoryRows = Array.from({ length: 101 }, (_, i) => ({
+  ...messages[0], local_id: 101 - i, time: 1000,
+}));
+const boundedHistory = await readSummaryRange(async args => {
+  boundedHistoryCalls.push(args.since);
+  return boundedHistoryRows
+    .filter(row => args.beforeId === undefined || row.local_id < args.beforeId)
+    .slice(0, args.limit);
+}, 'account', chat, 1000, 1000, () => true, { bytes: 0, maxBytes: 120000 });
+assert.equal(boundedHistory.length, 101);
+assert.deepEqual(boundedHistoryCalls, [1000, 1000], 'Pass the lower bound to every native page');
 await assert.rejects(()=>all(async args=>readAll({...args,before:undefined})),/未能继续/);
 const scan = Array.from({ length: 2501 }, (_, i) => ({
   ...messages[0], local_id: 2501 - i, kind: i < 2100 ? 3 : 1, text: i < 2100 ? '' : '短',
