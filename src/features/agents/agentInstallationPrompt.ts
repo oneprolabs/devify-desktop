@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 
 // Start the clipboard write during the click. WebKit requires this even when the
 // native app must first prepare the text asynchronously.

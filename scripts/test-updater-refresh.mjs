@@ -5,11 +5,13 @@ let next;
 let calls = 0;
 let options;
 const installCalls = [];
+const diagnostics = [];
 let checkUploads;
 let runInstall;
 mock.module('@tauri-apps/api/core', { namedExports: {
   isTauri: () => true,
   invoke: async (command, args) => {
+    if (command === "diagnostic_flow") { diagnostics.push(args); return; }
     installCalls.push([command, args]);
     if (command === 'update_upload_accounts') return checkUploads();
     if (command === 'update_begin_install' || command === 'update_cancel_install') return;
@@ -108,3 +110,7 @@ assert.deepEqual(installCalls.slice(3), [
   ['relaunch'],
 ]);
 console.log('Updater refresh, preparation, blockers, failure and retry checks passed');
+
+assert.ok(diagnostics.some(event => event.command === 'update_check' && event.outcome === 'failure'));
+const install = diagnostics.findLast(event => event.command === 'update_verify_install' && event.outcome === 'success');
+assert.ok(diagnostics.some(event => event.command === 'update_relaunch' && event.id === install.id && event.outcome === 'waiting'));

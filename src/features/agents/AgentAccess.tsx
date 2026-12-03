@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { t, tf } from '../../shared/i18n/locale';
 import { errorText } from '../../shared/i18n/errorText';
 import { WizardActionButton } from '../../shared/ui/WizardActionButton';

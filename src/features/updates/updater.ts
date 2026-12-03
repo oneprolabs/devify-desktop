@@ -1,5 +1,6 @@
 import { t, tf, ctf } from '../../shared/i18n/locale';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { isTauri } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke, startDiagnostic } from '../../shared/api/desktopInvoke';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 import { useSyncExternalStore } from 'react';
@@ -21,6 +22,13 @@ function setSnapshot(next: Snapshot) { snapshot = next; listeners.forEach(listen
  * release JSON from the remote"). Translate the common cases into an actionable
  * sentence instead of showing the raw plugin error.
  */
+function updateFailureReason(error: unknown) {
+  const text = String(error);
+  if (/signature|verification|public key/i.test(text)) return 'verification_failed';
+  if (/timeout|timed? ?out|network|connect|dns|failed to fetch/i.test(text)) return 'network_unavailable';
+  return undefined;
+}
+
 function friendlyUpdateError(error: unknown): string {
   const text = String(error);
   if (/valid release json|404|not found/i.test(text)) {
@@ -42,6 +50,7 @@ export function checkForUpdates(silent = false): Promise<void> {
 }
 
 async function refreshUpdate(silent: boolean) {
+  const diagnostic = startDiagnostic("update_check");
   const generation = ++refreshGeneration;
   const previous = update;
   const previousSnapshot = snapshot;
@@ -56,14 +65,20 @@ async function refreshUpdate(silent: boolean) {
     // Its result is stale and must not replace the download state or close the
     // Update object that the download is using.
     if (generation !== refreshGeneration || updateLockedStatuses.includes(snapshot.status)) {
+      void diagnostic.finish("skipped");
       if (next && next !== update) await next.close().catch(() => {});
       return;
     }
+    void diagnostic.finish(next ? "success" : "empty");
     update = next;
     setSnapshot(next ? { status: 'available', version: next.version, currentVersion: next.currentVersion, notes: next.body } : { status: 'latest' });
     if (previous) await previous.close().catch(() => {});
   } catch (error) {
-    if (generation !== refreshGeneration || updateLockedStatuses.includes(snapshot.status)) return;
+    if (generation !== refreshGeneration || updateLockedStatuses.includes(snapshot.status)) {
+      void diagnostic.finish("skipped");
+      return;
+    }
+    void diagnostic.finish("failure", updateFailureReason(error));
     if (previous) {
       // A transient refresh failure must not discard a valid offer. Keep it
       // actionable and expose the failure only for an explicit check.
@@ -94,6 +109,7 @@ export async function downloadUpdate() {
   const selected = update;
   const base = { version: selected.version, currentVersion: selected.currentVersion, notes: selected.body };
   setSnapshot({ status: 'downloading', ...base, progress: 0 });
+  const diagnostic = startDiagnostic("update_download");
   let received = 0;
   let total: number | undefined;
   try {
@@ -102,8 +118,10 @@ export async function downloadUpdate() {
       if (event.event === 'Progress') received += event.data.chunkLength;
       setSnapshot({ status: 'downloading', ...base, progress: total ? Math.min(100, Math.round(received * 100 / total)) : undefined });
     }, { timeout: 600000 });
+    void diagnostic.finish("success");
     setSnapshot({ status: 'downloaded', ...base, progress: 100 });
   } catch (error) {
+    void diagnostic.finish("failure", updateFailureReason(error));
     setSnapshot({ status: 'available', ...base, error: tf("下载失败：{0}", String(error)) });
   }
 }
@@ -125,11 +143,18 @@ export async function installUpdate(force = false) {
     setSnapshot({ status: 'preparing', ...base });
     try {
       const accounts = await invoke<string[]>('update_upload_accounts');
-      if (accounts.length) { setSnapshot({ status: priorStatus, ...base, blockers: accounts }); return; }
+      if (accounts.length) {
+        const diagnostic = startDiagnostic("update_verify_install");
+        void diagnostic.finish("skipped", "upload_in_progress");
+        setSnapshot({ status: priorStatus, ...base, blockers: accounts });
+        return;
+      }
     } catch {
       // The install command re-checks the gate, so a failed probe is not fatal.
     }
   }
+  const diagnostic = startDiagnostic("update_verify_install");
+  let restart: ReturnType<typeof startDiagnostic> | undefined;
   let locked = false;
   let installed = alreadyInstalled;
   setSnapshot({ status: 'installing', ...base });
@@ -137,8 +162,12 @@ export async function installUpdate(force = false) {
     await invoke('update_begin_install', { force });
     locked = true;
     if (!alreadyInstalled) { await selected.install(); installed = true; }
+    void diagnostic.finish("success");
+    restart = startDiagnostic("update_relaunch", diagnostic.id);
+    await restart.finish("waiting");
     await relaunch();
   } catch (error) {
+    void (restart ?? diagnostic).finish("failure", updateFailureReason(error));
     if (locked) await invoke('update_cancel_install').catch(() => {});
     setSnapshot({ status: installed ? 'installed' : 'downloaded', ...base, error: tf("{0}：{1}", installed ? '重启失败' : '安装失败', String(error)) });
   }

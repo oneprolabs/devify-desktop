@@ -69,10 +69,32 @@ pub fn store_path(app_data_dir: &Path) -> PathBuf {
 }
 
 pub fn load(path: &Path) -> KeyStore {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<KeyStore>(&text).ok())
-        .unwrap_or_default()
+    load_with_status(path).0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LoadStatus {
+    Loaded,
+    Missing,
+    Unreadable,
+    InvalidFormat,
+}
+
+pub(crate) fn load_with_status(path: &Path) -> (KeyStore, LoadStatus) {
+    use std::io::ErrorKind;
+    let status = match fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(store) => return (store, LoadStatus::Loaded),
+            Err(_) => LoadStatus::InvalidFormat,
+        },
+        Err(error) => match error.kind() {
+            ErrorKind::NotFound => LoadStatus::Missing,
+            ErrorKind::InvalidData => LoadStatus::InvalidFormat,
+            _ => LoadStatus::Unreadable,
+        },
+    };
+    (KeyStore::default(), status)
 }
 
 pub fn save(path: &Path, store: &KeyStore) -> Result<(), String> {
@@ -327,6 +349,22 @@ fn dedupe(candidates: Vec<Candidate>) -> Result<Vec<Candidate>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_distinguishes_unavailable_store_from_a_valid_empty_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("keys.json");
+        assert_eq!(load_with_status(&path).1, LoadStatus::Missing);
+        assert_eq!(load_with_status(temp.path()).1, LoadStatus::Unreadable);
+        for bad in [b"not json".as_slice(), b"\xff"] {
+            fs::write(&path, bad).unwrap();
+            let (store, status) = load_with_status(&path);
+            assert_eq!(status, LoadStatus::InvalidFormat);
+            assert!(store.keys.is_empty());
+        }
+        fs::write(&path, br#"{"version":1,"keys":{}}"#).unwrap();
+        assert_eq!(load_with_status(&path).1, LoadStatus::Loaded);
+    }
 
     const HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 

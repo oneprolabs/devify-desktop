@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -24,6 +24,43 @@ pub struct DecryptOutcome {
     pub error: Option<String>,
     pub wal: Option<wal::WalOutcome>,
     pub output: Option<String>,
+    #[serde(skip)]
+    pub(crate) failure: Option<ReadFailure>,
+}
+
+impl DecryptOutcome {
+    pub(crate) fn readable(&self) -> bool {
+        matches!(self.status.as_str(), "ok" | "cached")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub(crate) enum ReadFailure {
+    FileMissing,
+    PermissionDenied,
+    ShortRead,
+    ReadIo,
+    InvalidHeader,
+    KeyMissing,
+    KeyInvalid,
+    PageOneAuth { salt_changed: Option<bool> },
+    SourceChanged,
+    PageAuth,
+    Decrypt,
+    SnapshotIo,
+    Wal,
+}
+
+impl From<ErrorKind> for ReadFailure {
+    fn from(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::NotFound => Self::FileMissing,
+            ErrorKind::PermissionDenied => Self::PermissionDenied,
+            ErrorKind::UnexpectedEof => Self::ShortRead,
+            _ => Self::ReadIo,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -117,7 +154,12 @@ fn remove_if_exists(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-fn failed(account: &str, rel: &str, error: impl Into<String>) -> DecryptOutcome {
+fn failed(
+    account: &str,
+    rel: &str,
+    failure: ReadFailure,
+    error: impl Into<String>,
+) -> DecryptOutcome {
     DecryptOutcome {
         account: account.to_string(),
         rel: rel.to_string(),
@@ -127,6 +169,7 @@ fn failed(account: &str, rel: &str, error: impl Into<String>) -> DecryptOutcome 
         error: Some(error.into()),
         wal: None,
         output: None,
+        failure: Some(failure),
     }
 }
 
@@ -135,8 +178,8 @@ fn validated_key(
     account: &str,
     store: &KeyStore,
 ) -> Result<([u8; crypto::SALT_LEN], [u8; crypto::KEY_LEN]), DecryptOutcome> {
-    let no_key = |message| {
-        let mut outcome = failed(account, &db.rel, message);
+    let no_key = |failure, message| {
+        let mut outcome = failed(account, &db.rel, failure, message);
         outcome.status = "no-key".into();
         outcome
     };
@@ -144,30 +187,52 @@ fn validated_key(
     let mut page = [0; crypto::PAGE_SIZE];
     File::open(&db.path)
         .and_then(|mut source| source.read_exact(&mut page))
-        .map_err(|error| failed(account, &db.rel, format!("无法读取数据库首页：{error}")))?;
-    let salt = crypto::read_salt(&page)
-        .ok_or_else(|| failed(account, &db.rel, "数据库格式已变化，稍后重新读取。"))?;
-    let entry =
-        keys::lookup(store, account, &db.rel).ok_or_else(|| no_key("没有该数据库的密钥。"))?;
+        .map_err(|error| {
+            failed(
+                account,
+                &db.rel,
+                error.kind().into(),
+                format!("无法读取数据库首页：{error}"),
+            )
+        })?;
+    let salt = crypto::read_salt(&page).ok_or_else(|| {
+        failed(
+            account,
+            &db.rel,
+            ReadFailure::InvalidHeader,
+            "数据库格式已变化，稍后重新读取。",
+        )
+    })?;
+    let entry = keys::lookup(store, account, &db.rel)
+        .ok_or_else(|| no_key(ReadFailure::KeyMissing, "没有该数据库的密钥。"))?;
     let enc_key: [u8; crypto::KEY_LEN] = hex::decode(&entry.enc_key)
         .ok()
         .and_then(|key| key.try_into().ok())
-        .ok_or_else(|| no_key("保存的密钥格式无效。"))?;
+        .ok_or_else(|| no_key(ReadFailure::KeyInvalid, "保存的密钥格式无效。"))?;
     if !crypto::verify_key(&page, &enc_key) {
-        return Err(no_key("已保存的密钥未通过数据库首页校验。"));
+        let salt_changed = hex::decode(&entry.salt)
+            .ok()
+            .filter(|saved| saved.len() == salt.len())
+            .map(|saved| saved.as_slice() != salt);
+        return Err(no_key(
+            ReadFailure::PageOneAuth { salt_changed },
+            "已保存的密钥未通过数据库首页校验。",
+        ));
     }
     Ok((salt, enc_key))
 }
 
 /// Copy a plaintext database together with its WAL so SQLite can see the latest committed state.
-fn copy_plaintext(db: &DbFile, out: &Path) -> Result<u64, String> {
-    let size = fs::copy(&db.path, out).map_err(|e| format!("复制明文数据库失败：{e}"))?;
+fn copy_plaintext(db: &DbFile, out: &Path) -> Result<u64, (ReadFailure, String)> {
+    let size = fs::copy(&db.path, out)
+        .map_err(|e| (ReadFailure::SnapshotIo, format!("复制明文数据库失败：{e}")))?;
     let src_wal = sidecar(Path::new(&db.path), "-wal");
     let out_wal = sidecar(out, "-wal");
     let src_shm = sidecar(Path::new(&db.path), "-shm");
     let out_shm = sidecar(out, "-shm");
     if src_wal.exists() {
-        fs::copy(&src_wal, &out_wal).map_err(|e| format!("复制 WAL 失败：{e}"))?;
+        fs::copy(&src_wal, &out_wal)
+            .map_err(|e| (ReadFailure::Wal, format!("复制 WAL 失败：{e}")))?;
     } else {
         remove_if_exists(&out_wal);
     }
@@ -187,23 +252,28 @@ fn decrypt_file(
     expected_pages: u64,
     replay_wal: bool,
 ) -> DecryptOutcome {
-    let account = String::new();
+    let fail = |reason, error: String| failed("", &db.rel, reason, error);
     let mut pages: u64 = 0;
 
     let mac_key = match crypto::derive_mac_key(enc_key, salt) {
         Ok(mac) => mac,
-        Err(error) => return failed(&account, &db.rel, error),
+        Err(error) => return fail(ReadFailure::Decrypt, error),
     };
 
     let source = match File::open(&db.path) {
         Ok(file) => file,
-        Err(error) => return failed(&account, &db.rel, format!("无法读取数据库：{error}")),
+        Err(error) => return fail(error.kind().into(), format!("无法读取数据库：{error}")),
     };
     let mut reader = BufReader::new(source);
     let tmp = out.with_extension("db.part");
     let sink = match File::create(&tmp) {
         Ok(file) => file,
-        Err(error) => return failed(&account, &db.rel, format!("无法创建临时文件：{error}")),
+        Err(error) => {
+            return fail(
+                ReadFailure::SnapshotIo,
+                format!("无法创建临时文件：{error}"),
+            )
+        }
     };
     let mut writer = BufWriter::new(sink);
 
@@ -220,23 +290,31 @@ fn decrypt_file(
             Ok(0) if pages >= expected_pages => break,
             Ok(0) => {
                 remove_if_exists(&tmp);
-                return failed(&account, &db.rel, "读取期间数据库缩短，稍后重新读取。");
+                return fail(
+                    ReadFailure::ShortRead,
+                    "读取期间数据库缩短，稍后重新读取。".into(),
+                );
             }
             Ok(_) => {}
             Err(error) => {
                 remove_if_exists(&tmp);
-                return failed(&account, &db.rel, format!("读取第 {pgno} 页失败：{error}"));
+                return fail(
+                    error.kind().into(),
+                    format!("读取第 {pgno} 页失败：{error}"),
+                );
             }
         }
         if pgno == 1 && !page.starts_with(salt) {
             remove_if_exists(&tmp);
-            return failed(&account, &db.rel, "数据库首页已变化，稍后重新读取。");
+            return fail(
+                ReadFailure::SourceChanged,
+                "数据库首页已变化，稍后重新读取。".into(),
+            );
         }
         if !crypto::verify_page(&page, &mac_key, pgno) {
             remove_if_exists(&tmp);
-            let mut outcome = failed(
-                &account,
-                &db.rel,
+            let mut outcome = fail(
+                ReadFailure::PageAuth,
                 format!("第 {pgno} 页 HMAC 校验失败：密钥与该数据库不匹配，或读取时文件正在被写入。"),
             );
             outcome.failed_page = Some(pgno as u64);
@@ -246,12 +324,15 @@ fn decrypt_file(
             Ok(plain) => {
                 if let Err(error) = writer.write_all(&plain) {
                     remove_if_exists(&tmp);
-                    return failed(&account, &db.rel, format!("写入解密数据失败：{error}"));
+                    return fail(
+                        ReadFailure::SnapshotIo,
+                        format!("写入解密数据失败：{error}"),
+                    );
                 }
             }
             Err(error) => {
                 remove_if_exists(&tmp);
-                return failed(&account, &db.rel, error);
+                return fail(ReadFailure::Decrypt, error);
             }
         }
         pages = pgno as u64;
@@ -260,7 +341,10 @@ fn decrypt_file(
 
     if let Err(error) = writer.flush() {
         remove_if_exists(&tmp);
-        return failed(&account, &db.rel, format!("刷新解密数据失败：{error}"));
+        return fail(
+            ReadFailure::SnapshotIo,
+            format!("刷新解密数据失败：{error}"),
+        );
     }
     drop(writer);
 
@@ -269,7 +353,10 @@ fn decrypt_file(
     if let Err(error) = fs::copy(&tmp, &base_part) {
         remove_if_exists(&tmp);
         remove_if_exists(&base_part);
-        return failed(&account, &db.rel, format!("保存解密基线失败：{error}"));
+        return fail(
+            ReadFailure::SnapshotIo,
+            format!("保存解密基线失败：{error}"),
+        );
     }
 
     let wal_outcome = if replay_wal {
@@ -278,7 +365,7 @@ fn decrypt_file(
             Err(error) => {
                 remove_if_exists(&tmp);
                 remove_if_exists(&base_part);
-                return failed(&account, &db.rel, error);
+                return fail(ReadFailure::Wal, error);
             }
         }
     } else {
@@ -288,18 +375,24 @@ fn decrypt_file(
     if let Err(error) = fs::rename(&base_part, &base) {
         remove_if_exists(&tmp);
         remove_if_exists(&base_part);
-        return failed(&account, &db.rel, format!("保存解密基线失败：{error}"));
+        return fail(
+            ReadFailure::SnapshotIo,
+            format!("保存解密基线失败：{error}"),
+        );
     }
 
     if let Err(error) = fs::rename(&tmp, out) {
         remove_if_exists(&tmp);
-        return failed(&account, &db.rel, format!("替换解密文件失败：{error}"));
+        return fail(
+            ReadFailure::SnapshotIo,
+            format!("替换解密文件失败：{error}"),
+        );
     }
     remove_if_exists(&sidecar(out, "-wal"));
     remove_if_exists(&sidecar(out, "-shm"));
 
     DecryptOutcome {
-        account,
+        account: String::new(),
         rel: db.rel.clone(),
         status: "ok".into(),
         pages,
@@ -307,6 +400,7 @@ fn decrypt_file(
         error: None,
         wal: wal_outcome,
         output: Some(out.to_string_lossy().to_string()),
+        failure: None,
     }
 }
 
@@ -325,13 +419,21 @@ fn refresh_wal(
     salt: &[u8],
     enc_key: &[u8],
     base: &Path,
-) -> Result<wal::WalOutcome, String> {
-    let mac_key = crypto::derive_mac_key(enc_key, salt)?;
+) -> Result<wal::WalOutcome, (ReadFailure, String)> {
+    let mac_key =
+        crypto::derive_mac_key(enc_key, salt).map_err(|error| (ReadFailure::Decrypt, error))?;
     let tmp = out.with_extension("db.refresh.part");
     let result = (|| {
-        fs::copy(base, &tmp).map_err(|e| format!("复制解密基线失败：{e}"))?;
-        let outcome = replay_snapshot_wal(db, &tmp, enc_key, &mac_key)?;
-        fs::rename(&tmp, out).map_err(|e| format!("替换增量解密文件失败：{e}"))?;
+        fs::copy(base, &tmp)
+            .map_err(|e| (ReadFailure::SnapshotIo, format!("复制解密基线失败：{e}")))?;
+        let outcome = replay_snapshot_wal(db, &tmp, enc_key, &mac_key)
+            .map_err(|error| (ReadFailure::Wal, error))?;
+        fs::rename(&tmp, out).map_err(|e| {
+            (
+                ReadFailure::SnapshotIo,
+                format!("替换增量解密文件失败：{e}"),
+            )
+        })?;
         Ok(outcome)
     })();
     if result.is_err() {
@@ -407,7 +509,10 @@ pub fn decrypt_account(
         if let Some(parent) = out.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let (src_size, src_mtime) = file_signature(Path::new(&db.path));
+        let src = Path::new(&db.path);
+        let source_size = fs::metadata(src).map(|m| m.len());
+        let src_size = source_size.as_ref().copied().unwrap_or(0);
+        let src_mtime = mtime_nanos(src);
         let (wal_size, wal_mtime) = file_signature(&wal_path(&db.path));
         let replay_wal = apply_wal && db.encrypted && wal_size > 0;
         if src_size < crypto::PAGE_SIZE as u64
@@ -416,6 +521,9 @@ pub fn decrypt_account(
             outcomes.push(failed(
                 &account.id,
                 &db.rel,
+                source_size
+                    .err()
+                    .map_or(ReadFailure::ShortRead, |e| e.kind().into()),
                 "数据库无法读取或包含不完整的页面，稍后重新读取。",
             ));
             continue;
@@ -455,6 +563,7 @@ pub fn decrypt_account(
                     error: None,
                     wal: None,
                     output: Some(out.to_string_lossy().to_string()),
+                    failure: None,
                 });
                 continue;
             }
@@ -490,11 +599,12 @@ pub fn decrypt_account(
                             error: None,
                             wal: Some(wal),
                             output: Some(out.to_string_lossy().to_string()),
+                            failure: None,
                         });
                         continue;
                     }
-                    Err(error) => {
-                        outcomes.push(failed(&account.id, &db.rel, error));
+                    Err((failure, error)) => {
+                        outcomes.push(failed(&account.id, &db.rel, failure, error));
                         continue;
                     }
                 }
@@ -525,9 +635,12 @@ pub fn decrypt_account(
                         error: None,
                         wal: None,
                         output: Some(out.to_string_lossy().to_string()),
+                        failure: None,
                     });
                 }
-                Err(error) => outcomes.push(failed(&account.id, &db.rel, error)),
+                Err((failure, error)) => {
+                    outcomes.push(failed(&account.id, &db.rel, failure, error))
+                }
             }
             continue;
         };
@@ -654,6 +767,32 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_distinguishes_short_reads_missing_and_malformed_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("fixture.db");
+        let mut database = db(true);
+        database.path = path.to_string_lossy().into();
+        let mut store = KeyStore::default();
+        fs::write(&path, [0; 16]).unwrap();
+        let short = validated_key(&database, "acct", &store).unwrap_err();
+        assert_eq!(short.status, "failed");
+        assert_eq!(short.failure, Some(ReadFailure::ShortRead));
+
+        fs::write(&path, [0; crypto::PAGE_SIZE]).unwrap();
+        let missing = validated_key(&database, "acct", &store).unwrap_err();
+        assert_eq!(missing.status, "no-key");
+        assert_eq!(missing.failure, Some(ReadFailure::KeyMissing));
+        keys::store_key(&mut store, "acct", &database.rel, &[0; 1], &[0; 16], "test");
+        let malformed = validated_key(&database, "acct", &store).unwrap_err();
+        assert_eq!(malformed.status, "no-key");
+        assert_eq!(malformed.failure, Some(ReadFailure::KeyInvalid));
+        assert!(serde_json::to_value(malformed)
+            .unwrap()
+            .get("failure")
+            .is_none());
+    }
+
+    #[test]
     fn changed_salt_bypasses_cache_and_wal_shortcuts() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("message_0.db");
@@ -682,6 +821,12 @@ mod tests {
             }
             let outcome = decrypt_account(temp.path(), &account, &store_with(Some(&salt)), true, true);
             assert_eq!(outcome[0].status, "no-key");
+            assert_eq!(
+                outcome[0].failure,
+                Some(ReadFailure::PageOneAuth {
+                    salt_changed: Some(true)
+                })
+            );
             assert_eq!(fs::read(&out).unwrap(), b"previous snapshot");
         }
     }
@@ -840,6 +985,12 @@ mod tests {
             }
             let result = decrypt_account(temp.path(), &account, &wrong_store, true, true);
             assert_eq!(result[0].status, "no-key");
+            assert_eq!(
+                result[0].failure,
+                Some(ReadFailure::PageOneAuth {
+                    salt_changed: Some(false)
+                })
+            );
             assert_eq!(fs::read(&out).unwrap(), previous);
             assert_eq!(fs::read(meta_path(&cache)).unwrap(), previous_meta);
         }
@@ -854,6 +1005,7 @@ mod tests {
             }
             let result = decrypt_account(temp.path(), &account, &store, true, true);
             assert_eq!(result[0].status, "failed");
+            assert_eq!(result[0].failure, Some(ReadFailure::Wal));
             assert!(result[0].error.as_deref().unwrap().contains("WAL"));
             assert_eq!(fs::read(&out).unwrap(), previous);
             assert_eq!(fs::read(base_path(&out)).unwrap(), previous_base);

@@ -14,26 +14,80 @@ export function recordDiagnostic(event: DiagnosticEvent) {
   void invoke('diagnostic_record', { event }).catch(() => {});
 }
 
-const tracked: Record<string, Module> = {
-  devify_login_password: 'auth', devify_auth_status: 'auth',
-  devify_sync_now: 'upload', devify_upload_package: 'upload',
-  devify_upload_retry: 'upload', wechat_sync: 'wechat', wechat_decrypt: 'wechat',
-  wechat_import_keys: 'wechat', wechat_import_saved_key: 'wechat',
-  wechat_capture_start: 'wechat', wechat_windows_key_scan: 'wechat',
-};
+type Outcome = 'start' | 'success' | 'empty' | 'failure' | 'skipped' | 'cancelled' | 'waiting';
+type Reason = 'signed_out' | 'service_unavailable' | 'connector_unavailable' |
+  'verification_failed' | 'network_unavailable' | 'upload_in_progress';
+
+const tracked = new Set([
+  'devify_auth_start', 'devify_auth_open', 'devify_auth_callback',
+  'devify_auth_cancel', 'devify_login_password', 'devify_logout',
+  'devify_auth_status', 'devify_device_register', 'devify_spaces',
+  'devify_space_ensure', 'entitlements_refresh',
+  'connector_detect', 'chat_accounts', 'chat_account_activate',
+  'whatsapp_status', 'wechat_scan', 'wechat_key_status',
+  'wechat_capture_preflight', 'wechat_capture_prepare', 'wechat_capture_open',
+  'wechat_capture_confirm_launch', 'wechat_capture_start', 'wechat_capture_restore',
+  'wechat_capture_accept_official', 'wechat_import_keys', 'wechat_import_saved_key',
+  'wechat_windows_key_scan', 'wechat_decrypt', 'wechat_sync',
+  'chat_sessions', 'wechat_session_catalog', 'wechat_messages',
+  'wechat_search', 'wechat_digest', 'whatsapp_attachment_action',
+  'wechat_message_media', 'wechat_voice_transcribe',
+  'devify_sync_now', 'devify_upload_preview', 'devify_upload_selected',
+  'devify_upload_retry', 'task_runtime_retry', 'task_runtime_pause',
+  'devify_analysis_list', 'devify_analysis_detail', 'devify_analysis_manual_start',
+  'devify_event_notes', 'devify_event_relations', 'devify_report_create',
+  'devify_topics', 'cloud_summary_list', 'cloud_summary_action',
+  'summary_task_enqueue', 'summary_task_retry', 'summary_history_list',
+  'agent_summarize', 'devify_question_ask', 'devify_conversations',
+  'devify_conversation_messages',
+  'agent_access_install', 'agent_access_installation_prompt', 'agent_build_wxq', 'agent_scan', 'mcp_status',
+  'feedback_submit', 'feedback_list', 'update_begin_install', 'update_cancel_install',
+]);
+
+export function startDiagnostic(command: string, id?: string) {
+  const flowId = id ?? Array.from(globalThis.crypto?.getRandomValues(new Uint8Array(16)) ?? [], byte =>
+    byte.toString(16).padStart(2, '0')).join('');
+  const start = performance.now();
+  const record = (outcome: Outcome, reason?: Reason) => flowId ? invoke('diagnostic_flow', {
+    command, id: flowId, outcome, reason,
+    durationMs: outcome === 'start' ? undefined : Math.round(performance.now() - start),
+  }).catch(() => {}) : Promise.resolve();
+  void record('start');
+  return { id: flowId, finish: record };
+}
 
 export async function desktopInvoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  const module = tracked[command];
-  const start = performance.now();
-  if (module) recordDiagnostic({ module, operation: 'start' });
+  if (!tracked.has(command)) return invoke<T>(command, args);
+  const diagnostic = startDiagnostic(command);
   try {
     const result = await invoke<T>(command, args);
-    if (module) recordDiagnostic({ module, operation: 'success', duration_ms: Math.round(performance.now() - start) });
+    void diagnostic.finish(...commandOutcome(command, result));
     return result;
   } catch (error) {
-    if (module) recordDiagnostic({ module, operation: 'failure', code: 'COMMAND_FAILED', duration_ms: Math.round(performance.now() - start) });
+    void diagnostic.finish('failure');
     throw error;
   }
+}
+
+function commandOutcome(command: string, result: unknown): [Outcome, Reason?] {
+  if (command === 'devify_auth_cancel' || command === 'update_cancel_install') return ['cancelled'];
+  if (result && typeof result === 'object') {
+    if (command === 'devify_auth_status' && 'authenticated' in result && result.authenticated === false) {
+      return 'unavailable' in result && result.unavailable === true
+        ? ['failure', 'service_unavailable'] : ['skipped', 'signed_out'];
+    }
+    if (command === 'whatsapp_status' && 'error' in result && result.error) {
+      return ['failure', 'connector_unavailable'];
+    }
+    if (command === 'mcp_status' && 'running' in result && result.running === false) {
+      return 'error' in result && result.error ? ['failure', 'connector_unavailable'] : ['skipped', 'connector_unavailable'];
+    }
+    if (Array.isArray(result) ? result.length === 0
+      : 'results' in result && Array.isArray(result.results) && result.results.length === 0) {
+      return ['empty'];
+    }
+  }
+  return ['success'];
 }
 
 export function requestFeedback(category = 'other', page = 'app', relatedBatchIds: number[] = []) {

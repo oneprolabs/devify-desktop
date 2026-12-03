@@ -1,7 +1,7 @@
 import { t, tf, ctf, dateLocale, sortLocale } from '../../shared/i18n/locale';
 import { errorText } from '../../shared/i18n/errorText';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { listen } from '@tauri-apps/api/event';
 import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { registerDevifyDevice } from '../../shared/api/devifyDevice';

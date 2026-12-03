@@ -1,7 +1,8 @@
 import { t, tf, ctf, dateLocale, sortLocale } from '../../../shared/i18n/locale';
 import { errorText } from '../../../shared/i18n/errorText';
 import { useEffect, useMemo, useState } from 'react';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { isTauri } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../../shared/api/desktopInvoke';
 import { CollectionMessages, type MessageRef } from './CollectionMessages';
 import { AccountPicker } from '../../connectors/AccountPicker';
 import wechatIcon from '../../../assets/connectors/wechat.svg';

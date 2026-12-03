@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { t } from '../../shared/i18n/locale';
 import { defaultSettings, mergeSettings, requireSettingsRevision, settingsSaveError, type AppSettings } from '../settings/settingsModel';
 import type { AccessStatus, AgentInfo } from './agentCatalog';

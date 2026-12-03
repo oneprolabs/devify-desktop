@@ -127,6 +127,8 @@ fn ensure_allowed(context: &Context, username: &str) -> Result<(), String> {
         return Err("公众号、服务号和系统会话不在 MCP 查看范围内。".into());
     }
     if !context.allowed.contains(username) {
+        use crate::diagnostics::flow::{self, Outcome};
+        flow::probe(&context.app_data, "agent_chat_scope", "local_agent", Outcome::Failure, "access_forbidden");
         return Err("该会话不在聊天白名单中。".into());
     }
     if context.whatsapp {

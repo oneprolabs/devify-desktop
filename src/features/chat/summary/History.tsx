@@ -1,7 +1,7 @@
 import { t, tf, ctf } from '../../../shared/i18n/locale';
 import { errorText } from '../../../shared/i18n/errorText';
 import { useEffect, useMemo, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../../shared/api/desktopInvoke';
 import {
   HISTORY_KIND_LABEL,
   HISTORY_LIMIT,

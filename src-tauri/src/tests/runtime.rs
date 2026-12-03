@@ -642,6 +642,7 @@ fn source_errors_respect_the_login_and_backup_schedule() {
         revision,
         false,
         &Err("old user's failed upload".into()),
+        None,
     )
     .unwrap();
     let s = settings::load(data).unwrap();
@@ -656,6 +657,7 @@ fn source_errors_respect_the_login_and_backup_schedule() {
             s.user_settings_revision,
             false,
             &Err(error),
+            None,
         )
         .unwrap();
     }
@@ -678,6 +680,7 @@ fn source_errors_respect_the_login_and_backup_schedule() {
         s.user_settings_revision,
         false,
         &Err(WECHAT_ACCOUNT_UNAVAILABLE.into()),
+        None,
     )
     .unwrap();
     let s = settings::load(data).unwrap();
@@ -695,6 +698,7 @@ fn source_errors_respect_the_login_and_backup_schedule() {
         s.user_settings_revision,
         false,
         &Err("upload failed".into()),
+        None,
     )
     .unwrap();
     let s = settings::load(data).unwrap();
@@ -768,7 +772,10 @@ fn missing_wechat_transcript_does_not_block_other_selected_chats_or_advance_its_
     assert!(value.sync.cursors.is_empty());
     drop(conn);
     fs::write(&db, b"not a sqlite database").unwrap();
-    assert!(plan_automatic_batch(data, &value, &owner, &["missing".into(), "present".into()]).is_err());
+    assert!(matches!(
+        plan_automatic_batch(data, &value, &owner, &["missing".into(), "present".into()]),
+        Err(task_runtime::BatchPlanError::CacheRead(_))
+    ));
 }
 
 #[test]

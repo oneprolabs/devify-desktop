@@ -1,6 +1,7 @@
 //! Durable, owner-bound summary intents, processed by the existing coordinator.
 //! Cloud execution is delegated; local CLI execution is serialized with preparation.
 use super::*;
+use crate::diagnostics::flow::{self, Outcome};
 use crate::chat::access::{allowed_usernames, whatsapp_allowed_usernames};
 use crate::summary_config::{batches, prompt};
 use rusqlite::{params, TransactionBehavior};
@@ -302,7 +303,9 @@ pub(crate) fn summary_task_retry(app: AppHandle, task_id: String) -> Result<(), 
     job.status = "queued".into();
     job.message = "已安排重试。".into();
     job.updated_at = Utc::now().to_rfc3339();
-    store(&app_data(&app), &job, Some("failed"))?;
+    if store(&app_data(&app), &job, Some("failed"))? {
+        let _ = flow::record(&app_data(&app), "summary_retry", "desktop_ui", &flow::job_key(&job.id), Outcome::Waiting, "retry_queued", None);
+    }
     TASK_WAKE.notify_one();
     emit_task_runtime(&app);
     Ok(())
@@ -377,7 +380,9 @@ pub(crate) async fn tick(app: &AppHandle) {
                 job.status = "failed".into();
                 job.message = error.message;
                 job.updated_at = Utc::now().to_rfc3339();
-                let _ = store(&data, &job, Some("queued"));
+                if store(&data, &job, Some("queued")).unwrap_or(false) {
+                    let _ = flow::record(&data, "cloud_summary", "background", &flow::job_key(&job.id), Outcome::Failure, "submit_failed", None);
+                }
             }
         }
         emit_task_runtime(app);
@@ -414,6 +419,8 @@ fn validate_local_owner(data: &Path, owner: &settings::UploadOwner) -> Result<()
 }
 
 async fn run_local(app: &AppHandle, data: &Path, mut job: Job) {
+    let started = std::time::Instant::now();
+    let _ = flow::record(data, "local_summary", "background", &flow::job_key(&job.id), Outcome::Start, "agent_generation", None);
     let result = execute_local(app, data, &mut job).await;
     match result {
         Ok(output) => {
@@ -432,7 +439,14 @@ async fn run_local(app: &AppHandle, data: &Path, mut job: Job) {
         }
     }
     job.updated_at = Utc::now().to_rfc3339();
-    let _ = store(data, &job, Some("running"));
+    if store(data, &job, Some("running")).unwrap_or(false) {
+        let (outcome, reason) = if job.status == "completed" {
+            (Outcome::Success, "summary_saved")
+        } else {
+            (Outcome::Failure, "local_generation_failed")
+        };
+        let _ = flow::record(data, "local_summary", "background", &flow::job_key(&job.id), outcome, reason, Some(flow::elapsed(started)));
+    }
     emit_task_runtime(app);
 }
 
@@ -589,7 +603,14 @@ fn update_remote(data: &Path, job: &mut Job, result: serde_json::Value, expected
     }
     job.result = Some(result);
     job.updated_at = Utc::now().to_rfc3339();
-    let _ = store(data, job, Some(expected));
+    if store(data, job, Some(expected)).unwrap_or(false) && job.status != expected {
+        let (outcome, reason) = match job.status.as_str() {
+            "completed" => (Outcome::Success, "summary_saved"),
+            "failed" => (Outcome::Failure, "server_generation_failed"),
+            _ => (Outcome::Waiting, "server_processing"),
+        };
+        let _ = flow::record(data, "cloud_summary", "background", &flow::job_key(&job.id), outcome, reason, None);
+    }
 }
 
 pub(crate) fn sync_cloud_records(app: &AppHandle, rows: &[serde_json::Value]) {

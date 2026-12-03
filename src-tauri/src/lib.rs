@@ -57,6 +57,7 @@ mod cloud_summary;
 mod summary_jobs;
 mod summary_config;
 use runtime_commands::{flush_config_outbox,emit_task_runtime};
+use diagnostics::wechat_backup::{Check as WechatBackupCheck, Trigger as WechatBackupTrigger};
 #[cfg(test)]
 use task_runtime::plan_automatic_batch;
 pub mod wechat;
@@ -400,7 +401,10 @@ async fn devify_access_token_resolve(app_data: &Path, base_url: &str, cleared_ge
     {
         return Ok(access.to_string());
     }
+    use diagnostics::flow::{self, Outcome, Pipeline};
+    let mut trace = Pipeline::new(app_data, flow::id(), "auth_refresh", "desktop");
     let refresh = if tokens.refresh.is_empty() && tokens.device_session.is_none() {
+        trace.finish(Outcome::Failure, "refresh_credential_missing");
         return Err("服务端刷新令牌不存在，请重新登录。".into());
     } else {
         &tokens.refresh
@@ -427,6 +431,7 @@ async fn devify_access_token_resolve(app_data: &Path, base_url: &str, cleared_ge
     let status = response.status();
     if !status.is_success() {
         if status == reqwest::StatusCode::UNAUTHORIZED {
+            trace.finish(Outcome::Failure, "session_expired");
             // The refresh token was revoked or its account no longer exists.
             // Keep trying it forever would only hide the real problem.
             match desktop_credentials::clear_if_current(app_data, token_generation, &original_tokens) {
@@ -437,6 +442,7 @@ async fn devify_access_token_resolve(app_data: &Path, base_url: &str, cleared_ge
         }
         return Err(DevifyTokenError::Unavailable(format!("刷新登录状态失败（HTTP {}），请稍后重试。", status.as_u16())));
     }
+    trace.advance("auth_store_session");
     let payload: serde_json::Value = response
         .json()
         .await
@@ -457,6 +463,7 @@ async fn devify_access_token_resolve(app_data: &Path, base_url: &str, cleared_ge
     }
     config_runtime::activate_profile(app_data).map_err(DevifyTokenError::Unavailable)?;
     clear_recovered_refresh_errors(app_data, &base_url, new_access);
+    trace.finish(Outcome::Success, "session_refreshed");
     Ok(new_access.to_string())
 }
 
@@ -2898,6 +2905,14 @@ async fn devify_upload_wechat(
     trigger: UploadTrigger,
     cloud_retry: Option<CloudRetryAuth>,
 ) -> Result<DevifyUploadResult, String> {
+    use diagnostics::flow::{self, Outcome, Pipeline};
+    let data = app_data(&app);
+    let source = match trigger {
+        UploadTrigger::Manual => "manual",
+        UploadTrigger::Scheduled => "scheduled",
+        UploadTrigger::Unknown => "continuation",
+    };
+    let mut trace = Pipeline::new(&data, flow::job_key(&job_id), "upload_scope", source);
     if usernames.is_empty() {
         return Err("请至少选择一个会话。".into());
     }
@@ -2912,7 +2927,7 @@ async fn devify_upload_wechat(
     if usernames.iter().any(|name| !allowed.contains(name)) {
         return Err("上传范围包含不在当前白名单中的会话。".into());
     }
-    let data = app_data(&app);
+    trace.advance("upload_identity");
     let (owner, token) = verified_upload_identity(&data, &account_id, &space_id).await?;
     let current_settings = settings::load(&data)?;
     let job_snapshot = current_settings.upload_queue.iter().find(|job| job.id == job_id)
@@ -2935,6 +2950,7 @@ async fn devify_upload_wechat(
     let data_for_prepare = data.clone();
     let base_url_for_prepare = base_url.clone();
     let space_id_for_prepare = space_id.clone();
+    trace.advance(if whatsapp_source { "upload_read_whatsapp" } else { "upload_read_wechat" });
     let prepared = if whatsapp_source {
         let account_wa = account_for_prepare.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -3029,6 +3045,7 @@ async fn devify_upload_wechat(
     } else {
         None
     };
+    trace.advance("upload_package");
     let (body, digest, archive_version) = select_upload_archive(
         expected_digest,
         job_snapshot.package_client_version.as_deref(),
@@ -3139,12 +3156,14 @@ async fn devify_upload_wechat(
         validate_live_cloud_retry(&data, auth)?;
     }
     let retry_request = request.try_clone().ok_or("无法准备创建批次请求。")?;
+    trace.advance("upload_create_batch");
     let first = request.send_traced(&data, diagnostics::Module::Upload).await;
     let retry_create = match &first {
         Err(error) => error.is_timeout() || error.is_connect(),
         Ok(response) => matches!(response.status().as_u16(), 502 | 503 | 504),
     };
     let created = if retry_create {
+        trace.note(Outcome::Waiting, "retry_scheduled");
         tokio::time::sleep(Duration::from_millis(300)).await;
         validate_live_owned_job(&data, &job_id, &owner, &token, &scope)?;
         if let Some(auth) = &cloud_retry {
@@ -3165,6 +3184,8 @@ async fn devify_upload_wechat(
     let batch_id = batch.get("id").and_then(|v| v.as_i64()).filter(|id| *id > 0)
         .ok_or_else(|| "上传响应缺少批次 ID；请核对服务端记录。".to_string())?;
     validate_remote_owner(&owner, batch_id, batch, Some(&key))?;
+    trace.link_batch(batch_id);
+    trace.advance("upload_verify_batch");
     if cloud_retry.as_ref().is_some_and(|auth| auth.batch_id != batch_id) {
         return Err("服务端返回了不同的上传批次，已取消上传。".into());
     }
@@ -3186,6 +3207,7 @@ async fn devify_upload_wechat(
     validate_remote_owner(&owner, batch_id, &remote, Some(&key))?;
     let batch_status = remote.get("status").and_then(|v| v.as_str()).unwrap_or("");
     if matches!(batch_status, "processing" | "completed") {
+        trace.finish(Outcome::Skipped, "batch_already_accepted");
         // This package was already accepted; never upload or submit it a second time.
         return Ok(DevifyUploadResult {
             job_id: String::new(),
@@ -3214,6 +3236,7 @@ async fn devify_upload_wechat(
     }
     let started = std::time::Instant::now();
     let archive_path = format!("{upload_base_url}/api/v1/chat/uploads/{batch_id}/archive");
+    trace.advance("upload_transfer");
     let uploaded = client
         .put(&archive_path)
         .bearer_auth(&token)
@@ -3222,11 +3245,7 @@ async fn devify_upload_wechat(
         .send_traced_hinted(
             &data,
             diagnostics::Module::Upload,
-            diagnostics::request_hint(
-                "PUT",
-                &archive_path,
-                Some(format!("multipart: archive {archive_size} bytes, body not captured")),
-            ),
+            diagnostics::request_hint("PUT", &archive_path),
         )
         .await
         .map_err(|e| {
@@ -3237,6 +3256,7 @@ async fn devify_upload_wechat(
             } else {
                 "上传请求中断，上传结果需要核对"
             };
+            trace.finish(Outcome::Failure, if e.is_timeout() { "upload_timeout" } else if e.is_connect() { "connection_failed" } else { "transfer_interrupted" });
             format!("{reason}（归档 {archive_size} 字节，耗时 {:.1} 秒）", started.elapsed().as_secs_f64())
         })?;
     if !uploaded.status().is_success() {
@@ -3246,6 +3266,7 @@ async fn devify_upload_wechat(
     if let Some(auth) = &cloud_retry {
         validate_live_cloud_retry(&data, auth)?;
     }
+    trace.advance("upload_submit_parse");
     let completed = client
         .post(format!("{upload_base_url}/api/v1/chat/uploads/{batch_id}/complete"))
         .bearer_auth(&token)
@@ -3255,6 +3276,7 @@ async fn devify_upload_wechat(
     if !completed.status().is_success() {
         return Err(format!("提交解析失败：{}", completed.status()));
     }
+    trace.finish(Outcome::Waiting, "server_processing");
     Ok(DevifyUploadResult {
         job_id: String::new(),
         batch_id,
@@ -4827,7 +4849,18 @@ async fn reconcile_owned_job(data: &Path, owner: &settings::UploadOwner, token: 
     // A deferred completed job may apply local effects only if the same remote batch
     // is still confirmed completed; never roll it back to another terminal state.
     if snapshot.status == "completed" && state != "completed" { return Err("云端批次完成状态已改变。".into()); }
-    settings::update(data, |current| {
+    use diagnostics::flow::{self, Outcome};
+    let id = format!("batch-{batch_id}");
+    if snapshot.status != state {
+        let outcome = match state {
+            "completed" => Outcome::Success,
+            "failed" => Outcome::Failure,
+            _ => Outcome::Cancelled,
+        };
+        let _ = flow::record(data, "upload_parse", "background", &id, outcome, "server_batch_status", None);
+    }
+    let mut applied = false;
+    let update = settings::update(data, |current| {
         validate_owner_state(current, owner, token)?;
         if desktop_credentials::load(data, &owner.base_url)?.access != token { return Err("登录状态已改变。".into()); }
         if current.upload_queue.iter().filter(|job| job.id == snapshot.id).count() != 1 { return Err("任务标识不唯一。".into()); }
@@ -4861,6 +4894,7 @@ async fn reconcile_owned_job(data: &Path, owner: &settings::UploadOwner, token: 
         };
         item.updated_at = chrono::Utc::now().to_rfc3339();
         if has_effects && can_apply {
+            applied = true;
             isolated.sync.owners.entry(owner.account_id.clone()).or_insert_with(|| owner.clone());
             apply_completed_history_baselines(&mut isolated);
             apply_completed_uploads(&mut isolated);
@@ -4885,8 +4919,16 @@ async fn reconcile_owned_job(data: &Path, owner: &settings::UploadOwner, token: 
         live.voice_processed = processed.voice_processed.clone();
         live.voice_pending = processed.voice_pending.clone();
         Ok(())
-    })?;
-    Ok(())
+    });
+    if state == "completed" {
+        let (outcome, reason) = match (&update, applied) {
+            (Err(_), _) => (Outcome::Failure, "progress_commit_failed"),
+            (Ok(_), true) => (Outcome::Success, "progress_committed"),
+            (Ok(_), false) => (Outcome::Skipped, "no_progress_applied"),
+        };
+        let _ = flow::record(data, "upload_progress", "background", &id, outcome, reason, None);
+    }
+    update.map(|_| ())
 }
 
 fn update_pending_voice(
@@ -6078,13 +6120,17 @@ fn import_key_text(
         return Err("恢复密钥前必须选择微信账号。".into());
     }
     let candidates = keys::parse_candidates(text)?;
-    let path = keys::store_path(&app_data(app));
+    let data = app_data(app);
+    let path = keys::store_path(&data);
     let mut store: KeyStore = keys::load(&path);
     let scan = discover::scan();
     let stats = apply_candidates(&mut store, &scan, &candidates, selected, target_only);
 
     if stats.matched > 0 {
         keys::save(&path, &store)?;
+        let mut check = WechatBackupCheck::new(WechatBackupTrigger::KeyImport);
+        check.saved_key_entries = Some(stats.matched);
+        check.record(&data);
     }
     let message = import_summary(selected, stats.matched, &stats.accounts);
     Ok(KeyImportResult {
@@ -6367,17 +6413,21 @@ struct WechatSyncResult {
 async fn wechat_sync(app: AppHandle, account_id: String) -> Result<WechatSyncResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         allowed_usernames(&app, &account_id)?;
-        let account = discover::scan()
-            .accounts
-            .into_iter()
-            .find(|a| a.id == account_id)
-            .ok_or(WECHAT_ACCOUNT_UNAVAILABLE)?;
+        let data = app_data(&app);
+        let mut check = WechatBackupCheck::new(WechatBackupTrigger::Refresh);
+        let scan = discover::scan();
+        check.capture_discovery(&scan, &account_id);
+        let Some(account) = scan.accounts.into_iter().find(|a| a.id == account_id) else {
+            check.failed = true;
+            check.record(&data);
+            return Err(WECHAT_ACCOUNT_UNAVAILABLE.into());
+        };
         let state = app.state::<SyncState>();
         if !begin_sync(&state, &account_id) {
             return Err("该账号正在同步，请稍后重试。".into());
         }
-        let data = app_data(&app);
-        let store = keys::load(&keys::store_path(&data));
+        let (store, status) = keys::load_with_status(&keys::store_path(&data));
+        check.key_store = Some(status);
         let blocked_backup = settings::load(&data).ok().and_then(|value| {
             let source = value.runtime.sources.get(&account_id)?;
             let owner = config_runtime::local_owner(&data, &value, &account_id).ok()?;
@@ -6387,35 +6437,37 @@ async fn wechat_sync(app: AppHandle, account_id: String) -> Result<WechatSyncRes
                 .is_some_and(|old| config_runtime::same_principal(old, &owner));
             (same_owner && source.wechat_key_failure.is_some()).then_some(owner)
         });
-        let outcomes = read_new_wechat_data(
-            &app,
-            &data,
-            &account,
-            &store,
-            true,
-            true,
-        )
-        .and_then(|outcomes| {
-            let backup_read_error = if let Some(owner) = blocked_backup {
-                match task_runtime::resume_wechat_backup(&data, &owner, &outcomes)? {
-                    task_runtime::WechatBackupRecovery::Resumed => {
-                        TASK_WAKE.notify_one();
-                        emit_task_runtime(&app);
-                        None
+        let outcomes =
+            read_new_wechat_data(&app, &data, &account, &store, true, true).and_then(|outcomes| {
+                let backup_read_error = if let Some(owner) = blocked_backup {
+                    match task_runtime::resume_wechat_backup(
+                        &data,
+                        &owner,
+                        &outcomes,
+                        Some(&mut check),
+                    )? {
+                        task_runtime::WechatBackupRecovery::Resumed => {
+                            TASK_WAKE.notify_one();
+                            emit_task_runtime(&app);
+                            None
+                        }
+                        task_runtime::WechatBackupRecovery::Blocked(error) => Some(error),
+                        task_runtime::WechatBackupRecovery::Unchanged => None,
                     }
-                    task_runtime::WechatBackupRecovery::Blocked(error) => Some(error),
-                    task_runtime::WechatBackupRecovery::Unchanged => None,
-                }
-            } else {
-                None
-            };
-            Ok(WechatSyncResult {
-                revision: decrypt::snapshot_revision(&outcomes),
-                outcomes,
-                backup_read_error,
-            })
-        });
+                } else {
+                    None
+                };
+                Ok(WechatSyncResult {
+                    revision: decrypt::snapshot_revision(&outcomes),
+                    outcomes,
+                    backup_read_error,
+                })
+            });
         end_sync(&state, &account_id);
+        if check.state_before.is_some() || outcomes.is_err() {
+            check.failed |= outcomes.is_err();
+            check.record(&data);
+        }
         outcomes
     })
     .await
@@ -6925,9 +6977,10 @@ pub fn run() {
             let sync_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut wake_pending = Vec::new();
+                let mut skips = diagnostics::wechat_backup::Skips::default();
                 loop {
                     summary_jobs::tick(&sync_handle).await;
-                    task_runtime::backup_tick(&sync_handle, &mut wake_pending).await;
+                    task_runtime::backup_tick(&sync_handle, &mut wake_pending, &mut skips).await;
                     emit_task_runtime(&sync_handle);
                     let idle=sync_handle.state::<UploadState>().syncing.uploading_accounts().is_ok_and(|v|v.is_empty());
                     if idle {let data=app_data(&sync_handle);let _=tauri::async_runtime::spawn_blocking(move||task_store::idle_maintenance(&data)).await;}
@@ -6945,6 +6998,7 @@ pub fn run() {
             feedback::feedback_draft_discard,
             feedback::feedback_diagnostics,
             feedback::diagnostic_record,
+            feedback::diagnostic_flow,
             feedback::feedback_submit,
             feedback::feedback_list,
             connector_detect,

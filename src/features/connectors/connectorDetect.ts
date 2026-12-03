@@ -1,6 +1,7 @@
 import { t, tf, ctf } from '../../shared/i18n/locale';
 import { useCallback, useEffect, useState } from 'react';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { isTauri } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 
 export type DetectState = 'installed' | 'not_installed' | 'untrusted' | 'unsupported' | 'not_required';
 export type ConnectorDetect = {

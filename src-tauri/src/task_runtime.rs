@@ -1,5 +1,6 @@
 //! The single coordinator for durable automatic backups.
 use super::*;
+use diagnostics::wechat_backup::{Check, Retry, Skip, Skips, Stage, StateWrite, Trigger, UploadOutcome};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -218,14 +219,25 @@ pub(super) async fn task_runtime_retry(app: AppHandle, job_id: String) -> Result
 pub(super) async fn backup_tick(
     app: &AppHandle,
     wake_pending: &mut Vec<(settings::UploadOwner, backup_wake::WakeScan)>,
+    skips: &mut Skips,
 ) {
     let data = app_data(app);
     let Ok(value) = settings::load(&data) else {
         return;
     };
     let woke = backup_wake::take();
-    if !config_runtime::backup_enabled(&value) || value.backup.mode == "manual" {
+    skips.retain_sources(&value.runtime.sources);
+    let enabled = config_runtime::backup_enabled(&value);
+    if !enabled || value.backup.mode == "manual" {
         wake_pending.clear();
+        let reason = if enabled {
+            Skip::ManualMode
+        } else {
+            Skip::Disabled
+        };
+        for account in value.runtime.sources.keys() {
+            skips.record(&data, account, reason, None);
+        }
         return;
     }
     let accounts: Vec<_> = value.runtime.sources.keys().cloned().collect();
@@ -250,9 +262,11 @@ pub(super) async fn backup_tick(
             return;
         };
         let Ok(owner) = config_runtime::local_owner(&data, &value, &account) else {
+            skips.record(&data, &account, Skip::SourceNotReady, None);
             continue;
         };
         if !config_runtime::ready(&value, &owner) {
+            skips.record(&data, &account, Skip::SourceNotReady, None);
             continue;
         }
         let source = &value.runtime.sources[&account];
@@ -262,14 +276,24 @@ pub(super) async fn backup_tick(
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .is_some_and(|t| t > Utc::now())
         {
+            skips.record(&data, &account, Skip::Backoff, Some(source));
             continue;
         }
-        if !value.sync.enabled
-            || value.backup.mode == "manual"
-            || !network::allow_upload(value.backup.wifi_only)
-            || entitlements::require(&data, &value.devify.base_url, capabilities::INGEST_AUTO)
-                .is_err()
+        let skip = if !value.sync.enabled {
+            Some(Skip::Disabled)
+        } else if value.backup.mode == "manual" {
+            Some(Skip::ManualMode)
+        } else if !network::allow_upload(value.backup.wifi_only) {
+            Some(Skip::Network)
+        } else if entitlements::require(&data, &value.devify.base_url, capabilities::INGEST_AUTO)
+            .is_err()
         {
+            Some(Skip::Capability)
+        } else {
+            None
+        };
+        if let Some(reason) = skip {
+            skips.record(&data, &account, reason, Some(source));
             continue;
         }
         let wake_scan = wake_pending
@@ -278,16 +302,32 @@ pub(super) async fn backup_tick(
         let wake_due = wake_scan
             .as_ref()
             .is_some_and(|scan| scan.is_due(Instant::now()));
-        if !source_needs_execution(&value, &owner, Local::now(), wake_due) {
+        if let Some(reason) = source_skip(&value, &owner, Local::now(), wake_due) {
+            skips.record(&data, &account, reason, Some(source));
             continue;
         }
-        let result = run_source_tick(app, &owner, wake_scan).await;
+        skips.executing(&account);
+        let mut check = Check::new(Trigger::Background);
+        check.state_before = Some(Retry::from(source));
+        let result = run_source_tick(app, &owner, wake_scan, &mut check).await;
+        if whatsapp::is_account(&account) {
+            use diagnostics::flow::{self, Outcome};
+            let (outcome, reason) = match (&result, check.upload_outcome, check.stage.as_ref()) {
+                (Err(_), _, _) => (Outcome::Failure, "backup_attempt_failed"),
+                (_, Some(UploadOutcome::Submitted), _) => (Outcome::Waiting, "server_processing"),
+                (_, _, Some(Stage::NoMessages)) => (Outcome::Empty, "no_new_messages"),
+                (_, Some(UploadOutcome::Skipped), _) => (Outcome::Skipped, "work_deferred"),
+                _ => (Outcome::Success, "check_completed"),
+            };
+            flow::probe(&data, "whatsapp_backup_schedule", "background", outcome, reason);
+        }
         let _ = record_source_result(
             &data,
             &owner,
             value.user_settings_revision,
             source.key_recovery_pending,
             &result,
+            (!whatsapp::is_account(&account)).then_some(check),
         );
     }
     emit_task_runtime(app);
@@ -295,12 +335,12 @@ pub(super) async fn backup_tick(
 
 /// Check the local schedule before network identity verification or the activity
 /// guard. A server-processing batch is reconciled separately without a busy ring.
-pub(super) fn source_needs_execution(
+fn source_skip(
     s: &settings::AppSettings,
     owner: &settings::UploadOwner,
     now: chrono::DateTime<Local>,
     wake_pending: bool,
-) -> bool {
+) -> Option<Skip> {
     let jobs: Vec<_> = s
         .upload_queue
         .iter()
@@ -313,7 +353,7 @@ pub(super) fn source_needs_execution(
                     && j.legacy_failure_confirmed
                     && upload_job_has_pending_sync(j))
     }) {
-        return false;
+        return Some(Skip::PreviousBatch);
     }
     if jobs.iter().any(|j| {
         !j.legacy_failure_confirmed
@@ -322,10 +362,10 @@ pub(super) fn source_needs_execution(
                 "queued" | "running" | "uploading" | "failed"
             )
     }) {
-        return true;
+        return None;
     }
     let Some(source) = s.runtime.sources.get(&owner.account_id) else {
-        return false;
+        return Some(Skip::SourceNotReady);
     };
     let continuing = s
         .sync
@@ -336,7 +376,18 @@ pub(super) fn source_needs_execution(
             .continuation
             .get(&owner.account_id)
             .is_some_and(|v| !v.is_empty());
-    source.scan_remaining > 0 || continuing || source_scan_due(s, source, now, wake_pending)
+    (source.scan_remaining == 0 && !continuing && !source_scan_due(s, source, now, wake_pending))
+        .then_some(Skip::NotDue)
+}
+
+#[cfg(test)]
+pub(super) fn source_needs_execution(
+    s: &settings::AppSettings,
+    owner: &settings::UploadOwner,
+    now: chrono::DateTime<Local>,
+    wake_pending: bool,
+) -> bool {
+    source_skip(s, owner, now, wake_pending).is_none()
 }
 
 fn source_scan_due(
@@ -387,8 +438,9 @@ pub(super) fn record_source_result(
     revision: u64,
     key_recovery_pending: bool,
     result: &Result<(), SourceTickError>,
+    mut check: Option<Check>,
 ) -> Result<(), String> {
-    settings::update(data, |s| {
+    let stored = settings::update(data, |s| {
         if s.user_settings_revision != revision
             || !config_runtime::ready(s, owner)
             || config_runtime::local_owner(data, s, &owner.account_id)
@@ -405,6 +457,11 @@ pub(super) fn record_source_result(
         // A scan started before recovery must not restore the previous backoff.
         if source.key_recovery_pending && !key_recovery_pending {
             return Ok(());
+        }
+        if let Some(check) = &mut check {
+            check
+                .state_before
+                .get_or_insert_with(|| Retry::from(&*source));
         }
         if let Err(SourceTickError::Backup(_) | SourceTickError::WakeFollowUp(_)) = result {
             // Temporary failures interrupt initial confirmation. A confirmed failure
@@ -458,9 +515,24 @@ pub(super) fn record_source_result(
                 source.last_error = None;
             }
         }
+        if let Some(check) = &mut check {
+            check.state_after = Some(Retry::from(&*source));
+        }
         Ok(())
-    })?;
-    Ok(())
+    });
+    if let Some(mut check) = check {
+        check.failed |= result.is_err() || stored.is_err();
+        check.state_write = Some(if stored.is_err() {
+            check.state_after = None;
+            StateWrite::Failed
+        } else if check.state_after.is_some() {
+            StateWrite::Saved
+        } else {
+            StateWrite::Unchanged
+        });
+        check.record_tick(data);
+    }
+    stored.map(|_| ())
 }
 
 /// Finish the first selected-account pass before prioritising its partial
@@ -480,6 +552,7 @@ async fn run_source_tick(
     app: &AppHandle,
     expected: &settings::UploadOwner,
     wake_scan: Option<&mut backup_wake::WakeScan>,
+    check: &mut Check,
 ) -> Result<(), SourceTickError> {
     let data = app_data(app);
     let account = &expected.account_id;
@@ -495,6 +568,7 @@ async fn run_source_tick(
     emit_task_runtime(app);
     let mut value = settings::load(&data)?;
     if !config_runtime::ready(&value, &owner) {
+        check.skipped = Some(Skip::SourceNotReady);
         return Ok(());
     }
     let names = value
@@ -504,6 +578,7 @@ async fn run_source_tick(
         .cloned()
         .unwrap_or_default();
     if names.is_empty() {
+        check.skipped = Some(Skip::SourceNotReady);
         return Ok(());
     }
     value = settings::update(&data, |s| {
@@ -521,6 +596,9 @@ async fn run_source_tick(
         .cloned()
         .take(2)
         .collect();
+    if !pending.is_empty() {
+        check.stage = Some(Stage::PreviousBatch);
+    }
     let deadline = tokio::time::Instant::now() + RECONCILE_TOTAL_BUDGET;
     for job in pending {
         if upload_archive::exists(&data, job.package_digest.as_deref())
@@ -558,6 +636,7 @@ async fn run_source_tick(
             && j.batch_id.is_some()
             && upload_job_needs_reconciliation(j)
     }) {
+        check.skipped = Some(Skip::PreviousBatch);
         return Ok(());
     }
     if let Some(job) = value
@@ -574,6 +653,7 @@ async fn run_source_tick(
         })
         .cloned()
     {
+        check.stage = Some(Stage::PreviousBatch);
         if job.create_started == Some(true)
             && !upload_archive::exists(&data, job.package_digest.as_deref())
         {
@@ -592,6 +672,7 @@ async fn run_source_tick(
         }
         return run_automatic_job(app, &owner, &token, &job)
             .await
+            .map(|_| ())
             .map_err(Into::into);
     }
     let source = value
@@ -616,6 +697,7 @@ async fn run_source_tick(
     let regular_due = source_scan_due(&value, source, local_now, false);
     let wake_allowed = wake_due && backup::automatic_allowed_now(&value.backup, local_now);
     if source.scan_remaining == 0 && !continuing && !regular_due && !wake_allowed {
+        check.skipped = Some(Skip::NotDue);
         return Ok(());
     }
     let unfinished = unfinished_scan_names(&value, &owner, &names);
@@ -637,15 +719,18 @@ async fn run_source_tick(
             SourceTickError::Backup(error)
         }
     };
+    check.stage = None;
     // A new scan refreshes changed WeChat databases before planning its first batch.
     if starts_scan && !whatsapp::is_account(account) {
         let scan = discover::scan();
+        check.capture_discovery(&scan, account);
         let local = scan
             .accounts
             .into_iter()
             .find(|a| a.id == *account)
             .ok_or_else(|| scan_error(WECHAT_ACCOUNT_UNAVAILABLE.into()))?;
-        let store = keys::load(&keys::store_path(&data));
+        let (store, status) = keys::load_with_status(&keys::store_path(&data));
+        check.key_store = Some(status);
         let app = app.clone();
         let copy = data.clone();
         let outcomes = tauri::async_runtime::spawn_blocking(move || {
@@ -658,9 +743,11 @@ async fn run_source_tick(
             .wechat_key_failure
             .as_ref()
             .map(|failure| failure.database.as_str());
-        verify_wechat_backup_read(account, expected, &outcomes).map_err(|error| match error {
-            WechatBackupReadError::Key(database) => SourceTickError::WechatKey(database),
-            WechatBackupReadError::Read(message) => scan_error(message),
+        verify_wechat_backup_read(account, expected, &outcomes, Some(check)).map_err(|error| {
+            match error {
+                WechatBackupReadError::Key(database) => SourceTickError::WechatKey(database),
+                WechatBackupReadError::Read(message) => scan_error(message),
+            }
         })?;
     }
     let start = source.scan_index % scan_names.len();
@@ -674,6 +761,15 @@ async fn run_source_tick(
     let selected: Vec<_> = (0..scan_count)
         .map(|i| scan_names[(start + i) % scan_names.len()].clone())
         .collect();
+    check.stage = Some(Stage::Planning);
+    check.checkpoint_present = Some(
+        continuing
+            || value
+                .sync
+                .cursors
+                .get(account)
+                .is_some_and(|cursors| selected.iter().any(|name| cursors.contains_key(name))),
+    );
     let snapshot = value.clone();
     let owner_copy = owner.clone();
     let copy = data.clone();
@@ -682,15 +778,23 @@ async fn run_source_tick(
     })
     .await
     .map_err(|error| scan_error(error.to_string()))?
-    .map_err(scan_error)?;
+    .map_err(|error| match error {
+        BatchPlanError::CacheRead(error) => {
+            check.stage = Some(Stage::CacheRead);
+            scan_error(error)
+        }
+        BatchPlanError::Plan(error) => scan_error(error),
+    })?;
     if upload_aborted(epoch) {
+        check.stage = Some(Stage::Cancelled);
         return Ok(());
     }
     if let Some(j) = job.as_mut() {
         j.status = "queued".into();
         j.message = "等待后台备份".into();
     }
-    settings::update(&data, |s| {
+    check.stage = Some(Stage::CommitPlan);
+    let persisted = settings::update(&data, |s| {
         if !config_runtime::ready(s, &owner)
             || desktop_credentials::load(&data, &owner.base_url)?.access != token
         {
@@ -724,6 +828,21 @@ async fn run_source_tick(
         }
         Ok(())
     })?;
+    if let Some(job) = &job {
+        check.queued_messages = job
+            .scope
+            .as_ref()
+            .map(|scope| scope.message_selection.values().map(Vec::len).sum());
+        if !whatsapp::is_account(account) {
+            if let Some(source) = persisted.runtime.sources.get(account) {
+                // Record the durable pause clear and queue before starting network I/O.
+                check.record_enqueued(&data, source);
+            }
+        }
+    } else {
+        check.stage = Some(Stage::NoMessages);
+    }
+    drop(persisted);
     let scanned_after_wake = !finishing && next_wake_scan.is_some_and(|scan| scan.is_scanning());
     if let (Some(scan), Some(mut next)) = (wake_scan, next_wake_scan) {
         if !finishing {
@@ -743,9 +862,28 @@ async fn run_source_tick(
             }
         }
         emit_task_runtime(app);
-        run_automatic_job(app, &owner, &token, &job).await?;
+        let upload = run_automatic_job(app, &owner, &token, &job).await;
+        if matches!(check.stage, Some(Stage::Upload)) {
+            check.upload_outcome = Some(match upload {
+                Ok(outcome) => outcome,
+                Err(_) => UploadOutcome::Failed,
+            });
+        }
+        upload?;
     }
     Ok(())
+}
+
+#[derive(Debug)]
+pub(super) enum BatchPlanError {
+    CacheRead(String),
+    Plan(String),
+}
+
+impl From<String> for BatchPlanError {
+    fn from(error: String) -> Self {
+        Self::Plan(error)
+    }
 }
 
 pub(super) fn plan_automatic_batch(
@@ -753,7 +891,7 @@ pub(super) fn plan_automatic_batch(
     value: &settings::AppSettings,
     owner: &settings::UploadOwner,
     names: &[String],
-) -> Result<Option<settings::UploadJob>, String> {
+) -> Result<Option<settings::UploadJob>, BatchPlanError> {
     let cache = decrypt::cache_dir(data, &owner.account_id);
     let wa = whatsapp::is_account(&owner.account_id);
     let mut selection = BTreeMap::new();
@@ -763,7 +901,7 @@ pub(super) fn plan_automatic_batch(
         // Session lists may outlive a deleted local transcript. It has nothing
         // to upload, but must not prevent the other selected chats from backing up.
         // The presence probe still propagates unreadable/corrupt database errors.
-        if !wa && !query::chat_present(&cache, name)? {
+        if !wa && !query::chat_present(&cache, name).map_err(BatchPlanError::CacheRead)? {
             continue;
         }
         let cursor = value
@@ -790,7 +928,7 @@ pub(super) fn plan_automatic_batch(
         let latest = if wa {
             whatsapp::latest_position(data, name)?
         } else {
-            query::latest_position(&cache, name)?
+            query::latest_position(&cache, name).map_err(BatchPlanError::CacheRead)?
         };
         let Some((latest_time, latest_id)) = latest else {
             continue;
@@ -806,7 +944,8 @@ pub(super) fn plan_automatic_batch(
             baseline.boundary_count = Some(if wa {
                 whatsapp::count_at_time(data, name, baseline.time)?
             } else {
-                query::count_at_time(&cache, name, baseline.time)?
+                query::count_at_time(&cache, name, baseline.time)
+                    .map_err(BatchPlanError::CacheRead)?
             });
         }
         let until = if cursor.is_none() {
@@ -828,7 +967,8 @@ pub(super) fn plan_automatic_batch(
         let rows = if wa {
             whatsapp::upload_page(data, name, since, until, after, read_limit)?
         } else {
-            query::upload_page(&cache, name, since, until, after, read_limit)?
+            query::upload_page(&cache, name, since, until, after, read_limit)
+                .map_err(BatchPlanError::CacheRead)?
         };
         if rows.is_empty() {
             continue;
@@ -845,7 +985,10 @@ pub(super) fn plan_automatic_batch(
         if plan.messages.is_empty() {
             continue;
         }
-        let last = plan.messages.last().ok_or("空备份批次。")?;
+        let last = plan
+            .messages
+            .last()
+            .ok_or_else(|| BatchPlanError::Plan("空备份批次。".into()))?;
         let pos = settings::SyncCursor {
             time: last.time,
             local_id: last.local_id,
@@ -1037,11 +1180,11 @@ async fn run_automatic_job(
     owner: &settings::UploadOwner,
     token: &str,
     job: &settings::UploadJob,
-) -> Result<(), String> {
+) -> Result<UploadOutcome, String> {
     let data = app_data(app);
     let scope = job.scope.clone().ok_or("任务缺少范围。")?;
     if !config_runtime::ready(&settings::load(&data)?, owner) {
-        return Ok(());
+        return Ok(UploadOutcome::Skipped);
     }
     let result = if job.create_started == Some(true)
         && upload_archive::exists(&data, job.package_digest.as_deref())
@@ -1080,5 +1223,9 @@ async fn run_automatic_job(
         Ok(())
     })?;
     emit_task_runtime(app);
-    if retired { Ok(()) } else { result.map(|_| ()) }
+    if retired {
+        Ok(UploadOutcome::Skipped)
+    } else {
+        result.map(|_| UploadOutcome::Submitted)
+    }
 }

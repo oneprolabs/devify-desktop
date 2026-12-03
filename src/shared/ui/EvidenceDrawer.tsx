@@ -2,7 +2,8 @@ import { t, dateLocale, sortLocale } from '../i18n/locale';
 import { errorText } from '../i18n/errorText';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { isTauri } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../api/desktopInvoke';
 import { isViewerEvidence, viewerRelevanceLabel, type ViewerEventRelevance } from '../api/eventRelevance';
 
 /** Where a citation points. Mirrors the server's evidence targets so the same

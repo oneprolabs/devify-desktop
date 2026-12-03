@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics::flow::{self, Outcome};
 use crate::settings;
 use crate::wechat::query::{CommunityInfo, MessageCursor, MessageItem, SearchHit, SearchReport, SearchSnippet, SessionItem};
 
@@ -198,7 +199,7 @@ pub fn source_db() -> Result<PathBuf, String> {
 static SNAPSHOT_READ:std::sync::Mutex<()>=std::sync::Mutex::new(());
 pub fn snapshot(app_data: &Path) -> Result<PathBuf, String> {
     let _guard=SNAPSHOT_READ.lock().map_err(|_|"无法锁定 WhatsApp 副本。")?;
-    snapshot_from(&source_db()?, app_data)
+    snapshot_from(&observed_source(app_data)?, app_data)
 }
 
 fn snapshot_from(source: &Path, app_data: &Path) -> Result<PathBuf, String> {
@@ -220,11 +221,17 @@ fn snapshot_from(source: &Path, app_data: &Path) -> Result<PathBuf, String> {
         for suffix in ["-wal", "-shm"] {
             let _ = fs::remove_file(PathBuf::from(format!("{}{suffix}", target.display())));
         }
-        copy_if_changed(source, &target)?;
+        let result = copy_if_changed(source, &target);
+        observe_snapshot(app_data, "whatsapp_copy_database", &result);
+        result?;
         for suffix in ["-wal", "-shm"] {
             let from = PathBuf::from(format!("{}{suffix}", source.display()));
             let to = PathBuf::from(format!("{}{suffix}", target.display()));
-            copy_if_changed(&from, &to)?;
+            let result = copy_if_changed(&from, &to);
+            if suffix == "-wal" {
+                observe_snapshot(app_data, "whatsapp_copy_wal", &result);
+            }
+            result?;
         }
         let _ = fs::write(&meta_file, serde_json::to_vec(&source_signature).unwrap_or_default());
     }
@@ -237,8 +244,27 @@ struct SnapshotConnection {connection:Connection,_guard:std::sync::MutexGuard<'s
 impl std::ops::Deref for SnapshotConnection {type Target=Connection;fn deref(&self)->&Connection {&self.connection}}
 fn open(app_data: &Path) -> Result<SnapshotConnection, String> {
     let guard=SNAPSHOT_READ.lock().map_err(|_|"无法锁定 WhatsApp 副本。")?;
-    let db = snapshot_from(&source_db()?,app_data)?;
-    Ok(SnapshotConnection {connection:open_readonly(&db)?,_guard:guard})
+    let db = snapshot_from(&observed_source(app_data)?, app_data)?;
+    let connection = open_readonly(&db);
+    observe_snapshot(app_data, "whatsapp_open_database", &connection);
+    Ok(SnapshotConnection { connection: connection?, _guard: guard })
+}
+
+fn observed_source(app_data: &Path) -> Result<PathBuf, String> {
+    let result = source_db();
+    observe_snapshot(app_data, "whatsapp_source", &result);
+    result
+}
+
+fn observe_snapshot<T>(app_data: &Path, stage: &'static str, result: &Result<T, String>) {
+    let (outcome, reason) = match result {
+        Ok(_) => (Outcome::Success, "none"),
+        Err(error) if error.starts_with("WHATSAPP_ACCESS_DENIED:") => (Outcome::Failure, "permission_denied"),
+        Err(_) if stage == "whatsapp_source" => (Outcome::Failure, "source_missing"),
+        Err(_) => (Outcome::Failure, "database_unreadable"),
+    };
+    flow::probe(app_data, stage, "whatsapp", outcome, reason);
+
 }
 
 fn open_readonly(path: &Path) -> Result<Connection, String> {

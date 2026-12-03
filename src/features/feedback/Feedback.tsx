@@ -1,10 +1,9 @@
 import { t, tf, ctf } from '../../shared/i18n/locale';
 import { errorText } from '../../shared/i18n/errorText';
 import { useEffect, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke, recordDiagnostic } from '../../shared/api/desktopInvoke';
 import { FeedbackScreenshot, readScreenshot } from './FeedbackScreenshot';
-import { feedbackCategories, feedbackCode, feedbackStatuses, imageSource, diagnosticCount, diagnosticText, type DiagnosticSnapshot, type FeedbackDraft, type FeedbackReport } from './feedbackTypes';
-import { recordDiagnostic } from '../../shared/api/desktopInvoke';
+import { feedbackCategories, feedbackCode, feedbackStatuses, imageSource, diagnosticCount, diagnosticText, diagnosticCoverageLimited, diagnosticBounds, type DiagnosticSnapshot, type FeedbackDraft, type FeedbackReport } from './feedbackTypes';
 import './feedback.css';
 
 export function Feedback({ category = 'other', page = 'app', relatedBatchIds = [], onClose, pageMode = false }: { category?: string; page?: string; relatedBatchIds?: number[]; onClose?: () => void; pageMode?: boolean }) {
@@ -67,6 +66,7 @@ export function Feedback({ category = 'other', page = 'app', relatedBatchIds = [
     } catch (value) { setError(String(value)); }
     finally { filesBusy.current = false; setAdding(false); }
   };
+  const bounds = diagnosticBounds(draft?.diagnostics ?? null);
   const diagnostics = async (enabled: boolean, range = hours) => {
     setError(''); setBusy(true);
     try {
@@ -130,7 +130,33 @@ export function Feedback({ category = 'other', page = 'app', relatedBatchIds = [
         </div>
         <div className="feedback-images">{draft.screenshots.map((image, index) => <figure key={index}><button type="button" disabled={disabled} onClick={() => setEditing(index)} aria-label={tf("编辑截图 {0}", index + 1)}><img src={imageSource(image.data)} alt={tf("截图 {0}", index + 1)}/></button><figcaption><button type="button" disabled={disabled} onClick={() => setEditing(index)}>{t("编辑")}</button><button type="button" disabled={disabled} onClick={() => setDraft({ ...draft, screenshots: draft.screenshots.filter((_, i) => i !== index) })}>{t("删除")}</button></figcaption></figure>)}</div>
         {editing !== null && draft.screenshots[editing] && <FeedbackScreenshot key={`${editing}-${draft.screenshots[editing].data.length}`} data={draft.screenshots[editing].data} onCancel={() => setEditing(null)} onSave={data => { setDraft({ ...draft, screenshots: draft.screenshots.map((item, index) => index === editing ? { data } : item) }); setEditing(null); }}/ >}
-        <div className="feedback-diagnostics"><label className="feedback-checkbox"><input type="checkbox" checked={!!draft.diagnostics} disabled={disabled} onChange={event => void diagnostics(event.target.checked)}/><strong>{t("附带诊断日志")}</strong></label><p>{t("每行包含时间、级别、事件和内容；网络失败会带上请求地址与方法，敏感字段与请求体已脱敏并截断。不采集聊天内容、数据库、密钥或登录凭据。")}</p>{draft.diagnostics && <><div className="feedback-diagnostic-tools"><select aria-label={t("日志范围")} value={hours} disabled={disabled} onChange={event => { const value = Number(event.target.value); setHours(value); void diagnostics(true, value); }}><option value={0}>{t("最近 30 分钟")}</option><option value={24}>{t("最近 24 小时")}</option></select><span>{diagnosticCount(draft.diagnostics)} {t("条运行记录")}</span><button type="button" disabled={disabled} onClick={() => void diagnostics(true)}>{t("刷新日志")}</button></div><details><summary>{t("预览将提交的诊断内容")}</summary><pre>{diagnosticText(draft.diagnostics)}</pre></details></>}</div>
+        <div className="feedback-diagnostics">
+          <label className="feedback-checkbox">
+            <input type="checkbox" checked={!!draft.diagnostics} disabled={disabled} onChange={event => void diagnostics(event.target.checked)} />
+            <strong>{t("附带诊断日志")}</strong>
+          </label>
+          <p>{t("诊断日志包含操作阶段、结果和耗时。网络记录只保留请求方法、脱敏后的接口地址和状态，不采集请求体、聊天内容、数据库、密钥或登录凭据。")}</p>
+          {draft.diagnostics && <>
+            <div className="feedback-diagnostic-tools">
+              <select aria-label={t("日志范围")} value={hours} disabled={disabled} onChange={event => {
+                const value = Number(event.target.value);
+                setHours(value);
+                void diagnostics(true, value);
+              }}>
+                <option value={0}>{t("最近 30 分钟")}</option>
+                <option value={24}>{t("最近 24 小时")}</option>
+              </select>
+              <span>{diagnosticCount(draft.diagnostics)} {t("条运行记录")}</span>
+              <button type="button" disabled={disabled} onClick={() => void diagnostics(true)}>{t("刷新日志")}</button>
+            </div>
+            {bounds && <p>{tf("记录覆盖 {0} 至 {1}", bounds[0], bounds[1])}</p>}
+            {diagnosticCoverageLimited(draft.diagnostics) && <p role="status">{t("部分记录可能因轮换或大小限制未包含，已优先保留近期故障和恢复记录。")}</p>}
+            <details>
+              <summary>{t("预览将提交的诊断内容")}</summary>
+              <pre>{diagnosticText(draft.diagnostics)}</pre>
+            </details>
+          </>}
+        </div>
         <footer className="feedback-actions"><small>{t("草稿自动保存在本机")}</small>{draft.attempted && <button type="button" disabled={busy} onClick={() => void newDraft()}>{t("新建反馈")}</button>}<button type="submit" className="primary" disabled={busy || adding || editing !== null || !draft.description.trim() || !draft.owner_id || !draft.receiver}>{busy ? t("正在处理…") : draft.attempted ? t("重试提交") : t("提交反馈")}</button></footer>
       </form>
     </>}

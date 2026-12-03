@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { DailyTimePicker } from '../../shared/ui/DailyTimePicker';
 import { analysisSettingsError } from './analysisSettingsText';
 import { REPORT_PLANS, reportPlanSelection, type ReportDefinition } from './reportPlans';
