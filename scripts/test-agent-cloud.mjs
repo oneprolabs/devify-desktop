@@ -18,3 +18,8 @@ assert.ok(read('src/features/agents/AgentAccess.tsx').includes("t('使用智能�
 assert.ok(read('src/features/agents/AgentAccess.tsx').includes('不会生成报告、完成待办或修改订阅'));
 assert.ok(read('src/features/agents/AgentUsage.tsx').includes('已经生成的上周周报'));
 console.log('Cloud Skill discovery, CLI examples, contract limits and Agent UI copy are aligned.');
+
+assert.match(skill, /\| 查事件、查待办、查已经生成的报告 \| 已安装且配置的 `aimychats-cloud`/);
+assert.match(skill, /先用 `aimychats-cloud` 找事件，再用桌面 `aimychats` 查对应原文/);
+assert.match(skill, /桌面 Skill 没有直接查事件的工具/);
+assert.match(skill, /结果为空时.*不自动改用另一来源/);
