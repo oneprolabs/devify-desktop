@@ -57,6 +57,7 @@ fn recovery_import_does_not_store_keys_for_another_account() {
     let scan = ScanResult {
         roots: vec![],
         skipped: vec![],
+        empty_storage: vec![],
         accounts: vec![
             account("target", &target_key, &[3; crypto::SALT_LEN]),
             account("other", &other_key, &[4; crypto::SALT_LEN]),

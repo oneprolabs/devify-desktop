@@ -1,6 +1,8 @@
 pub(crate) mod runtime;
 mod chat;
 mod cloud;
+mod diagnostics;
+use crate::diagnostics::flow::{self, Outcome};
 use chat::{accounts_json, policy_json, sessions_json, messages_json, search_json, digest_json};
 
 use axum::extract::{Path as AxumPath, Query, State};
@@ -276,6 +278,19 @@ fn arguments<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, String
 }
 
 async fn call_tool(app_data: &Path, name: &str, params: &Value) -> Value {
+    let started = std::time::Instant::now();
+    let response = tool_response(app_data, name, params).await;
+    let (outcome, reason) = if response["isError"] == true {
+        (Outcome::Failure, "tool_failed")
+    } else {
+        (Outcome::Success, "none")
+    };
+    let stage = if cloud::operation(name).is_some() { "mcp_cloud_query" } else { "mcp_chat_query" };
+    let _ = flow::record(app_data, stage, "mcp", &flow::id(), outcome, reason, Some(flow::elapsed(started)));
+    response
+}
+
+async fn tool_response(app_data: &Path, name: &str, params: &Value) -> Value {
     if let Some(operation) = cloud::operation(name) {
         let args = match arguments::<cloud::Args>(params) {
             Ok(args) => args,
@@ -781,6 +796,8 @@ pub async fn start(
             }
         },
     };
+    let diagnostic_root = app_data.clone();
+    let listener_id = flow::id();
     let state = AppState {
         app_data,
         token,
@@ -805,10 +822,12 @@ pub async fn start(
         .route("/agent/skills", get(agent_skills))
         .route("/agent/skills/:name", get(agent_skill))
         .route("/agent/install.sh", get(agent_install_script))
+        .route_layer(axum::middleware::from_fn_with_state(diagnostic_root.clone(), diagnostics::observe))
         .with_state(state);
     let listener = match TcpListener::bind(&bind).await {
         Ok(listener) => listener,
         Err(error) => {
+            let _ = flow::record(&diagnostic_root, "agent_listener", "desktop", &listener_id, Outcome::Failure, "bind_failed", None);
             let error = format!("本机只读服务监听失败：{error}");
             if let Some(ready) = ready {
                 let _ = ready.send(Err(error.clone()));
@@ -819,6 +838,7 @@ pub async fn start(
     if let Some(ready) = ready {
         let _ = ready.send(Ok(()));
     }
+    let _ = flow::record(&diagnostic_root, "agent_listener", "desktop", &listener_id, Outcome::Success, "listening", None);
     eprintln!("wechat read-only service listening on http://{bind}");
     let served = match shutdown {
         Some(stop) => {

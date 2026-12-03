@@ -16,6 +16,7 @@ function load(path){const file=new URL(path,import.meta.url).href;if(cache.has(f
  new Function('require','module','exports',output)(name=>{
   if(name==='react')return react;
   if(name==='react/jsx-runtime')return{jsx:(type,props)=>({type,props}),jsxs:(type,props)=>({type,props})};
+  if(name==='../../shared/api/desktopInvoke')return{desktopInvoke:(...args)=>invoke(...args)};
   if(name==='@tauri-apps/api/core')return{invoke:(...args)=>invoke(...args)};
   if(name.endsWith('/i18n/locale'))return{t:x=>x,tf:(x,...args)=>x.replace(/\{(\d+)\}/g,(_,n)=>args[+n])};
   if(/\.(png|svg|ico)$/.test(name))return name;

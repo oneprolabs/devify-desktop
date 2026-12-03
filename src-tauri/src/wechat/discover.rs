@@ -36,6 +36,37 @@ pub struct ScanResult {
     pub roots: Vec<String>,
     pub accounts: Vec<Account>,
     pub skipped: Vec<String>,
+    #[serde(skip)]
+    pub(crate) empty_storage: Vec<(String, StorageState)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StorageState {
+    Discovered,
+    NotDiscovered,
+    Unreadable,
+    NoDatabases,
+}
+
+impl ScanResult {
+    pub(crate) fn storage_state(&self, account: &str) -> StorageState {
+        if self.accounts.iter().any(|entry| entry.id == account) {
+            return StorageState::Discovered;
+        }
+        self.empty_storage
+            .iter()
+            .filter(|(id, _)| id == account)
+            .map(|(_, state)| *state)
+            .find(|state| *state == StorageState::Unreadable)
+            .or_else(|| {
+                self.empty_storage
+                    .iter()
+                    .find(|(id, _)| id == account)
+                    .map(|(_, state)| *state)
+            })
+            .unwrap_or(StorageState::NotDiscovered)
+    }
 }
 
 fn home() -> Option<PathBuf> {
@@ -141,13 +172,17 @@ pub(crate) fn is_message_shard(rel: &str) -> bool {
         .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn collect_dbs(db_storage: &Path) -> Vec<DbFile> {
+fn collect_dbs(db_storage: &Path) -> (Vec<DbFile>, bool) {
     let mut dbs = Vec::new();
+    let mut unreadable = false;
     let mut stack = vec![db_storage.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(_) => continue,
+            Err(_) => {
+                unreadable = true;
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -191,7 +226,7 @@ fn collect_dbs(db_storage: &Path) -> Vec<DbFile> {
         }
     }
     dbs.sort_by(|a, b| a.rel.cmp(&b.rel));
-    dbs
+    (dbs, unreadable)
 }
 
 fn modified_secs(path: &Path) -> Option<u64> {
@@ -223,6 +258,7 @@ pub fn scan() -> ScanResult {
 
     let mut accounts = Vec::new();
     let mut skipped = Vec::new();
+    let mut empty_storage = Vec::new();
     for storage in storage_dirs {
         let Some(account_dir) = storage.parent() else {
             continue;
@@ -235,8 +271,14 @@ pub fn scan() -> ScanResult {
             skipped.push(storage.to_string_lossy().to_string());
             continue;
         }
-        let dbs = collect_dbs(&storage);
+        let (dbs, unreadable) = collect_dbs(&storage);
         if dbs.is_empty() {
+            let state = if unreadable {
+                StorageState::Unreadable
+            } else {
+                StorageState::NoDatabases
+            };
+            empty_storage.push((id, state));
             skipped.push(format!("{}（没有可读的 .db）", storage.to_string_lossy()));
             continue;
         }
@@ -268,6 +310,7 @@ pub fn scan() -> ScanResult {
             .collect(),
         accounts,
         skipped,
+        empty_storage,
     }
 }
 
@@ -276,11 +319,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn storage_state_distinguishes_absent_empty_and_unreadable_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let (dbs, unreadable) = collect_dbs(root.path());
+        assert!(dbs.is_empty() && !unreadable);
+        let (dbs, unreadable) = collect_dbs(&root.path().join("gone"));
+        assert!(dbs.is_empty() && unreadable);
+
+        let scan = ScanResult {
+            roots: vec![],
+            accounts: vec![],
+            skipped: vec![],
+            empty_storage: vec![
+                ("empty".into(), StorageState::NoDatabases),
+                ("private-target".into(), StorageState::Unreadable),
+            ],
+        };
+        assert_eq!(scan.storage_state("other"), StorageState::NotDiscovered);
+        assert_eq!(scan.storage_state("empty"), StorageState::NoDatabases);
+        assert_eq!(
+            scan.storage_state("private-target"),
+            StorageState::Unreadable
+        );
+        assert!(!serde_json::to_string(&scan)
+            .unwrap()
+            .contains("private-target"));
+    }
+
+    #[test]
     fn short_database_stays_in_the_inventory_without_becoming_plaintext() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("message")).unwrap();
         fs::write(root.path().join("message/message_1.db"), [0; 8]).unwrap();
-        let dbs = collect_dbs(root.path());
+        let (dbs, unreadable) = collect_dbs(root.path());
+        assert!(!unreadable);
         assert_eq!(dbs.len(), 1);
         assert!(dbs[0].encrypted);
         assert_eq!(dbs[0].size, 8);

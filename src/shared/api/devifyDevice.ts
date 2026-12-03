@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { desktopInvoke as invoke } from './desktopInvoke';
 
 let pending: Promise<unknown> | null = null
 

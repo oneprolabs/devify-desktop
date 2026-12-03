@@ -32,7 +32,7 @@ impl From<RequestId> for String {
     }
 }
 
-fn new_request_id() -> RequestId {
+pub(crate) fn new_request_id() -> RequestId {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let mut bytes = [0; 16];
@@ -114,7 +114,7 @@ pub trait RequestTrace {
     ) -> impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>> + Send;
 
     /// Same as [`RequestTrace::send_traced`], but with an explicit summary for a
-    /// body that cannot be cloned (multipart/streaming), so a timeout still shows
+    /// request that cannot be cloned (multipart/streaming), so a timeout still shows
     /// the request address and method.
     fn send_traced_hinted(
         self,
@@ -133,13 +133,15 @@ pub trait RequestTrace {
     ) -> impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>> + Send;
 }
 
-/// One traced attempt. `hint` supplies method/URL/body for bodies that cannot be
+/// One traced attempt. `hint` supplies method and URL for requests that cannot be
 /// cloned; otherwise the summary is read from the builder itself.
 async fn traced_send(
     builder: reqwest::RequestBuilder,
     root: &Path,
     module: Module,
     hint: Option<diagnostics::RequestInfo>,
+    flow_id: &RequestId,
+    attempt: u32,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let id = new_request_id();
     let started = std::time::Instant::now();
@@ -153,13 +155,11 @@ async fn traced_send(
         request_id: Some(id.clone()),
         server_request_id: None,
         http_status: None,
-        // The body is only kept on the outcome line, where a timeout needs it.
-        request: request.as_ref().map(diagnostics::RequestInfo::without_body),
+        request,
     };
-    let _ = diagnostics::record(root, event.clone());
+    let _ = diagnostics::record_http(root, event.clone(), flow_id, attempt);
     let result = builder.header("X-Request-ID", id.0.as_str()).send().await;
     let mut completed = event;
-    completed.request = request;
     completed.duration_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
     completed.operation = Operation::Success;
     match &result {
@@ -171,13 +171,7 @@ async fn traced_send(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| RequestId::try_from(v.to_owned()).ok())
                 .filter(|v| *v != id);
-            if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_MODIFIED {
-                // Only a failure needs the body; successful requests stay small.
-                completed.request = completed
-                    .request
-                    .as_ref()
-                    .map(diagnostics::RequestInfo::without_body);
-            } else {
+            if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_MODIFIED {
                 completed.operation = Operation::Failure;
                 completed.code = Some(Code::HttpError);
             }
@@ -193,7 +187,7 @@ async fn traced_send(
             });
         }
     }
-    let _ = diagnostics::record(root, completed);
+    let _ = diagnostics::record_http(root, completed, flow_id, attempt);
     result
 }
 
@@ -253,6 +247,7 @@ async fn send_attempts(
         policy.attempts.max(1)
     });
     let mut using_fallback = false;
+    let flow_id = new_request_id();
 
     for attempt in 1..=attempts {
         // A multipart or streamed body cannot be replayed.
@@ -263,10 +258,8 @@ async fn send_attempts(
             let remaining = RETRY_BUDGET.saturating_sub(started.elapsed());
             pending = pending.timeout(remaining.min(policy.attempt_timeout));
         }
-        let result = match &trace {
-            Some((module, hint)) => traced_send(pending, root, module.clone(), hint.clone()).await,
-            None => pending.send().await,
-        };
+        let (module, hint) = trace.clone().unwrap_or((Module::Api, None));
+        let result = traced_send(pending, root, module, hint, &flow_id, attempt).await;
         if using_fallback
             && result.as_ref().is_ok_and(|response| {
                 response.status().is_success()
@@ -312,7 +305,7 @@ impl RequestTrace for reqwest::RequestBuilder {
         root: &Path,
         module: Module,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        traced_send(self, root, module, None).await
+        traced_send(self, root, module, None, &new_request_id(), 1).await
     }
 
     async fn send_traced_hinted(
@@ -321,7 +314,7 @@ impl RequestTrace for reqwest::RequestBuilder {
         module: Module,
         hint: diagnostics::RequestInfo,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        traced_send(self, root, module, Some(hint)).await
+        traced_send(self, root, module, Some(hint), &new_request_id(), 1).await
     }
 
     async fn send_traced_retrying(
@@ -407,19 +400,20 @@ mod tests {
             .map(|line| line.as_str().unwrap())
             .collect();
         assert_eq!(lines.len(), 6);
-        assert!(lines[0].contains(&format!("request_id={}", ids[0])));
-        assert!(lines[1].contains(&format!("request_id={}", ids[0])));
-        assert!(lines[3].contains(&format!("request_id={}", ids[1])));
-        assert!(lines[3].contains("status=503"));
-        assert!(lines[3].contains("code=HTTP_ERROR"));
-        assert!(lines[3].contains("server_request_id=gateway-456"));
-        assert!(!lines[5].contains("server_request_id"));
+        assert!(lines.iter().filter(|line| line.contains(&format!("request_id={}", ids[0]))).count() == 2);
+        let gateway = lines.iter().find(|line| line.contains("status=503")).unwrap();
+        assert!(gateway.contains(&format!("request_id={}", ids[1])));
+        assert!(gateway.contains("code=HTTP_ERROR"));
+        assert!(gateway.contains("server_request_id=gateway-456"));
+        let rejected = lines.iter().find(|line| line.contains("status=400")).unwrap();
+        assert!(!rejected.contains("server_request_id"));
         // Credentials never reach the log; the address and method do.
         assert!(!logs.to_string().contains("private-credential"));
         assert!(!logs.to_string().contains("secret"));
         assert!(lines[0].contains("method=GET"));
         assert!(lines[0].contains("url=http://127.0.0.1:"));
-        assert!(lines[0].contains("token=***"));
+        assert!(!lines[0].contains("token="));
+        assert!(!logs.to_string().contains("private-account"));
     }
 
     #[test]
@@ -712,7 +706,10 @@ mod tests {
         assert!(failed.contains("code=NETWORK_CONNECT"));
         assert!(failed.contains("method=POST"));
         assert!(failed.contains("url=http://127.0.0.1:"));
-        assert!(failed.contains(r#""password":"***""#));
+        assert!(!failed.contains("body="));
+        let first = failed.split_whitespace().find(|field| field.starts_with("flow_id=")).unwrap();
+        assert!(lines[3].as_str().unwrap().contains(first));
+        assert!(lines[3].as_str().unwrap().contains("attempt=2"));
         assert!(!logs.to_string().contains(r#""password":"b""#));
         assert!(lines[3].as_str().unwrap().contains("code=NETWORK_CONNECT"));
     }

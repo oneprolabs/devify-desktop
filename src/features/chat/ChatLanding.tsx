@@ -1,6 +1,7 @@
 import { t, tf } from '../../shared/i18n/locale';
 import { useEffect, useState } from 'react';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { isTauri } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { ConnectorIcon } from '../connectors/Connectors';
 import { currentAccount, detectTitleFor, useConnectorDetect, type ChatAccount } from '../connectors/connectorDetect';
 import { useTaskRuntime } from '../tasks/taskRuntime';

@@ -246,7 +246,7 @@ fn validate(draft: &Draft) -> Result<(), String> {
     }
     image_bytes(draft)?;
     if let Some(value) = &draft.diagnostics {
-        if value.to_string().len() > 400 * 1024 {
+        if value.to_string().len() > diagnostics::SNAPSHOT_MAX_BYTES {
             return Err("诊断内容过大或无效。".into());
         }
         match value.get("schema_version").and_then(|v| v.as_u64()) {
@@ -399,8 +399,36 @@ pub fn feedback_diagnostics(app: AppHandle, hours: u32) -> serde_json::Value {
 }
 
 #[tauri::command]
-pub fn diagnostic_record(app: AppHandle, event: diagnostics::EventInput) -> Result<(), String> {
+pub fn diagnostic_record(app: AppHandle, mut event: diagnostics::EventInput) -> Result<(), String> {
+    // The webview may report UI outcomes only, never HTTP metadata or payloads.
+    event.request = None;
+    event.request_id = None;
+    event.server_request_id = None;
+    event.http_status = None;
     diagnostics::record(&crate::app_data(&app), event)
+}
+
+#[tauri::command]
+pub fn diagnostic_flow(
+    app: AppHandle,
+    command: String,
+    id: String,
+    outcome: diagnostics::flow::Outcome,
+    reason: Option<diagnostics::flow::UiReason>,
+    duration_ms: Option<u64>,
+) -> Result<(), String> {
+    let stage = diagnostics::flow::command_stage(&command).ok_or("未知诊断阶段。")?;
+    if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("诊断编号无效。".into());
+    }
+    let reason = reason.map_or_else(|| match outcome {
+        diagnostics::flow::Outcome::Failure => "operation_failed",
+        diagnostics::flow::Outcome::Skipped => "superseded_or_blocked",
+        _ => "none",
+    }, diagnostics::flow::UiReason::as_str);
+    diagnostics::flow::record(
+        &crate::app_data(&app), stage, "desktop_ui", &id, outcome, reason, duration_ms,
+    )
 }
 
 /// Request body for `POST /api/v1/feedbacks` and the `feedback.json` inside the ZIP bundle.
@@ -507,25 +535,17 @@ async fn post_feedback(
     base: &str,
     token: &str,
     form: reqwest::multipart::Form,
-    screenshots: usize,
 ) -> Result<(reqwest::StatusCode, String), String> {
     let url = format!("{base}/api/v1/feedbacks");
     let response = crate::http_client::upload()
         .post(&url)
         .bearer_auth(token)
         .multipart(form)
-        // A multipart body cannot be cloned, so pass the summary explicitly: a
-        // timeout must still name the address and what was being sent.
+        // A multipart request cannot be cloned, so pass the route explicitly.
         .send_traced_hinted(
             root,
             diagnostics::Module::Feedback,
-            diagnostics::request_hint(
-                "POST",
-                &url,
-                Some(format!(
-                    "multipart: payload + {screenshots} screenshot(s), body not captured"
-                )),
-            ),
+            diagnostics::request_hint("POST", &url),
         )
         .await
         .map_err(|e| crate::devify_network_message("提交反馈失败，草稿已保留", &e))?;
@@ -571,7 +591,6 @@ async fn send_feedback(
     token: &str,
     draft: &Draft,
 ) -> Result<serde_json::Value, String> {
-    let screenshots = draft.screenshots.len();
     let attempts = fallback_attempts(draft);
     let last = attempts.len() - 1;
     let mut sent = attempts[0];
@@ -583,7 +602,6 @@ async fn send_feedback(
             base,
             token,
             feedback_form(draft, attempt.0, attempt.1)?,
-            screenshots,
         )
         .await?;
         let retry = index < last && unsupported_field(posted.0, &posted.1);
@@ -837,6 +855,44 @@ mod tests {
             .unwrap()
             .contains("server_request_id=server-456"));
         assert!(lines[0].as_str().unwrap().contains("status=503"));
+    }
+
+    #[test]
+    fn busy_diagnostic_snapshot_is_accepted_and_keeps_the_newest_checks() {
+        use std::fmt::Write as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("diagnostics");
+        fs::create_dir_all(&dir).unwrap();
+        let at = chrono::Local::now();
+        let mut raw = String::new();
+        let fixture = "格式\"".repeat(75);
+        for check_id in 0..720 {
+            let body = serde_json::json!({"check_id": check_id, "fixture": fixture});
+            writeln!(
+                raw,
+                "{}\tWARN\twechat.backup_check\t{body}",
+                at.to_rfc3339()
+            )
+            .unwrap();
+        }
+        assert!(
+            raw.len() < 512 * 1024,
+            "the log fits in an ordinary daily file"
+        );
+        fs::write(
+            dir.join(format!("events-{}.log", at.format("%Y-%m-%d"))),
+            raw,
+        )
+        .unwrap();
+
+        let mut draft = draft_with(Environment::default());
+        let snapshot = diagnostics::snapshot(root.path(), 0);
+        let lines = snapshot["lines"].as_array().unwrap();
+        assert!(lines.iter().any(|line| line.as_str().unwrap().contains(r#""check_id":719"#)));
+        assert!(lines.last().unwrap().as_str().unwrap().contains("diagnostics.coverage"));
+        draft.diagnostics = Some(snapshot);
+        validate(&draft).expect("a generated snapshot must fit the feedback byte limit");
     }
 
     /// Serve `responses` in order and return the request line, headers and body of each

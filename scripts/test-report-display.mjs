@@ -87,6 +87,7 @@ const mocks = {
   react,
   './enCatalog': { en },
   'react/jsx-runtime': jsx,
+  '../../shared/api/desktopInvoke': { desktopInvoke: (...args) => invoke(...args) },
   '@tauri-apps/api/core': { invoke: (...args) => invoke(...args), isTauri: () => true },
   '../../shared/ui/SidebarResizeHandle': { SidebarResizeHandle: () => null },
   '../../shared/ui/LoadingSkeleton': { LoadingPage: () => null, LoadingSkeleton: () => null },

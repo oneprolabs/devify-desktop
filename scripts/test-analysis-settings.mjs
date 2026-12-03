@@ -26,6 +26,7 @@ function load(file) {
   new Function('require','module','exports',output)(name=>{
     if(name==='react')return react;
     if(name==='react/jsx-runtime')return jsx;
+    if(name==='../../shared/api/desktopInvoke')return{desktopInvoke:(...args)=>invoke(...args)};
     if(name==='@tauri-apps/api/core')return{invoke:(...args)=>invoke(...args)};
     if(['../../shared/i18n/locale', '../i18n/locale'].includes(name))return translate;
     if(name==='../settings/settingsModel')return{defaultSettings:()=>({devify:{active_space_id:null}}),mergeSettings:value=>value};

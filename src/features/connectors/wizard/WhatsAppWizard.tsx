@@ -1,7 +1,7 @@
 import { t, tf } from '../../../shared/i18n/locale';
 import { errorText, whatsAppReadErrorCode } from '../../../shared/i18n/errorText';
 import { useEffect, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../../shared/api/desktopInvoke';
 import { detectTitleFor, useConnectorDetect } from '../connectorDetect';
 import { WhitelistSettings } from '../../settings/Settings';
 import { type AppSettings, requireSettingsRevision } from '../../settings/settingsModel';

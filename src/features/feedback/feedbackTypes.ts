@@ -5,8 +5,19 @@ export function diagnosticText(snapshot: DiagnosticSnapshot | null): string {
   if (snapshot.lines) return snapshot.lines.join('\n');
   return JSON.stringify(snapshot, null, 2);
 }
+const isCoverageMarker = (line: string) => line.includes('\tdiagnostics.coverage\t');
 export function diagnosticCount(snapshot: DiagnosticSnapshot | null): number {
-  return snapshot?.lines?.length ?? snapshot?.events?.length ?? 0;
+  return snapshot?.lines?.filter(line => !isCoverageMarker(line)).length ?? snapshot?.events?.length ?? 0;
+}
+export function diagnosticCoverageLimited(snapshot: DiagnosticSnapshot): boolean {
+  return snapshot.lines?.some(isCoverageMarker) ?? false;
+}
+export function diagnosticBounds(snapshot: DiagnosticSnapshot | null): [string, string] | null {
+  const times = snapshot?.lines?.filter(line => !isCoverageMarker(line))
+    .map(line => Date.parse(line.split('\t', 1)[0])).filter(Number.isFinite);
+  if (!times?.length) return null;
+  const format = (time: number) => new Date(time).toLocaleString();
+  return [format(Math.min(...times)), format(Math.max(...times))];
 }
 export type FeedbackDraft = {
   client_id: string; environment: { app_version: string; platform: string; arch: string; os_version: string; wechat_version: string }; related_batch_ids: number[]; receiver: string; owner_id: number | null;

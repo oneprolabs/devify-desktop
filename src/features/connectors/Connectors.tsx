@@ -1,7 +1,8 @@
 import { t, tf, ctf } from '../../shared/i18n/locale';
 import { errorText } from '../../shared/i18n/errorText';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { isTauri } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { type AppSettings, mergeSettings, requireSettingsRevision, settingsSaveError } from '../settings/settingsModel';
 import { detectTitle, detectTitleFor, useConnectorDetect } from './connectorDetect';
 import { useTaskRuntime } from '../tasks/taskRuntime';

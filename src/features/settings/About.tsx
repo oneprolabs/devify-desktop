@@ -1,7 +1,7 @@
 import { t, tf, ctf } from '../../shared/i18n/locale';
 import { errorText } from '../../shared/i18n/errorText';
 import { useEffect, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import appIcon from '../../assets/app-icon.png';
 import appMark from '../../assets/app-mark-transparent.png';
 import { APP_IDENTIFIER } from '../../shared/api/buildFlavor';
