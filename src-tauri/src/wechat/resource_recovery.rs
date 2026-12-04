@@ -58,8 +58,9 @@ pub(super) fn revalidate(
 mod tests {
     use std::fs;
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
 
-    use super::super::decrypt::{decrypt_account, decrypt_account_with_recovery};
+    use super::super::decrypt::{decrypt_account, decrypt_account_with_recovery, ReadFailure};
     use super::super::discover::{Account, DbFile};
     use super::keys::KeyStore;
     use super::*;
@@ -130,6 +131,30 @@ mod tests {
         let outcomes = decrypt_account(temp.path(), &account, &store, true, true);
         assert_eq!(outcomes[0].status, "no-key");
         assert!(verify_wechat_backup_read(&account.id, Some(rel), &outcomes, None).is_err());
+
+        // Keep the database readable while denying writes to the key store.
+        let key_dir = key_store.parent().unwrap();
+        let original_permissions = fs::metadata(key_dir).unwrap().permissions();
+        fs::set_permissions(key_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let blocked = decrypt_account_with_recovery(
+            temp.path(),
+            &account,
+            &store,
+            true,
+            true,
+            Some(&passphrase_file),
+        );
+        fs::set_permissions(key_dir, original_permissions).unwrap();
+        assert_eq!(blocked[0].status, "failed");
+        assert_eq!(blocked[0].failure, Some(ReadFailure::RecoveryKeyWrite));
+        assert!(matches!(
+            verify_wechat_backup_read(&account.id, Some(rel), &blocked, None),
+            Err(crate::task_runtime::WechatBackupReadError::Read(_))
+        ));
+        assert_eq!(
+            keys::lookup(&keys::load(&key_store), &account.id, rel),
+            keys::lookup(&store, &account.id, rel)
+        );
 
         let outcomes = decrypt_account_with_recovery(
             temp.path(),
