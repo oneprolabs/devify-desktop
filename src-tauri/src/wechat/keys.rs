@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::crypto;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct KeyEntry {
     pub enc_key: String,
     pub salt: String,
@@ -95,6 +95,20 @@ pub(crate) fn load_with_status(path: &Path) -> (KeyStore, LoadStatus) {
         },
     };
     (KeyStore::default(), status)
+}
+
+pub(crate) fn edit<T>(
+    path: &Path,
+    update: impl FnOnce(&mut KeyStore) -> (T, bool),
+) -> Result<T, String> {
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut store = load(path);
+    let (value, changed) = update(&mut store);
+    if changed {
+        save(path, &store)?;
+    }
+    Ok(value)
 }
 
 pub fn save(path: &Path, store: &KeyStore) -> Result<(), String> {

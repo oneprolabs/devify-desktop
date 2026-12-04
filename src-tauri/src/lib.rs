@@ -5657,7 +5657,15 @@ fn read_new_wechat_data(
     apply_wal: bool,
     only_chat: bool,
 ) -> Result<Vec<DecryptOutcome>, String> {
-    let outcomes = decrypt::decrypt_account(data, account, store, apply_wal, only_chat);
+    let passphrase_file = saved_key_path();
+    let outcomes = decrypt::decrypt_account_with_recovery(
+        data,
+        account,
+        store,
+        apply_wal,
+        only_chat,
+        Some(&passphrase_file),
+    );
     if outcomes
         .iter()
         .any(|outcome| outcome.rel == "head_image/head_image.db" && outcome.status == "ok")
@@ -5977,18 +5985,17 @@ fn count_cached_dbs(dir: &Path) -> usize {
 async fn wechat_clear_keys(app: AppHandle, account_id: Option<String>) -> Result<String, String> {
     let data = app_data(&app);
     let path = keys::store_path(&data);
-    let mut store = keys::load(&path);
     let target = account_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty());
-    let removed = match target {
-        Some(id) => keys::remove_account(&mut store, id),
-        None => keys::remove_all(&mut store),
-    };
-    if removed > 0 {
-        keys::save(&path, &store)?;
-    }
+    let removed = keys::edit(&path, |store| {
+        let removed = match target {
+            Some(id) => keys::remove_account(store, id),
+            None => keys::remove_all(store),
+        };
+        (removed, removed > 0)
+    })?;
     // Keys alone do not lock the data back up: the decrypted snapshot sits in the cache and would
     // keep being served. Drop it together with the keys so the next attempt has to prove a key.
     let cached = match target {
@@ -6122,12 +6129,14 @@ fn import_key_text(
     let candidates = keys::parse_candidates(text)?;
     let data = app_data(app);
     let path = keys::store_path(&data);
-    let mut store: KeyStore = keys::load(&path);
     let scan = discover::scan();
-    let stats = apply_candidates(&mut store, &scan, &candidates, selected, target_only);
+    let stats = keys::edit(&path, |store| {
+        let stats = apply_candidates(store, &scan, &candidates, selected, target_only);
+        let changed = stats.matched > 0;
+        (stats, changed)
+    })?;
 
     if stats.matched > 0 {
-        keys::save(&path, &store)?;
         let mut check = WechatBackupCheck::new(WechatBackupTrigger::KeyImport);
         check.saved_key_entries = Some(stats.matched);
         check.record(&data);

@@ -8,6 +8,7 @@ pub mod image_key;
 pub mod keys;
 pub mod media;
 pub mod query;
+mod resource_recovery;
 pub mod voice;
 pub mod wal;
 

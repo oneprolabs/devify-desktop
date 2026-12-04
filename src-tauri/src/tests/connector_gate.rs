@@ -14,7 +14,10 @@ fn body_of(name: &str) -> &'static str {
 
 #[test]
 fn decrypt_account_is_not_blocked_by_install_detection() {
-    let calls: Vec<usize> = LIB.match_indices("decrypt::decrypt_account(").map(|(at, _)| at).collect();
+    let calls: Vec<usize> = LIB
+        .match_indices("decrypt::decrypt_account_with_recovery(")
+        .map(|(at, _)| at)
+        .collect();
     assert_eq!(calls.len(), 1, "decrypt_account must only be called from read_new_wechat_data");
     let gate = LIB.find("fn read_new_wechat_data(").unwrap();
     assert!(calls[0] > gate && calls[0] - gate < 800);
