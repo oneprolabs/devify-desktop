@@ -11,7 +11,7 @@ use std::time::UNIX_EPOCH;
 use super::crypto;
 use super::discover::{Account, DbFile};
 use super::keys::{self, KeyStore};
-use super::wal;
+use super::{resource_recovery, wal};
 
 #[derive(Serialize, Clone, Debug)]
 pub struct DecryptOutcome {
@@ -173,11 +173,21 @@ fn failed(
     }
 }
 
+#[cfg(test)]
 fn validated_key(
     db: &DbFile,
     account: &str,
     store: &KeyStore,
 ) -> Result<([u8; crypto::SALT_LEN], [u8; crypto::KEY_LEN]), DecryptOutcome> {
+    validate_key(db, account, store, None).map(|(salt, key, _)| (salt, key))
+}
+
+fn validate_key(
+    db: &DbFile,
+    account: &str,
+    store: &KeyStore,
+    passphrase_file: Option<&Path>,
+) -> Result<([u8; crypto::SALT_LEN], [u8; crypto::KEY_LEN], bool), DecryptOutcome> {
     let no_key = |failure, message| {
         let mut outcome = failed(account, &db.rel, failure, message);
         outcome.status = "no-key".into();
@@ -210,16 +220,25 @@ fn validated_key(
         .and_then(|key| key.try_into().ok())
         .ok_or_else(|| no_key(ReadFailure::KeyInvalid, "保存的密钥格式无效。"))?;
     if !crypto::verify_key(&page, &enc_key) {
-        let salt_changed = hex::decode(&entry.salt)
+        let saved_salt = hex::decode(&entry.salt)
             .ok()
-            .filter(|saved| saved.len() == salt.len())
-            .map(|saved| saved.as_slice() != salt);
+            .filter(|saved| saved.len() == salt.len());
+        let salt_changed = saved_salt.as_deref().map(|saved| saved != salt);
+        if let Some(new_key) = passphrase_file
+            .filter(|_| db.rel == resource_recovery::DATABASE && salt_changed == Some(true))
+            .zip(saved_salt.as_deref())
+            .and_then(|(path, previous_salt)| {
+                resource_recovery::revalidate(&page, &enc_key, previous_salt, path)
+            })
+        {
+            return Ok((salt, new_key, true));
+        }
         return Err(no_key(
             ReadFailure::PageOneAuth { salt_changed },
             "已保存的密钥未通过数据库首页校验。",
         ));
     }
-    Ok((salt, enc_key))
+    Ok((salt, enc_key, false))
 }
 
 /// Copy a plaintext database together with its WAL so SQLite can see the latest committed state.
@@ -492,13 +511,26 @@ pub fn decrypt_account(
     apply_wal: bool,
     only_chat: bool,
 ) -> Vec<DecryptOutcome> {
+    decrypt_account_with_recovery(app_data_dir, account, store, apply_wal, only_chat, None)
+}
+
+pub(crate) fn decrypt_account_with_recovery(
+    app_data_dir: &Path,
+    account: &Account,
+    store: &KeyStore,
+    apply_wal: bool,
+    only_chat: bool,
+    passphrase_file: Option<&Path>,
+) -> Vec<DecryptOutcome> {
     // Explicit refreshes and the automatic coordinator share the same atomic outputs.
     static DECRYPT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _serial = DECRYPT_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let recovery_store = passphrase_file.map(|_| keys::store_path(app_data_dir));
     let cache = cache_dir(app_data_dir, &account.id);
     let _ = fs::create_dir_all(&cache);
     let mut meta = load_meta(&cache);
     let mut outcomes = Vec::new();
+    let mut recovered = None;
 
     for db in account
         .dbs
@@ -529,7 +561,7 @@ pub fn decrypt_account(
             continue;
         }
         let key = if db.encrypted {
-            match validated_key(db, &account.id, store) {
+            match validate_key(db, &account.id, store, passphrase_file) {
                 Ok(key) => Some(key),
                 Err(outcome) => {
                     outcomes.push(outcome);
@@ -542,8 +574,12 @@ pub fn decrypt_account(
 
         let key_salt = key
             .as_ref()
-            .map_or_else(String::new, |(salt, _)| hex::encode(salt));
-        if let Some(entry) = meta.entries.get(&db.rel) {
+            .map_or_else(String::new, |(salt, _, _)| hex::encode(salt));
+        if let Some(entry) = meta
+            .entries
+            .get(&db.rel)
+            .filter(|_| !key.as_ref().is_some_and(|(_, _, recovered)| *recovered))
+        {
             // Reuse only a snapshot produced from the current, authenticated page salt.
             let matching_key = !db.encrypted || entry.key_salt == key_salt;
             if entry.src_size == src_size
@@ -568,7 +604,7 @@ pub fn decrypt_account(
                 continue;
             }
 
-            if let Some((salt, enc_key)) = key.as_ref().filter(|_| {
+            if let Some((salt, enc_key, _)) = key.as_ref().filter(|_| {
                 replay_wal && matching_key
                     && entry.src_size == src_size
                     && entry.src_mtime == src_mtime
@@ -611,7 +647,7 @@ pub fn decrypt_account(
             }
         }
 
-        let Some((salt, enc_key)) = key else {
+        let Some((salt, enc_key, did_recover)) = key else {
             match copy_plaintext(db, &out) {
                 Ok(size) => {
                     meta.entries.insert(
@@ -655,6 +691,9 @@ pub fn decrypt_account(
         );
         outcome.account = account.id.clone();
         if outcome.status == "ok" {
+            if did_recover {
+                recovered = Some((salt, enc_key));
+            }
             let out_size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
             meta.entries.insert(
                 db.rel.clone(),
@@ -673,6 +712,21 @@ pub fn decrypt_account(
     }
 
     save_meta(&cache, &meta);
+    if let Some(((salt, key), path)) = recovered
+        .zip(recovery_store)
+        .filter(|(_, path)| *path == keys::store_path(app_data_dir))
+    {
+        let rel = resource_recovery::DATABASE;
+        // Preserve concurrent revocation or a newer explicitly imported key.
+        let previous = keys::lookup(store, &account.id, rel);
+        let _ = keys::edit(&path, |latest| {
+            let changed = previous.is_some() && keys::lookup(latest, &account.id, rel) == previous;
+            if changed {
+                keys::store_key(latest, &account.id, rel, &key, &salt, "已授权口令恢复");
+            }
+            ((), changed)
+        });
+    }
     outcomes
 }
 
