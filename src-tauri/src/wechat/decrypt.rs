@@ -49,6 +49,8 @@ pub(crate) enum ReadFailure {
     PageAuth,
     Decrypt,
     SnapshotIo,
+    RecoveryKeyWrite,
+    RecoveryKeyChanged,
     Wal,
 }
 
@@ -530,7 +532,6 @@ pub(crate) fn decrypt_account_with_recovery(
     let _ = fs::create_dir_all(&cache);
     let mut meta = load_meta(&cache);
     let mut outcomes = Vec::new();
-    let mut recovered = None;
 
     for db in account
         .dbs
@@ -692,7 +693,22 @@ pub(crate) fn decrypt_account_with_recovery(
         outcome.account = account.id.clone();
         if outcome.status == "ok" {
             if did_recover {
-                recovered = Some((salt, enc_key));
+                let persisted = recovery_store
+                    .as_deref()
+                    .filter(|path| *path == keys::store_path(app_data_dir))
+                    .ok_or(ReadFailure::RecoveryKeyChanged)
+                    .and_then(|path| {
+                        persist_recovered_key(path, &account.id, store, &salt, &enc_key)
+                    });
+                if let Err(reason) = persisted {
+                    outcomes.push(failed(
+                        &account.id,
+                        &db.rel,
+                        reason,
+                        "附件索引恢复后的密钥未能保存，将重新检查。",
+                    ));
+                    continue;
+                }
             }
             let out_size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
             meta.entries.insert(
@@ -712,27 +728,79 @@ pub(crate) fn decrypt_account_with_recovery(
     }
 
     save_meta(&cache, &meta);
-    if let Some(((salt, key), path)) = recovered
-        .zip(recovery_store)
-        .filter(|(_, path)| *path == keys::store_path(app_data_dir))
-    {
-        let rel = resource_recovery::DATABASE;
-        // Preserve concurrent revocation or a newer explicitly imported key.
-        let previous = keys::lookup(store, &account.id, rel);
-        let _ = keys::edit(&path, |latest| {
-            let changed = previous.is_some() && keys::lookup(latest, &account.id, rel) == previous;
-            if changed {
-                keys::store_key(latest, &account.id, rel, &key, &salt, "已授权口令恢复");
-            }
-            ((), changed)
-        });
-    }
     outcomes
+}
+
+fn persist_recovered_key(
+    path: &Path,
+    account: &str,
+    store: &KeyStore,
+    salt: &[u8],
+    key: &[u8],
+) -> Result<(), ReadFailure> {
+    let rel = resource_recovery::DATABASE;
+    let previous = keys::lookup(store, account, rel);
+    let encoded_key = hex::encode(key);
+    let encoded_salt = hex::encode(salt);
+    let persisted = keys::edit(path, |latest| {
+        let current = keys::lookup(latest, account, rel);
+        if current.is_some_and(|entry| entry.enc_key == encoded_key && entry.salt == encoded_salt) {
+            return (true, false);
+        }
+        // Preserve concurrent revocation or a newer explicitly imported key.
+        if previous.is_none() || current != previous {
+            return (false, false);
+        }
+        keys::store_key(latest, account, rel, key, salt, "已授权口令恢复");
+        (true, true)
+    })
+    .map_err(|_| ReadFailure::RecoveryKeyWrite)?;
+    persisted
+        .then_some(())
+        .ok_or(ReadFailure::RecoveryKeyChanged)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_key_preserves_revocation_and_accepts_an_identical_import() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("keys.json");
+        let account = "account";
+        let rel = resource_recovery::DATABASE;
+        let salt = [2; crypto::SALT_LEN];
+        let key = [2; crypto::KEY_LEN];
+        let mut previous = KeyStore::default();
+        keys::store_key(
+            &mut previous,
+            account,
+            rel,
+            &[1; crypto::KEY_LEN],
+            &[1; crypto::SALT_LEN],
+            "old",
+        );
+
+        assert_eq!(
+            persist_recovered_key(&path, account, &previous, &salt, &key),
+            Err(ReadFailure::RecoveryKeyChanged)
+        );
+        assert!(!path.exists());
+
+        let mut imported = KeyStore::default();
+        keys::store_key(&mut imported, account, rel, &key, &salt, "import");
+        keys::save(&path, &imported).unwrap();
+        assert_eq!(
+            persist_recovered_key(&path, account, &previous, &salt, &key),
+            Ok(())
+        );
+        let saved = keys::load(&path);
+        assert_eq!(
+            keys::lookup(&saved, account, rel),
+            keys::lookup(&imported, account, rel)
+        );
+    }
 
     #[test]
     fn business_metadata_upgrade_defers_messages_and_preserves_existing_cache() {
