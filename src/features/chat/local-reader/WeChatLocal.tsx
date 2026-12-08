@@ -178,12 +178,10 @@ export default function WeChatLocal({
   wizardInstall = { ready: null, message: '' },
   onWizardInstallRecheck,
   onWizardStep,
-  focusConversation,
-  focusMessageId,
+  focusedSession,
   searchKeyword = '',
   searchAdvance = 0,
   onClearSearch,
-  sessionRevision = 0,
   messageRevision = 0,
   avatarRevision = 0,
   refreshOnWake = false,
@@ -206,13 +204,12 @@ export default function WeChatLocal({
   wizardInstall?: { ready: boolean | null; message: string };
   onWizardInstallRecheck?: () => void;
   onWizardStep?: (step: string) => void;
-  focusConversation?: string | null;
-  focusMessageId?: string | number | null;
+  /** The session already resolved by the embedding page. */
+  focusedSession?: SessionItem;
   /** Keyword typed in the embedding page's header. Highlights matches in the open chat. */
   searchKeyword?: string;
   searchAdvance?: number;
   onClearSearch?: () => void;
-  sessionRevision?: number;
   messageRevision?: number;
   avatarRevision?: number;
   refreshOnWake?: boolean;
@@ -220,7 +217,7 @@ export default function WeChatLocal({
   accountId?: string | null;
   accountDisplay?: string | null;
   /** Reports loaded and selected messages to the page-level actions. */
-  onChatState?: (state: { active: boolean; messages: number; selected: number; agentReady: boolean; agentName: string; agentModel: string }) => void;
+  onChatState?: (state: { accountId: string; username: string | null; messages: number; selected: number; agentReady: boolean; agentName: string; agentModel: string }) => void;
   /** Only the newest unfiltered page can change the embedding sidebar's preview. */
   onLatestMessage?: (accountId: string, username: string, message: MessageItem | null) => void;
   onMessageRefreshFailed?: (accountId: string, username: string) => void;
@@ -243,14 +240,16 @@ export default function WeChatLocal({
   const accountSwitchLock = useRef(false);
   const [accountSwitching, setAccountSwitching] = useState(false);
   const [busy, setBusy] = useState<'scan' | 'import' | 'messages' | 'search' | 'work' | 'explore' | 'ai' | null>(null);
-  const [sessions, setSessions] = useState<SessionItem[]>([]);
+  const [loadedSessions, setSessions] = useState<SessionItem[]>([]);
+  const sessions = useMemo(() => focusedSession ? [focusedSession] : loadedSessions, [focusedSession, loadedSessions]);
+  const focusConversation = focusedSession?.username;
   const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const [active, setActive] = useState<SessionItem | null>(null);
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [localMissing, setLocalMissing] = useState<string | null>(null);
   /** Keyword from the embedding page's header, used for in-conversation search. */
   const messagesRef = useRef<MessageItem[]>([]);
-  const recentMessages = useRef(new Map<string, { messages: MessageItem[]; hasMore: boolean }>());
+  const latestPages = useRef(new Map<string, MessageItem[]>());
   const sessionRequest = useRef(0);
   const messageRefreshRequest = useRef<number | null>(null);
   const [refreshingMessages, setRefreshingMessages] = useState(false);
@@ -302,9 +301,11 @@ export default function WeChatLocal({
   const [whitelistConfigured, setWhitelistConfigured] = useState<boolean | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const [messageRefreshError, setMessageRefreshError] = useState<{ accountId: string; username: string; message: string } | null>(null);
-  const shownError = error || (messageRefreshError?.accountId === accountId && messageRefreshError.username === active?.username
-    ? messageRefreshError.message : '');
+  const [messagePageError, setMessagePageError] = useState('');
+  const [messageReadError, setMessageReadError] = useState<{ accountId: string; username: string; message: string; opening: boolean } | null>(null);
+  const currentReadError = messageReadError?.accountId === accountId && messageReadError.username === active?.username ? messageReadError : null;
+  const shownError = error || currentReadError?.message || messagePageError;
+  const readingMessages = busy === 'messages' || refreshingMessages;
   const [mobilePane, setMobilePane] = useState<'list' | 'chat'>('list');
 
   const messageRef = useRef<HTMLDivElement | null>(null);
@@ -318,7 +319,6 @@ export default function WeChatLocal({
     anchor?: { row: HTMLElement; top: number } | null;
   } | null>(null);
   const pendingHighlight = useRef<string>('');
-  const pendingFocusMessage = useRef<string>('');
   const syncLock = useRef(false);
   const wakeRefreshAllowed = useRef(false);
   wakeRefreshAllowed.current = refreshOnWake && wechatEnabled && !searchKeyword.trim();
@@ -337,7 +337,17 @@ export default function WeChatLocal({
   const [playingVoice, setPlayingVoice] = useState<string | null>(null);
   const [loadingVoice, setLoadingVoice] = useState<string | null>(null);
   const voicePlayer = useRef<HTMLAudioElement | null>(null);
-  useEffect(() => () => { voicePlayer.current?.pause(); }, [accountId, active?.username]);
+  // A message refresh must not invalidate playback in the same conversation.
+  const voicePlaybackRequest = useRef(0);
+  useLayoutEffect(() => {
+    setLoadingVoice(null);
+    setPlayingVoice(null);
+    return () => {
+      voicePlaybackRequest.current += 1;
+      voicePlayer.current?.pause();
+      voicePlayer.current = null;
+    };
+  }, [accountId, active?.username]);
 
   useEffect(() => {
     void invoke<{ chat?: { sync_interval_seconds?: number }; connectors?: { wechat_enabled?: boolean; whatsapp_enabled?: boolean } }>('app_settings_get')
@@ -379,15 +389,21 @@ export default function WeChatLocal({
   }, [pinnedAccountId]);
 
   const account = useMemo(() => scan?.accounts.find(a => a.id === accountId) ?? null, [scan, accountId]);
-  const ready = sessionsLoaded && sessions.length > 0;
+  const ready = focusedSession ? Boolean(account && account.id === pinnedAccountId) : sessionsLoaded && sessions.length > 0;
   const locked = sessionsLoaded && sessions.length === 0;
   const needsWhitelist = sessionsLoaded && whitelistConfigured === false;
+  const focusPending = Boolean(focusConversation && focusConversation !== active?.username);
 
-  const focusLookup = useRef('');
   const focusConversationRef = useRef(focusConversation);
   focusConversationRef.current = focusConversation;
+  const isActiveChat = useCallback((id: string, username: string) => readerAccount.current === id
+    && activeRef.current === username && !clearingRef.current
+    && (!focusConversationRef.current || focusConversationRef.current === username), []);
+  useLayoutEffect(() => () => { activeRef.current = null; }, []);
+
   const loadSessions = useCallback(
     async (id: string) => {
+      if (focusConversationRef.current) return;
       if (!id) {
         setWhitelistConfigured(null);
         return;
@@ -396,16 +412,13 @@ export default function WeChatLocal({
         const stored = await invoke<{ chat?: { allowed_usernames?: Record<string, string[]> } }>('app_settings_get');
         const allowed = stored.chat?.allowed_usernames?.[id] ?? [];
         setWhitelistConfigured(allowed.length > 0);
-        const list = await invoke<SessionItem[]>('chat_sessions', { accountId: id, focusUsername: focusConversationRef.current || undefined });
-        const focus = focusConversationRef.current;
-        const shown = !list.length && focus ? [{ username: focus, display: focus, is_group: focus.endsWith('@chatroom') || focus.endsWith('@qy_g'), last_time: null, member_count: null, preview: null, unread: null }] : list;
-        setSessions(shown);
+        const list = await invoke<SessionItem[]>('chat_sessions', { accountId: id });
+        setSessions(list);
         setSessionsLoaded(true);
-        return shown;
+        return list;
       } catch (e) {
         const message = String(e);
-        const focus = focusConversationRef.current;
-        setSessions(focus ? [{ username: focus, display: focus, is_group: focus.endsWith('@chatroom') || focus.endsWith('@qy_g'), last_time: null, member_count: null, preview: null, unread: null }] : []);
+        setSessions([]);
         setSessionsLoaded(true);
         setWhitelistConfigured(null);
         // Before the first decrypt there is simply no session.db; that is the
@@ -420,7 +433,8 @@ export default function WeChatLocal({
   const resetMessageRefresh = useCallback(() => {
     messageRefreshRequest.current = null;
     setRefreshingMessages(false);
-    setMessageRefreshError(null);
+    setMessagePageError('');
+    setMessageReadError(null);
   }, []);
 
   /** Drop every view derived from the decrypted snapshot (used when that snapshot is deleted). */
@@ -452,21 +466,25 @@ export default function WeChatLocal({
     account, accountId, accountSwitching, mode, wizard, wizardStep, wizardManual, onWizardStep,
     recoveringKeys: Boolean(recoveryAccountId),
     setNotice, setError, setBusy, loadSessions, resetReader: resetDecryptedView,
-    clearMessageCache: () => recentMessages.current.clear(), clearing: clearingRef,
+    clearMessageCache: () => latestPages.current.clear(), clearing: clearingRef,
   });
   const { forceUnlock, resetAccountResult, initialize: initializeConnection } = connection;
   const { encryptedDbs, keyedCount, refreshKeys } = connection.keys;
 
-  useEffect(() => {
-    if (sessionRevision > 0 && accountId) void loadSessions(accountId);
-  }, [sessionRevision, accountId, loadSessions]);
+  const rememberLatestPage = useCallback((key: string, page: MessageItem[]) => {
+    const cache = latestPages.current;
+    cache.delete(key);
+    cache.set(key, page);
+    if (cache.size > 3) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  }, []);
 
   const refreshMessageWindow = useCallback(async (id: string, username: string | null, canApplyWakeRefresh?: () => boolean) => {
-    if (!username || readerAccount.current !== id || activeRef.current !== username) return true;
+    if (!username || !isActiveChat(id, username)) return true;
     const request = ++sessionRequest.current;
-    const currentRequest = () => request === sessionRequest.current && readerAccount.current === id
-      && activeRef.current === username && !clearingRef.current
-      && (!focusConversationRef.current || focusConversationRef.current === username);
+    const currentRequest = () => request === sessionRequest.current && isActiveChat(id, username);
     messageRefreshRequest.current = request;
     setRefreshingMessages(true);
     try {
@@ -484,12 +502,14 @@ export default function WeChatLocal({
       setMessages(current => mergeLatestPage(username, latest, current).slice(0, 200));
       setLocalMissing(null);
       setHasMore(latest.length >= PAGE);
+      rememberLatestPage(`${id}\u0000${username}`, latest);
       onLatestMessage?.(id, username, latest[0] ?? null);
-      setMessageRefreshError(null);
+      setMessageReadError(null);
+      setMessagePageError('');
       return true;
     } catch (reason) {
       if (!currentRequest() || canApplyWakeRefresh?.() === false) return true;
-      setMessageRefreshError({ accountId: id, username, message: tf("刷新会话失败：{0}", errorText(reason)) });
+      setMessageReadError({ accountId: id, username, message: tf("刷新会话失败：{0}", errorText(reason)), opening: false });
       onMessageRefreshFailed?.(id, username);
       return false;
     } finally {
@@ -499,7 +519,7 @@ export default function WeChatLocal({
       }
       if (currentRequest()) setBusy(current => current === 'messages' ? null : current);
     }
-  }, [onLatestMessage, onMessageRefreshFailed]);
+  }, [isActiveChat, onLatestMessage, onMessageRefreshFailed, rememberLatestPage]);
 
   const appliedMessageRevision = useRef(messageRevision);
   useEffect(() => {
@@ -540,10 +560,12 @@ export default function WeChatLocal({
         if (!isCurrent()) return;
         if (issue) { setSyncIssue({ accountId: id, issue }); return; }
       }
-      const list = await invoke<SessionItem[]>('chat_sessions', { accountId: id, focusUsername: focusConversationRef.current || undefined });
-      if (!isCurrent()) return;
-      setSessions(list);
-      setSessionsLoaded(true);
+      if (!focusConversationRef.current) {
+        const list = await invoke<SessionItem[]>('chat_sessions', { accountId: id });
+        if (!isCurrent()) return;
+        setSessions(list);
+        setSessionsLoaded(true);
+      }
       const refreshed = await refreshMessageWindow(id, activeRef.current);
       if (refreshed && isCurrent()) setLastSync({ accountId: id, at: Date.now() / 1000 });
     } catch (reason) {
@@ -719,48 +741,43 @@ export default function WeChatLocal({
   );
 
   const openSession = useCallback(
-    async (session: SessionItem, keyword = '', focusMessageId?: string | number) => {
-      if (!account) return;
+    async (session: SessionItem, keyword = '') => {
+      if (!account || clearingRef.current || (focusConversationRef.current && focusConversationRef.current !== session.username)) return;
       const request = ++sessionRequest.current;
       resetMessageRefresh();
       const cacheKey = `${account.id}\u0000${session.username}`;
-      const cached = recentMessages.current.get(cacheKey);
-      if (cached) {
-        recentMessages.current.delete(cacheKey);
-        recentMessages.current.set(cacheKey, cached);
-      }
+      const cached = latestPages.current.get(cacheKey);
       activeRef.current = session.username;
       scrollIntent.current = 'bottom';
       scrollSnapshot.current = null;
       followNewest.current = true;
+      pendingHighlight.current = '';
       setMediaScanComplete(false);
       setMediaByMessage({});
       setActive(session);
       setLocalMissing(null);
-      setMessages(cached?.messages ?? []);
-      setHasMore(cached?.hasMore ?? false);
+      setMessages(cached ?? []);
+      setHasMore((cached?.length ?? 0) >= PAGE);
       setError('');
       setMobilePane('chat');
       setBusy('messages');
       setLoadSeq(seq => seq + 1);
-      const currentRequest = () => request === sessionRequest.current && readerAccount.current === account.id
-        && activeRef.current === session.username && !clearingRef.current
-        && (!focusConversationRef.current || focusConversationRef.current === session.username);
+      const currentRequest = () => request === sessionRequest.current && isActiveChat(account.id, session.username);
       try {
-        let list = await invoke<MessageItem[]>('wechat_messages', {
+        const latest = await invoke<MessageItem[]>('wechat_messages', {
           accountId: account.id,
           username: session.username,
           limit: PAGE,
           includeAttachments: true,
         });
-        const newest = list[0] ?? null;
         // A keyword hit can be older than the first page; pull more pages so the
         // highlighted message is actually on screen instead of silently missing. Twelve
         // pages covers ~1200 recent messages, which keeps the search responsive while
         // handling month-old links in busy groups.
-        let page = list;
+        let list = latest;
+        let page = latest;
         for (let attempt = 0; keyword && attempt < 12 && page.length === PAGE; attempt += 1) {
-          if (list.some(message => contains(message.text, keyword))) break;
+          if (!currentRequest() || list.some(message => contains(message.text, keyword))) break;
           const last = page[page.length - 1];
           if (!last) break;
           page = await invoke<MessageItem[]>('wechat_messages', {
@@ -781,46 +798,34 @@ export default function WeChatLocal({
           scrollIntent.current = 'preserve';
           scrollSnapshot.current = { top: root.scrollTop, height: root.scrollHeight };
         }
-        const merged = cached && !keyword && focusMessageId == null
-          ? mergeLatestPage(session.username, list, cached.messages) : list;
+        const merged = cached && !keyword
+          ? mergeLatestPage(session.username, list, cached) : list;
         setMessages(keyword ? merged.slice(-200) : merged.slice(0, 200));
         setHasMore(page.length >= PAGE);
-        onLatestMessage?.(account.id, session.username, newest);
+        rememberLatestPage(cacheKey, latest);
+        onLatestMessage?.(account.id, session.username, latest[0] ?? null);
         pendingHighlight.current = keyword;
-        pendingFocusMessage.current = focusMessageId == null ? '' : String(focusMessageId);
       } catch (e) {
         if (!currentRequest()) return;
         if (String(e).startsWith('LOCAL_CHAT_MISSING:')) {
-          recentMessages.current.delete(cacheKey);
+          latestPages.current.delete(cacheKey);
           setMessages([]);
           setHasMore(false);
           setLocalMissing(session.username);
           onLatestMessage?.(account.id, session.username, null);
         } else {
-          setError(String(e));
+          setMessageReadError({ accountId: account.id, username: session.username, message: String(e), opening: true });
         }
       } finally {
         if (currentRequest()) setBusy(null);
       }
     },
-    [account, onLatestMessage, resetMessageRefresh],
+    [account, isActiveChat, onLatestMessage, rememberLatestPage, resetMessageRefresh],
   );
-
-  useEffect(() => {
-    if (!accountId || !active || !messages.length || activeRef.current !== active.username) return;
-    const key = `${accountId}\u0000${active.username}`;
-    recentMessages.current.delete(key);
-    recentMessages.current.set(key, { messages: messages.slice(0, 200), hasMore: hasMore || messages.length > 200 });
-    while (recentMessages.current.size > 3) {
-      const oldest = recentMessages.current.keys().next().value;
-      if (oldest === undefined) break;
-      recentMessages.current.delete(oldest);
-    }
-  }, [accountId, active, messages, hasMore]);
 
   /** Attachments follow the loaded window; debounced so paging does not re-scan twice. */
   useEffect(() => {
-    if (!account || !active || !messages.length) {
+    if (!account || !active || !messages.length || !isActiveChat(account.id, active.username)) {
       setMediaByMessage({});
       return;
     }
@@ -833,7 +838,9 @@ export default function WeChatLocal({
     const since = messages[messages.length - 1].time;
     const until = messages[0].time;
     let cancelled = false;
+    const current = () => !cancelled && isActiveChat(account.id, active.username);
     const timer = window.setTimeout(() => {
+      if (!current()) return;
       void invoke<MediaReport>('wechat_message_media', {
         accountId: account.id,
         username: active.username,
@@ -841,7 +848,7 @@ export default function WeChatLocal({
         until,
       })
         .then(report => {
-          if (cancelled) return;
+          if (!current()) return;
           const map: Record<string, MediaItem[]> = {};
           for (const item of report.items) {
             (map[`${item.source_shard}:${item.local_id}:${item.time}`] ??= []).push(item);
@@ -850,14 +857,14 @@ export default function WeChatLocal({
           setMediaScanComplete(true);
         })
         .catch(() => {
-          if (!cancelled) { setMediaByMessage({}); setMediaScanComplete(true); }
+          if (current()) { setMediaByMessage({}); setMediaScanComplete(true); }
         });
     }, 350);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [account?.id, active?.username, messages]);
+  }, [account?.id, active?.username, messages, isActiveChat]);
 
   const mediaFor = (message: MessageItem): MediaItem[] => mediaByMessage[`${message.source_shard}:${message.local_id}:${message.time}`] ?? [];
 
@@ -889,13 +896,14 @@ export default function WeChatLocal({
   };
 
   const playVoice = async (item: MediaItem) => {
-    if (!account || !active) return;
-    if (loadingVoice !== null) return;
+    if (!account || !active || loadingVoice !== null || !isActiveChat(account.id, active.username)) return;
     if (playingVoice === item.server_id_exact) {
       voicePlayer.current?.pause();
       setPlayingVoice(null);
       return;
     }
+    const request = ++voicePlaybackRequest.current;
+    const currentRequest = () => voicePlaybackRequest.current === request && isActiveChat(account.id, active.username);
     try {
       voicePlayer.current?.pause();
       setLoadingVoice(item.server_id_exact);
@@ -905,22 +913,30 @@ export default function WeChatLocal({
         username: active.username,
         serverId: item.server_id_exact,
       });
+      if (!currentRequest()) return;
       const player = new Audio(audio.data_uri);
       voicePlayer.current = player;
-      player.onended = () => setPlayingVoice(null);
-      player.onerror = () => { setPlayingVoice(null); setVoiceError(current => ({ ...current, [item.server_id_exact]: t("语音播放失败，请重试。") })); };
+      player.onended = () => { if (currentRequest()) setPlayingVoice(null); };
+      player.onerror = () => {
+        if (!currentRequest()) return;
+        setPlayingVoice(null);
+        setVoiceError(current => ({ ...current, [item.server_id_exact]: t("语音播放失败，请重试。") }));
+      };
       await player.play();
-      setPlayingVoice(item.server_id_exact);
+      if (currentRequest()) setPlayingVoice(item.server_id_exact);
     } catch (e) {
-      setVoiceError(current => ({ ...current, [item.server_id_exact]: String(e) }));
+      if (currentRequest()) setVoiceError(current => ({ ...current, [item.server_id_exact]: String(e) }));
     } finally {
-      setLoadingVoice(null);
+      if (currentRequest()) setLoadingVoice(null);
     }
   };
 
   const revealMedia = (item: MediaItem) => {
-    if (!account || !item.rel_path) return;
-    void invoke('wechat_media_reveal', { accountId: account.id, path: item.rel_path }).catch(e => setError(String(e)));
+    if (!account || !active || !item.rel_path) return;
+    const request = sessionRequest.current;
+    void invoke('wechat_media_reveal', { accountId: account.id, path: item.rel_path }).catch(e => {
+      if (request === sessionRequest.current && isActiveChat(account.id, active.username)) setError(String(e));
+    });
   };
 
   const closeImage = useCallback(() => {
@@ -929,9 +945,9 @@ export default function WeChatLocal({
     imageViewerOpener.current?.focus();
   }, []);
 
-  useEffect(() => {
-    imageViewerRequest.current += 1;
+  useLayoutEffect(() => {
     setImageViewer(null);
+    return () => { imageViewerRequest.current += 1; };
   }, [accountId, active?.username]);
 
   useEffect(() => {
@@ -961,8 +977,7 @@ export default function WeChatLocal({
     const id = account.id;
     const username = active.username;
     const request = sessionRequest.current;
-    const currentRequest = () => request === sessionRequest.current && readerAccount.current === id
-      && activeRef.current === username && !clearingRef.current;
+    const currentRequest = () => request === sessionRequest.current && isActiveChat(id, username);
     if (!currentRequest()) return;
     const last = messages[messages.length - 1];
     setBusy('messages');
@@ -982,8 +997,9 @@ export default function WeChatLocal({
       if (root) scrollSnapshot.current = { top: root.scrollTop, height: root.scrollHeight };
       setMessages(current => [...current, ...older].slice(-200));
       setHasMore(older.length >= PAGE);
+      setMessagePageError('');
     } catch (e) {
-      if (currentRequest()) setError(String(e));
+      if (currentRequest()) setMessagePageError(String(e));
     } finally {
       if (currentRequest()) setBusy(current => current === 'messages' ? null : current);
     }
@@ -994,13 +1010,7 @@ export default function WeChatLocal({
     const root = messageRef.current;
     if (!root) return;
     const keyword = pendingHighlight.current;
-    const focusMessageId = pendingFocusMessage.current;
     pendingHighlight.current = '';
-    pendingFocusMessage.current = '';
-    if (focusMessageId) {
-      const focused = root.querySelector<HTMLElement>(`#msg-${CSS.escape(focusMessageId)}`);
-      if (focused) { followNewest.current = false; focused.scrollIntoView({ block: 'center' }); focused.classList.add('wxv-message-focus'); window.setTimeout(() => focused.classList.remove('wxv-message-focus'), 2400); return; }
-    }
     if (keyword) {
       const hit = Array.from(root.querySelectorAll<HTMLElement>('[data-hit="true"]'))[0];
       if (hit) {
@@ -1117,16 +1127,10 @@ export default function WeChatLocal({
     }
   };
 
-  useEffect(() => {
-    if (!focusConversation || !ready || !account) return;
-    if (!sessions.some(item => item.username === focusConversation)) { const key = `${account.id}:${focusConversation}`; if (focusLookup.current !== key) { focusLookup.current = key; void loadSessions(account.id); } return; }
-    const session = sessions.find(item => item.username === focusConversation);
-    if (!session) return;
-    // The session list is refreshed by the live-sync tick; reopening the conversation we are
-    // already on would clear the message list and make the pane flash every tick.
-    if (active?.username === focusConversation && !focusMessageId) return;
-    void openSession(session, '', focusMessageId ?? undefined);
-  }, [focusConversation, focusMessageId, ready, account, sessions, openSession, active?.username]);
+  useLayoutEffect(() => {
+    if (!focusedSession || !ready || accountSwitching || activeRef.current === focusedSession.username) return;
+    void openSession(focusedSession);
+  }, [focusedSession, ready, accountSwitching, openSession]);
 
   useEffect(() => { messagesRef.current = messages; }, [messages]);
 
@@ -1600,14 +1604,15 @@ export default function WeChatLocal({
 
   useEffect(() => {
     onChatState?.({
-      active: Boolean(active),
+      accountId,
+      username: active?.username ?? null,
       messages: messages.length,
       selected: selectedMessages.length,
       agentReady: Boolean(agentCurrent?.configured && agentCurrent.available),
       agentName: agentCurrent?.agent_name ?? '',
       agentModel: agentCurrent?.model ?? '',
     });
-  }, [active?.username, messages.length, selectedMessages.length, agentCurrent, onChatState]);
+  }, [accountId, active?.username, messages.length, selectedMessages.length, agentCurrent, onChatState]);
 
   useEffect(()=>{
     onSummarySelection?.(selectedMessages.filter(item=>isSummaryText(item.message)).map(({session,message})=>({username:session.username,display:session.display,is_group:session.is_group,sender:message.sender_name||message.sender||'',time:message.time,text:message.text,local_id:message.local_id,source_shard:message.source_shard})));
@@ -1807,11 +1812,11 @@ export default function WeChatLocal({
       if (root.clientHeight > 0) followNewest.current = root.scrollHeight - root.scrollTop - root.clientHeight <= 24;
     }}>
       <div ref={messageContentRef}>
-      {busy === 'messages' && !messages.length && <LoadingSkeleton label={t("正在加载聊天记录")} kind="messages" />}
+      {readingMessages && !messages.length && <LoadingSkeleton label={t("正在加载聊天记录")} kind="messages" />}
       {localMissing && account && <RemoteChatFallback key={`${account.id}:${localMissing}`} accountId={account.id} username={localMissing} />}
       {!localMissing && hasMore && (
-        <button type="button" className="wxv-more" onClick={() => void loadOlder()} disabled={busy === 'messages' || refreshingMessages}>
-          {busy === 'messages' || refreshingMessages ? t("加载中…") : t("加载更早的消息")}
+        <button type="button" className="wxv-more" onClick={() => void loadOlder()} disabled={readingMessages}>
+          {readingMessages ? t("加载中…") : t("加载更早的消息")}
         </button>
       )}
       {orderedWithDates.map(({ message, divider, stamp }) => {
@@ -2012,7 +2017,7 @@ export default function WeChatLocal({
           </div>
         );
       })}
-      {!localMissing && !messages.length && busy !== 'messages' && <p className="wxv-empty-line">{t("这个会话没有可读取的文字消息。")}</p>}
+      {!localMissing && !messages.length && !readingMessages && !currentReadError && <p className="wxv-empty-line">{t("这个会话没有可读取的文字消息。")}</p>}
       </div>
     </div>
   );
@@ -2082,7 +2087,7 @@ export default function WeChatLocal({
 
         {renderMessages()}
 
-        {!localMissing && <footer className={`wxv-chat-foot${selectedMessages.length ? ' has-selection' : ''}`}>
+        {!localMissing && (messages.length > 0 || selectedMessages.length > 0) && <footer className={`wxv-chat-foot${selectedMessages.length ? ' has-selection' : ''}`}>
           {selectedMessages.length > 0 && onSummarizeSelection ? <MessageSelectionActions
             count={selectedMessages.length}
             onSummarize={onSummarizeSelection}
@@ -2480,6 +2485,8 @@ export default function WeChatLocal({
       <section className="wxv-main">
         {mode === 'settings' ? (
           wizard && wizardStep !== 'wizard-method' ? <WeChatConnectionWizard connection={connection} selection={accountSelection} wizard={connectionWizard} ready={ready} error={error} checkAccountExists={checkAccountExists} /> : <WeChatConnectionPanel connection={connection} selection={accountSelection} mode={mode} ready={ready} onOpenChat={onOpenChat} />
+        ) : focusPending && (account || accountSwitching || (!scan && !error)) ? (
+          <LoadingSkeleton label={t("正在加载聊天记录")} kind="messages" />
         ) : ready ? (
           renderChat()
         ) : !account && busy !== 'scan' ? (
@@ -2504,18 +2511,25 @@ export default function WeChatLocal({
             <p className="wxv-muted">{t("首次解密需要读取整个数据库，请稍候。")}</p>
           </div>
         )}
-        {notice && !wizard && <div className="wxv-toast">{notice}</div>}
-        {shownError && isTauri() && !wizard && (
-          <div className="wxv-toast error">
+        {notice && !wizard && !focusPending && <div className="wxv-toast">{notice}</div>}
+        {shownError && isTauri() && !wizard && (!focusPending || !account) && (
+          <div className="wxv-toast error" role="alert">
             <span>{errorText(shownError)}</span>
-            <button type="button" className="wxv-icon" onClick={() => error ? setError('') : setMessageRefreshError(null)} aria-label={t("关闭提示")}>
+            {!error && currentReadError && active && <button type="button" className="wxv-link"
+              disabled={readingMessages}
+              onClick={() => void (currentReadError.opening || !messages.length ? openSession(active) : refreshMessageWindow(accountId, active.username))}>{t("重试")}</button>}
+            {(error || !currentReadError || messages.length > 0) && <button type="button" className="wxv-icon" onClick={() => {
+              if (error) setError('');
+              else if (currentReadError) setMessageReadError(null);
+              else setMessagePageError('');
+            }} aria-label={t("关闭提示")}>
               {Icons.close}
-            </button>
+            </button>}
           </div>
         )}
       </section>
 
-      {imageViewer && createPortal(<div className="wxv-image-viewer" role="dialog" aria-modal="true" aria-label={t("查看图片")} onClick={closeImage}>
+      {imageViewer && !focusPending && createPortal(<div className="wxv-image-viewer" role="dialog" aria-modal="true" aria-label={t("查看图片")} onClick={closeImage}>
         <button type="button" className="wxv-image-viewer-close" aria-label={t("关闭图片")} onClick={closeImage} autoFocus>×</button>
         {imageViewer.error ? <p role="alert">{errorText(imageViewer.error)}</p> : imageViewer.src ? <img src={imageViewer.src} alt={imageViewer.thumbnailOnly ? t("本机只有缩略图") : t("聊天图片原图")} onClick={event => event.stopPropagation()} onError={() => setImageViewer({ ...imageViewer, src: null, error: t("图片加载失败。") })}/> : <p role="status"><i className="wxv-image-spinner" aria-hidden="true"/>{imageViewer.thumbnailOnly ? t("正在加载图片…") : t("正在加载原图…")}</p>}
       </div>, document.body)}

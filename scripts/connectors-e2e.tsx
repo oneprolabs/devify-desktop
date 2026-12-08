@@ -260,7 +260,7 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
    case 'agent_models':return [];
    case 'agent_test':return {output:'OK',elapsed_ms:30,command:'Codex CLI'};
    case 'plugin:event|listen':eventHandlers.set(args.event,[...(eventHandlers.get(args.event)??[]),args.handler]);return ++callbackId;
-   case 'plugin:event|unlisten':case 'diagnostic_record':return null;
+   case 'plugin:event|unlisten':case 'diagnostic_record':case 'diagnostic_flow':return null;
    case 'plugin:updater|check':return query.has('update')?{rid:901,version:'0.1.20',currentVersion:'0.1.10',body:'Synthetic update for preview'}:null;
    case 'app_info':return {platform:'macos',arch:capture.arch,os_version:capture.os_version,version:'0.1.10',name:APP_NAME,development:DEVELOPMENT_APP};
    case 'connector_detect':return {state:query.has('untrusted')&&args.kind==='wechat'?'untrusted':'installed',app_path:args.kind==='whatsapp'?'/Applications/WhatsApp.app':'/Applications/WeChat.app',version:'4.1.2',message:''};
