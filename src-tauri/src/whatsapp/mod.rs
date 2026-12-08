@@ -566,32 +566,83 @@ fn messages_from(
     conn: &Connection,
     chat: &str,
     limit: usize,
-    before: Option<MessageCursor>,
+    mut before: Option<MessageCursor>,
     since: Option<i64>,
     until: Option<i64>,
 ) -> Result<Vec<MessageItem>, String> {
-    messages_ordered(conn, chat, limit, before, since, until, false, None, false)
+    let limit = limit.clamp(1, 5000);
+    let mut messages = Vec::new();
+    // The caller uses a short display page to decide whether any history remains.
+    while messages.len() < limit {
+        let (page, next) = message_page(
+            conn, chat, limit - messages.len(), before, since, until, false, None, false,
+        )?;
+        messages.extend(page);
+        let Some(next) = next else { break };
+        before = Some(next);
+    }
+    Ok(messages)
 }
 
 pub fn upload_page(
     data: &Path,
     chat: &str,
-    since: i64,
+    since: Option<i64>,
     until: Option<i64>,
     after: Option<MessageCursor>,
     limit: usize,
 ) -> Result<Vec<MessageItem>, String> {
-    messages_ordered(
-        &*open(data)?,
-        chat,
-        limit,
-        after,
-        Some(since),
-        until,
-        true,
-        None,
-        false,
-    )
+    read_upload_page(&*open(data)?, chat, since, until, after, limit)
+}
+
+pub(super) fn history_repair_page(
+    data: &Path,
+    chat: &str,
+    since: Option<i64>,
+    until: Option<i64>,
+    upper: (i64, i64),
+    after: Option<MessageCursor>,
+    limit: usize,
+) -> Result<(Vec<(String, settings::MessageRef)>, Option<MessageCursor>), String> {
+    let conn = open(data)?;
+    let until = Some(until.map_or(upper.0.saturating_add(1), |end| end.min(upper.0.saturating_add(1))));
+    let (mut page, next) = match message_page(&conn, chat, limit, after, since, until, true, None, false) {
+        Err(error) if error.starts_with("LOCAL_CHAT_MISSING:") => return Ok((Vec::new(), None)),
+        result => result?,
+    };
+    page.retain(|message| (message.time, message.local_id) <= upper);
+    let next = next.filter(|cursor| (cursor.time, cursor.local_id) < upper);
+    let keys = stanza_keys(&conn, &page);
+    let entries = page.into_iter().map(|message| {
+        let key = upload_message_key(&keys, &message);
+        (key, settings::MessageRef {
+            time: message.time,
+            local_id: message.local_id,
+            source_shard: message.source_shard,
+        })
+    }).collect();
+    Ok((entries, next))
+}
+
+fn read_upload_page(
+    conn: &Connection,
+    chat: &str,
+    since: Option<i64>,
+    until: Option<i64>,
+    mut after: Option<MessageCursor>,
+    limit: usize,
+) -> Result<Vec<MessageItem>, String> {
+    let mut messages = Vec::new();
+    // A short upload page means raw rows are exhausted. Keep this scan cursor out of upload progress.
+    while messages.len() < limit {
+        let (page, next) = message_page(
+            conn, chat, limit.min(UPLOAD_PAGE), after, since, until, true, None, false,
+        )?;
+        messages.extend(page.into_iter().take(limit - messages.len()));
+        let Some(next) = next else { break };
+        after = Some(next);
+    }
+    Ok(messages)
 }
 
 fn messages_ordered(
@@ -605,6 +656,21 @@ fn messages_ordered(
     selection: Option<&[crate::settings::MessageRef]>,
     strict_history: bool,
 ) -> Result<Vec<MessageItem>, String> {
+    message_page(conn, chat, limit, before, since, until, ascending, selection, strict_history)
+        .map(|(messages, _)| messages)
+}
+
+fn message_page(
+    conn: &Connection,
+    chat: &str,
+    limit: usize,
+    before: Option<MessageCursor>,
+    since: Option<i64>,
+    until: Option<i64>,
+    ascending: bool,
+    selection: Option<&[crate::settings::MessageRef]>,
+    strict_history: bool,
+) -> Result<(Vec<MessageItem>, Option<MessageCursor>), String> {
     if !table_exists(&conn, "ZWACHATSESSION") || !table_exists(&conn, "ZWAMESSAGE") {
         return Err("WHATSAPP_DATA_UNSUPPORTED: WhatsApp 数据版本不受支持（缺少会话或消息表）。".into());
     }
@@ -668,17 +734,24 @@ fn messages_ordered(
     }
     if ascending {sql=sql.replace(" < "," > ");}
     if let Some(refs)=selection {
-        if refs.is_empty() {return Ok(Vec::new());}
+        if refs.is_empty() {return Ok((Vec::new(), None));}
         if refs.len()>1000 {return Err("单批消息超过读取上限。".into());}
         sql.push_str(&format!(" AND m.Z_PK IN ({})",refs.iter().map(|m|m.local_id.to_string()).collect::<Vec<_>>().join(",")));
     }
+    // Upload date membership uses the same Unix second as the rendered message;
+    // the raw keyset above still follows SQLite's stored-second ordering.
+    let (range_time, epoch) = if ascending || selection.is_some() {
+        (format!("CAST(m.\"{time}\" + {CORE_DATA_EPOCH} AS INTEGER)"), 0)
+    } else {
+        (format!("m.\"{time}\""), CORE_DATA_EPOCH)
+    };
     if let Some(since) = since {
-        sql.push_str(&format!(" AND m.\"{time}\" >= ?{}", params.len() + 1));
-        params.push(since.saturating_sub(CORE_DATA_EPOCH));
+        sql.push_str(&format!(" AND {range_time} >= ?{}", params.len() + 1));
+        params.push(since.saturating_sub(epoch));
     }
     if let Some(until) = until {
-        sql.push_str(&format!(" AND m.\"{time}\" < ?{}", params.len() + 1));
-        params.push(until.saturating_sub(CORE_DATA_EPOCH));
+        sql.push_str(&format!(" AND {range_time} < ?{}", params.len() + 1));
+        params.push(until.saturating_sub(epoch));
     }
     sql.push_str(&format!(
         " ORDER BY CAST(m.\"{time}\" AS INTEGER) {order}, m.Z_PK {order} LIMIT {limit}",order=if ascending {"ASC"} else {"DESC"}
@@ -704,6 +777,15 @@ fn messages_ordered(
             .map_err(|error| format!("读取 WhatsApp 备份消息失败：{error}"))?
     } else {
         rows.flatten().collect()
+    };
+    let next = if raw.len() == limit {
+        raw.last().map(|row| MessageCursor {
+            time: (row.1 as i64).saturating_add(CORE_DATA_EPOCH),
+            local_id: row.0,
+            source_shard: String::new(),
+        })
+    } else {
+        None
     };
     let media = media_info(conn, &raw.iter().filter_map(|row| row.6).collect::<Vec<_>>());
     let names = name_map(conn);
@@ -755,7 +837,7 @@ fn messages_ordered(
         });
     }
     if let Some(refs)=selection {if items.len()!=refs.len() || items.iter().any(|m|!refs.iter().any(|r|r.local_id==m.local_id && r.time==m.time)) {return Err("部分待上传消息已变化，请重新读取。".into());}}
-    Ok(items)
+    Ok((items, next))
 }
 
 fn session_partner(conn: &Connection, session_pk: i64) -> Option<String> {
@@ -1062,9 +1144,8 @@ const UPLOAD_MESSAGE_LIMIT: usize = 5000;
 
 /// Read every uploadable message of the given conversations in one snapshot.
 ///
-/// The whole batch shares a single copy of the database: a multi-conversation upload must
-/// not re-stat and re-copy the store once per chat. Pages run newest-first like the chat
-/// reader, then the result is ordered oldest-first for the archive.
+/// The whole batch shares a single copy of the database. Date ranges use
+/// the same oldest-first, raw-row paging as automatic uploads.
 pub fn upload_conversations(
     app_data: &Path,
     usernames: &[String],
@@ -1087,10 +1168,8 @@ pub fn upload_conversations(
             .find(|item| &item.username == username)
             .cloned()
             .ok_or("部分所选会话已不可用，请重新选择。")?;
-        let mut before = None;
-        let mut messages: Vec<MessageItem> = Vec::new();
-        if let Some(refs) = selection.get(username) {
-            messages = messages_ordered(
+        let mut messages = if let Some(refs) = selection.get(username) {
+            messages_ordered(
                 &conn,
                 username,
                 refs.len().max(1),
@@ -1100,52 +1179,21 @@ pub fn upload_conversations(
                 false,
                 Some(refs),
                 false,
-            )?;
+            )?
         } else {
-        loop {
-            let page = messages_from(&conn, username, UPLOAD_PAGE, before, None, None)?;
-            if page.is_empty() {
-                break;
-            }
-            let oldest = page.last().map(|message| message.time);
-            before = page
-                .last()
-                .map(|message| MessageCursor { time: message.time, local_id: message.local_id, source_shard: "whatsapp".into() });
-            messages.extend(page.into_iter().filter(|message| {
-                since.map(|value| message.time >= value).unwrap_or(true)
-                    && until.map(|value| message.time < value).unwrap_or(true)
-            }));
+            let messages = read_upload_page(&conn, username, since, until, None, UPLOAD_MESSAGE_LIMIT + 1)?;
             if messages.len() > UPLOAD_MESSAGE_LIMIT {
                 return Err("此范围的消息超过 5000 条，请缩小日期范围后逐条选择。".into());
             }
-            if since.zip(oldest).map(|(start, oldest)| oldest <= start).unwrap_or(false) {
-                break;
-            }
-        }
-        }
+            messages
+        };
         if let Some(refs) = selection.get(username) {
             messages.retain(|message| refs.iter().any(|item| item.local_id == message.local_id && item.time == message.time));
         }
         messages.sort_by(|a, b| a.time.cmp(&b.time).then(a.local_id.cmp(&b.local_id)));
         let keys = stanza_keys(&conn, &messages);
-        // A repeated stanza id would make the server merge two messages, so any duplicate
-        // falls back to the row id instead of being uploaded under an ambiguous key.
-        let mut used: HashSet<String> = HashSet::new();
         let entries = messages.into_iter().map(|message| {
-            let mut key = keys
-                .get(&message.local_id)
-                .cloned()
-                .filter(|value| !value.is_empty())
-                .map(|value| format!("srv:{value}"))
-                .unwrap_or_else(|| format!("local:{}:{}", message.local_id, message.time));
-            if !used.insert(key.clone()) {
-                key = format!("local:{}:{}", message.local_id, message.time);
-                let mut suffix = 2;
-                while !used.insert(key.clone()) {
-                    key = format!("local:{}:{}:{suffix}", message.local_id, message.time);
-                    suffix += 1;
-                }
-            }
+            let key = upload_message_key(&keys, &message);
             (key, message)
         }).collect();
         result.push(UploadConversation { session, entries });
@@ -1153,7 +1201,13 @@ pub fn upload_conversations(
     Ok(result)
 }
 
-/// Server-assigned stanza ids for the selected rows; used as the stable upload key.
+fn upload_message_key(keys: &HashMap<i64, String>, message: &MessageItem) -> String {
+    keys.get(&message.local_id)
+        .map(|value| format!("srv:{value}"))
+        .unwrap_or_else(|| format!("local:{}:{}", message.local_id, message.time))
+}
+
+/// Resolve stanza ownership against the whole chat so date ranges and batches use the same key.
 fn stanza_keys(conn: &Connection, messages: &[MessageItem]) -> HashMap<i64, String> {
     let mut keys = HashMap::new();
     if messages.is_empty() || !columns(conn, "ZWAMESSAGE").iter().any(|column| column == "ZSTANZAID") {
@@ -1161,7 +1215,20 @@ fn stanza_keys(conn: &Connection, messages: &[MessageItem]) -> HashMap<i64, Stri
     }
     for chunk in messages.chunks(400) {
         let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-        let sql = format!("SELECT Z_PK, ZSTANZAID FROM ZWAMESSAGE WHERE Z_PK IN ({placeholders})");
+        let sql = format!(
+            "WITH selected AS (
+                 SELECT Z_PK, ZCHATSESSION, ZSTANZAID COLLATE BINARY AS stanza
+                 FROM ZWAMESSAGE WHERE Z_PK IN ({placeholders}) AND ZSTANZAID IS NOT NULL
+             ), first_rows AS (
+                 SELECT MIN(Z_PK) AS id, ZSTANZAID COLLATE BINARY AS stanza
+                 FROM ZWAMESSAGE
+                 WHERE ZCHATSESSION = (SELECT ZCHATSESSION FROM selected LIMIT 1)
+                   AND ZSTANZAID COLLATE BINARY IN (SELECT stanza FROM selected)
+                 GROUP BY ZSTANZAID COLLATE BINARY
+             )
+             SELECT selected.Z_PK, selected.stanza
+             FROM selected JOIN first_rows ON first_rows.id = selected.Z_PK"
+        );
         let Ok(mut statement) = conn.prepare(&sql) else {
             return keys;
         };
@@ -1172,8 +1239,8 @@ fn stanza_keys(conn: &Connection, messages: &[MessageItem]) -> HashMap<i64, Stri
             return keys;
         };
         for (id, stanza) in rows.flatten() {
-            let stanza = clean(&stanza);
-            if !stanza.is_empty() {
+            // A noncanonical ID uses its row key instead of aliasing another cleaned ID.
+            if !stanza.is_empty() && stanza == clean(&stanza) {
                 keys.insert(id, stanza);
             }
         }
@@ -1230,13 +1297,15 @@ pub fn latest_position(app_data: &Path, chat: &str) -> Result<Option<(i64, i64)>
 }
 
 fn latest_position_from(conn: &Connection, chat: &str) -> Result<Option<(i64, i64)>, String> {
-    let session_pk: i64 = conn
+    let session_pk: Option<i64> = conn
         .query_row(
             "SELECT Z_PK FROM ZWACHATSESSION WHERE ZCONTACTJID = ?1 LIMIT 1",
             [chat],
             |row| row.get(0),
         )
-        .map_err(|_| format!("WhatsApp 中找不到会话 {chat}。"))?;
+        .optional()
+        .map_err(|error| format!("读取 WhatsApp 会话失败：{error}"))?;
+    let Some(session_pk) = session_pk else { return Ok(None) };
     let mut statement = conn
         .prepare("SELECT ZMESSAGEDATE, Z_PK FROM ZWAMESSAGE WHERE ZCHATSESSION = ?1 AND ZMESSAGEDATE IS NOT NULL ORDER BY CAST(ZMESSAGEDATE AS INTEGER) DESC, Z_PK DESC LIMIT 1")
         .map_err(|error| format!("读取 WhatsApp 最新消息失败：{error}"))?;
@@ -1486,6 +1555,43 @@ mod tests {
         .unwrap();
         assert_eq!(older.len(), 1);
         assert_eq!(older[0].text, "hello");
+    }
+
+    #[test]
+    fn transcript_pages_continue_past_empty_records() {
+        let (_root, conn) = fixture();
+        let chat = "8613800000000@s.whatsapp.net";
+
+        let first = messages_from(&conn, chat, 1, None, None, None).unwrap();
+        assert_eq!(first.iter().map(|row| row.local_id).collect::<Vec<_>>(), [2]);
+        let older = messages_from(
+            &conn,
+            chat,
+            1,
+            Some(MessageCursor::from_message(&first[0])),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(older.iter().map(|row| row.local_id).collect::<Vec<_>>(), [1]);
+
+        let filled = messages_from(&conn, chat, 2, None, None, None).unwrap();
+        assert_eq!(filled.iter().map(|row| row.local_id).collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn whatsapp_upload_range_uses_the_message_second_at_fractional_boundaries() {
+        let (_root, conn) = fixture();
+        let chat = "8613800000000@s.whatsapp.net";
+        let second = CORE_DATA_EPOCH + 816590672;
+        conn.execute(
+            "UPDATE ZWAMESSAGE SET ZMESSAGEDATE = 816590671.9999999 WHERE Z_PK = 2",
+            [],
+        ).unwrap();
+        let page = read_upload_page(&conn, chat, Some(second), Some(second + 1), None, 10).unwrap();
+        assert!(page.iter().any(|m| m.local_id == 2 && m.time == second));
+        let previous = read_upload_page(&conn, chat, None, Some(second), None, 10).unwrap();
+        assert!(previous.iter().all(|m| m.local_id != 2));
     }
 
     #[test]

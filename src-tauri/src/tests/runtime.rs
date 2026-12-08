@@ -1,6 +1,9 @@
 //! First-phase runtime checks use temporary source databases and loopback identities.
 use super::*;
 
+#[path = "runtime/whatsapp_backfill.rs"]
+mod whatsapp_backfill;
+
 #[test]
 fn frozen_config_request_keeps_original_service_token_and_payload() {
     use std::io::{Read, Write};
@@ -281,14 +284,15 @@ fn wechat_planner_builds_one_bounded_batch_for_multiple_chats_and_continues_afte
     let sessions = rusqlite::Connection::open(cache.join("session/session.db")).unwrap();
     sessions.execute_batch("CREATE TABLE Session(username TEXT,display_name TEXT,last_timestamp INTEGER);INSERT INTO Session VALUES('a','A',1000),('b','B',1000);").unwrap();
     let messages = rusqlite::Connection::open(cache.join("message/message_0.db")).unwrap();
+    let recent = Utc::now().timestamp() - 86400;
     for name in ["a", "b"] {
         let table = format!("Msg_{}", query::md5_hex(name));
         messages.execute_batch(&format!("CREATE TABLE {table}(local_id INTEGER,server_id INTEGER,create_time INTEGER,message_content TEXT,local_type INTEGER);")).unwrap();
         for id in 1..=250 {
             messages
                 .execute(
-                    &format!("INSERT INTO {table} VALUES(?1,?1,?1,'text',1)"),
-                    [id],
+                    &format!("INSERT INTO {table} VALUES(?1,?1,?2,'text',1)"),
+                    [id, if id <= 200 { id } else { recent + id }],
                 )
                 .unwrap();
         }
@@ -298,23 +302,27 @@ fn wechat_planner_builds_one_bounded_batch_for_multiple_chats_and_continues_afte
         .chat
         .allowed_usernames
         .insert(owner.account_id.clone(), vec!["a".into(), "b".into()]);
+    value.sync.activate_owner(&owner);
+    let names = vec!["a".into(), "b".into()];
+    let first_ids = |value: &settings::AppSettings| {
+        let job = plan_automatic_batch(data, value, &owner, &names).unwrap().unwrap();
+        job.scope.unwrap().message_selection.remove("a").unwrap()
+            .into_iter().map(|m| m.local_id).collect::<Vec<_>>()
+    };
+    assert_eq!(first_ids(&value), (201..=250).collect::<Vec<_>>());
+    value.chat.initial_ranges.insert(
+        owner.account_id.clone(),
+        [("a".into(), settings::InitialRange { since: Some(2), until: Some(4) })].into(),
+    );
+    assert_eq!(first_ids(&value), vec![2, 3]);
     value.chat.initial_ranges.insert(
         owner.account_id.clone(),
         ["a", "b"]
             .into_iter()
-            .map(|n| {
-                (
-                    n.into(),
-                    settings::InitialRange {
-                        since: Some(1),
-                        until: None,
-                    },
-                )
-            })
+            .map(|n| (n.into(), settings::InitialRange::default()))
             .collect(),
     );
-    value.sync.activate_owner(&owner);
-    let names = vec!["a".into(), "b".into()];
+    assert_eq!(first_ids(&value), (1..=100).collect::<Vec<_>>());
     let mut first = plan_automatic_batch(data, &value, &owner, &names)
         .unwrap()
         .unwrap();
@@ -330,7 +338,7 @@ fn wechat_planner_builds_one_bounded_batch_for_multiple_chats_and_continues_afte
         &scope.message_selection,
     )
     .unwrap();
-    export_archive("wechat", &owner.account_id, &prepared);
+    export_archive("wechat", "wechat", &owner.account_id, &prepared);
     assert_eq!(scope.usernames.len(), 2);
     assert!(
         scope
@@ -387,30 +395,114 @@ fn logout_invalidates_old_work_without_waiting_for_the_network() {
     assert!(request_generation(temp.path(), &owner.base_url, &token).is_err());
 }
 
+pub(crate) struct WhatsappBackupFixture {
+    db: rusqlite::Connection,
+    pub(crate) data: PathBuf,
+    pub(crate) owner: settings::UploadOwner,
+    pub(crate) value: settings::AppSettings,
+    previous_source: Option<std::ffi::OsString>,
+    _temp: tempfile::TempDir,
+}
+
+impl WhatsappBackupFixture {
+    pub(crate) fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("ChatStorage.sqlite");
+        let db = rusqlite::Connection::open(&source).unwrap();
+        db.execute_batch("CREATE TABLE ZWACHATSESSION(Z_PK INTEGER PRIMARY KEY,ZCONTACTJID TEXT,ZPARTNERNAME TEXT,ZLASTMESSAGEDATE REAL,ZLASTMESSAGETEXT TEXT,ZUNREADCOUNT INTEGER);
+            CREATE TABLE ZWAMESSAGE(Z_PK INTEGER PRIMARY KEY,ZCHATSESSION INTEGER,ZISFROMME INTEGER,ZMESSAGETYPE INTEGER,ZMESSAGEDATE REAL,ZFROMJID TEXT,ZTEXT TEXT,ZMEDIAITEM INTEGER,ZSTANZAID TEXT);
+            INSERT INTO ZWACHATSESSION VALUES(1,'chat@g.us','Group',1000,NULL,0),(2,'empty@g.us','Empty',1000,NULL,0);").unwrap();
+        let data = temp.path().join("app");
+        fs::create_dir_all(&data).unwrap();
+        let mut owner = identity(&data, 1);
+        owner.account_id = "10000000000@s.whatsapp.net".into();
+        let mut value = settings::load(&data).unwrap();
+        value.sync.activate_owner(&owner);
+        value.chat.allowed_usernames.insert(owner.account_id.clone(), vec!["chat@g.us".into()]);
+        let previous_source = std::env::var_os("WECHATIFY_WHATSAPP_DB");
+        std::env::set_var("WECHATIFY_WHATSAPP_DB", &source);
+        Self { db, data, owner, value, previous_source, _temp: temp }
+    }
+
+    pub(crate) fn message(&self, id: i64, unix_time: i64, text: &str) {
+        self.db.execute(
+            "INSERT INTO ZWAMESSAGE VALUES(?1,1,0,0,?2,'sender',?3,NULL,?4)",
+            rusqlite::params![id, unix_time - 978307200, text, format!("M{id}")],
+        ).unwrap();
+    }
+
+    pub(crate) fn plan(&self, value: &settings::AppSettings) -> Option<settings::UploadJob> {
+        plan_automatic_batch(&self.data, value, &self.owner, &["chat@g.us".into()]).unwrap()
+    }
+}
+
+impl Drop for WhatsappBackupFixture {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.previous_source {
+            std::env::set_var("WECHATIFY_WHATSAPP_DB", previous);
+        } else {
+            std::env::remove_var("WECHATIFY_WHATSAPP_DB");
+        }
+    }
+}
+
+fn whatsapp_planned_ids(job: settings::UploadJob) -> Vec<i64> {
+    job.scope.unwrap().message_selection.remove("chat@g.us").unwrap()
+        .into_iter().map(|m| m.local_id).collect()
+}
+
+#[test]
+fn whatsapp_history_uses_an_open_start_only_for_configured_ranges() {
+    let fixture = WhatsappBackupFixture::new();
+    let now = Utc::now().timestamp();
+    let times = [now - 14 * 86400, now - 8 * 86400, now - 6 * 86400, now - 86400];
+    for (i, time) in times.into_iter().enumerate() {
+        fixture.message(i as i64 + 1, time, "text");
+    }
+    let mut value = fixture.value.clone();
+    let ids = |value: &settings::AppSettings| whatsapp_planned_ids(fixture.plan(value).unwrap());
+    assert_eq!(ids(&value), vec![3, 4], "missing configuration keeps the seven-day default");
+    let configure = |value: &mut settings::AppSettings, since, until| {
+        value.chat.initial_ranges.entry(fixture.owner.account_id.clone()).or_default().insert(
+            "chat@g.us".into(), settings::InitialRange { since, until },
+        );
+    };
+    configure(&mut value, None, None);
+    assert_eq!(ids(&value), vec![1, 2, 3, 4], "explicit all history must include older local rows");
+    configure(&mut value, None, Some(times[2]));
+    assert_eq!(ids(&value), vec![1, 2], "an end-only range has no lower bound");
+    configure(&mut value, Some(times[1]), Some(times[3]));
+    assert_eq!(ids(&value), vec![2, 3], "start is inclusive and end is exclusive");
+    value.sync.cursors.entry(fixture.owner.account_id.clone()).or_default().insert(
+        "chat@g.us".into(), settings::SyncCursor { time: times[2], local_id: 3, boundary_count: Some(1) },
+    );
+    configure(&mut value, None, None);
+    assert_eq!(ids(&value), vec![4], "changing first range does not rewind an existing cursor");
+    assert!(plan_automatic_batch(&fixture.data, &value, &fixture.owner, &["empty@g.us".into()]).unwrap().is_none());
+}
+
+#[test]
+fn whatsapp_history_scans_past_a_raw_page_with_no_uploadable_rows() {
+    let fixture = WhatsappBackupFixture::new();
+    let recent = Utc::now().timestamp() - 86400;
+    for id in 1..=450 {
+        fixture.message(id, recent + id, if id == 420 { "text" } else { "" });
+    }
+    let job = fixture.plan(&fixture.value).expect("a full page of empty rows is not the end");
+    assert!(job.initial_chunks["chat@g.us"].final_chunk);
+    assert_eq!(whatsapp_planned_ids(job), vec![420]);
+}
+
 #[test]
 fn whatsapp_automatic_batches_cover_every_message_without_advancing_before_completion() {
-    let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("ChatStorage.sqlite");
-    let conn = rusqlite::Connection::open(&source).unwrap();
-    conn.execute_batch("CREATE TABLE ZWACHATSESSION(Z_PK INTEGER PRIMARY KEY,ZCONTACTJID TEXT,ZPARTNERNAME TEXT,ZLASTMESSAGEDATE REAL,ZLASTMESSAGETEXT TEXT,ZUNREADCOUNT INTEGER);CREATE TABLE ZWAMESSAGE(Z_PK INTEGER PRIMARY KEY,ZCHATSESSION INTEGER,ZISFROMME INTEGER,ZMESSAGETYPE INTEGER,ZMESSAGEDATE REAL,ZFROMJID TEXT,ZTEXT TEXT,ZMEDIAITEM INTEGER,ZSTANZAID TEXT);INSERT INTO ZWACHATSESSION VALUES(1,'chat@g.us','Group',1000,NULL,0);").unwrap();
-    for id in 1..=450 {
-        conn.execute(
-            "INSERT INTO ZWAMESSAGE VALUES(?1,1,0,0,?1,'sender','text',NULL,?2)",
-            rusqlite::params![id, format!("M{id}")],
-        )
-        .unwrap();
+    let fixture = WhatsappBackupFixture::new();
+    let mut value = fixture.value.clone();
+    let owner = &fixture.owner;
+    let data = &fixture.data;
+    let expected: HashSet<_> = (1..=650).filter(|id| *id != 2 && !(202..=430).contains(id)).collect();
+    for id in 1..=850 {
+        fixture.message(id, 978307201 + id / 2, if expected.contains(&id) { "text" } else { "" });
     }
-    std::env::set_var("WECHATIFY_WHATSAPP_DB", &source);
-    let data = temp.path().join("app");
-    fs::create_dir_all(&data).unwrap();
-    let mut owner = identity(&data, 1);
-    owner.account_id = "10000000000@s.whatsapp.net".into();
-    let mut value = settings::load(&data).unwrap();
-    value.sync.activate_owner(&owner);
-    value
-        .chat
-        .allowed_usernames
-        .insert(owner.account_id.clone(), vec!["chat@g.us".into()]);
     value.chat.initial_ranges.insert(
         owner.account_id.clone(),
         HashMap::from([(
@@ -424,14 +516,14 @@ fn whatsapp_automatic_batches_cover_every_message_without_advancing_before_compl
     let mut seen = HashSet::new();
     for round in 0..10 {
         let Some(mut job) =
-            plan_automatic_batch(&data, &value, &owner, &["chat@g.us".into()]).unwrap()
+            fixture.plan(&value)
         else {
             break;
         };
         if round == 0 {
             let scope = job.scope.as_ref().unwrap();
             let prepared = prepare_whatsapp_upload(
-                &data,
+                data,
                 &owner.account_id,
                 &owner.space_id,
                 &owner.base_url,
@@ -441,7 +533,8 @@ fn whatsapp_automatic_batches_cover_every_message_without_advancing_before_compl
                 &scope.message_selection,
             )
             .unwrap();
-            export_archive("whatsapp", &owner.account_id, &prepared);
+            export_archive("whatsapp", "whatsapp", &owner.account_id, &prepared);
+            assert!(!job.initial_chunks["chat@g.us"].final_chunk, "a raw page shortened by filtering is not final");
         }
         for message in &job.scope.as_ref().unwrap().message_selection["chat@g.us"] {
             assert!(seen.insert(message.local_id), "an unchanged boundary must not be uploaded again");
@@ -456,37 +549,46 @@ fn whatsapp_automatic_batches_cover_every_message_without_advancing_before_compl
                 .sum::<usize>()
                 <= 200
         );
-        // A restart before completion retains the old confirmed position.
-        let before = serde_json::to_value(&value.sync.cursors).unwrap();
+        // A failed batch, followed by a restart, must keep the last confirmed checkpoint.
+        let before = serde_json::to_value(&value.sync).unwrap();
+        job.status = "failed".into();
         value.upload_queue.push(job.clone());
-        assert_eq!(serde_json::to_value(&value.sync.cursors).unwrap(), before);
+        apply_completed_uploads(&mut value);
+        value = serde_json::from_str(&serde_json::to_string(&value).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&value.sync).unwrap(), before);
+        assert_eq!(whatsapp_planned_ids(fixture.plan(&value).unwrap()), whatsapp_planned_ids(job));
         value.upload_queue.last_mut().unwrap().status = "completed".into();
         apply_completed_uploads(&mut value);
-        job.status = "completed".into();
     }
     assert_eq!(
-        seen.len(),
-        450,
-        "a full bounded page must never be mistaken for the final page"
+        seen, expected,
+        "filtered rows and same-second boundaries must not truncate the history"
     );
     assert_eq!(
         value.sync.cursors[&owner.account_id]["chat@g.us"].local_id,
-        450
+        850
     );
-    assert!(plan_automatic_batch(&data,&value,&owner,&["chat@g.us".into()]).unwrap().is_none());
-    // Old installed clients saved no exact boundary count. One confirmed replay
-    // repairs that checkpoint; later idle scans must stop producing new jobs.
-    value.sync.cursors.get_mut(&owner.account_id).unwrap().get_mut("chat@g.us").unwrap().boundary_count = None;
-    let mut repair = plan_automatic_batch(&data,&value,&owner,&["chat@g.us".into()]).unwrap().unwrap();
-    assert_eq!(repair.scope.as_ref().unwrap().message_selection["chat@g.us"].len(),1);
-    repair.status = "completed".into(); value.upload_queue.push(repair);
+    assert!(fixture.plan(&value).is_none(), "a trailing empty page must not generate jobs");
+    fixture.message(851, 978307201 + 850 / 2, "new message in the baseline second");
+    let mut increment = fixture.plan(&value).unwrap();
+    assert_eq!(whatsapp_planned_ids(increment.clone()), vec![851]);
+    increment.status = "completed".into();
+    value.upload_queue.push(increment);
     apply_completed_uploads(&mut value);
-    assert_eq!(value.sync.cursors[&owner.account_id]["chat@g.us"].boundary_count,Some(1));
-    assert!(plan_automatic_batch(&data,&value,&owner,&["chat@g.us".into()]).unwrap().is_none());
-    std::env::remove_var("WECHATIFY_WHATSAPP_DB");
+    assert!(fixture.plan(&value).is_none());
+
+    // A legacy cursor without an exact boundary count still gets one replay to repair it.
+    value.sync.cursors.get_mut(&owner.account_id).unwrap().get_mut("chat@g.us").unwrap().boundary_count = None;
+    let mut repair = fixture.plan(&value).unwrap();
+    assert_eq!(whatsapp_planned_ids(repair.clone()), vec![851]);
+    repair.status = "completed".into();
+    value.upload_queue.push(repair);
+    apply_completed_uploads(&mut value);
+    assert_eq!(value.sync.cursors[&owner.account_id]["chat@g.us"].boundary_count, Some(1));
+    assert!(fixture.plan(&value).is_none());
 }
 
-fn export_archive(platform: &str, account: &str, prepared: &PreparedUpload) {
+fn export_archive(file: &str, platform: &str, account: &str, prepared: &PreparedUpload) {
     let Some(dir) = std::env::var_os("AIMYCHATS_E2E_ARTIFACT_DIR") else {
         return;
     };
@@ -507,7 +609,7 @@ fn export_archive(platform: &str, account: &str, prepared: &PreparedUpload) {
     .unwrap();
     let dir = PathBuf::from(dir);
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join(format!("{platform}.zip")), raw).unwrap();
+    fs::write(dir.join(format!("{file}.zip")), raw).unwrap();
 }
 
 #[test]

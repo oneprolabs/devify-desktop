@@ -1629,7 +1629,7 @@ fn messages_inner(
 pub fn upload_page(
     cache: &Path,
     username: &str,
-    since: i64,
+    since: Option<i64>,
     until: Option<i64>,
     after: Option<MessageCursor>,
     limit: usize,
@@ -1639,7 +1639,7 @@ pub fn upload_page(
         username,
         limit,
         after,
-        Some(since),
+        since,
         until.map(|v| v.saturating_sub(1)),
         None,
         true,

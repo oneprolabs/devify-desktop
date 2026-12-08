@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 mod wechat_recovery;
+pub(crate) mod whatsapp_history_repair;
 
 pub(super) use wechat_recovery::{
     resume_wechat_backup, verify_wechat_backup_read, wechat_backup_needs_keys,
@@ -30,17 +31,20 @@ pub(super) fn retire_stale_plan(
     if !config_runtime::backup_enabled(value) || !config_runtime::ready(value, owner) {
         return false;
     }
+    let history_repair = whatsapp_history_repair::owns_job(value, owner, &expected.id);
     let Some(job) = value.upload_queue.iter_mut().find(|job| job.id == expected.id) else {
         return false;
     };
+    let selection_changed = job.message == "部分待上传消息已变化，请重新读取。"
+        || (history_repair && job.message == "部分所选会话已不可用，请重新选择。");
     if job.status != "failed"
-        || job.message != "部分待上传消息已变化，请重新读取。"
+        || !selection_changed
         || job.owner.as_ref() != Some(owner)
         || job.account_id != owner.account_id
         || job.space_id != owner.space_id
         || job.scope != expected.scope
-        || job.continuation_manual != Some(false)
-        || job.initial_chunks.is_empty()
+        || (!history_repair
+            && (job.continuation_manual != Some(false) || job.initial_chunks.is_empty()))
         || job.batch_id.is_some()
         || job.create_started != Some(false)
         || job.create_key.is_some()
@@ -51,6 +55,9 @@ pub(super) fn retire_stale_plan(
     job.status = "cancelled".into();
     job.message = "本机消息已变化，旧任务未发送；将重新读取后自动备份。".into();
     job.updated_at = Utc::now().to_rfc3339();
+    if history_repair {
+        return true;
+    }
     let source = value.runtime.sources.get_mut(&owner.account_id).unwrap();
     source.scan_index = 0;
     source.scan_remaining = value.chat.allowed_usernames.get(&owner.account_id).map_or(0, Vec::len);
@@ -376,8 +383,11 @@ fn source_skip(
             .continuation
             .get(&owner.account_id)
             .is_some_and(|v| !v.is_empty());
-    (source.scan_remaining == 0 && !continuing && !source_scan_due(s, source, now, wake_pending))
-        .then_some(Skip::NotDue)
+    (source.scan_remaining == 0
+        && !continuing
+        && !source_scan_due(s, source, now, wake_pending)
+        && !whatsapp_history_repair::can_continue(s, owner, now))
+    .then_some(Skip::NotDue)
 }
 
 #[cfg(test)]
@@ -697,9 +707,24 @@ async fn run_source_tick(
     let regular_due = source_scan_due(&value, source, local_now, false);
     let wake_allowed = wake_due && backup::automatic_allowed_now(&value.backup, local_now);
     if source.scan_remaining == 0 && !continuing && !regular_due && !wake_allowed {
-        check.skipped = Some(Skip::NotDue);
+        if whatsapp_history_repair::can_continue(&value, &owner, local_now) {
+            whatsapp_history_repair::tick(&data, &owner, &token, upload_epoch()).await;
+        } else {
+            check.skipped = Some(Skip::NotDue);
+        }
         return Ok(());
     }
+    if whatsapp_history_repair::needs_initialization(&value, &owner) {
+        value = settings::update(&data, |live| {
+            validate_owner_state(live, &owner, &token)?;
+            if account_backup_changed(&value, live, account) {
+                return Err("备份配置已改变。".into());
+            }
+            whatsapp_history_repair::initialize(live, &owner, &names);
+            Ok(())
+        })?;
+    }
+    let source = &value.runtime.sources[account];
     let unfinished = unfinished_scan_names(&value, &owner, &names);
     let finishing = !unfinished.is_empty();
     let scan_names = if finishing { &unfinished } else { &names };
@@ -870,6 +895,9 @@ async fn run_source_tick(
             });
         }
         upload?;
+    } else if whatsapp_history_repair::can_continue(&value, &owner, local_now) {
+        // Give ordinary backup priority over a bounded page of history.
+        whatsapp_history_repair::tick(&data, &owner, &token, epoch).await;
     }
     Ok(())
 }
@@ -920,11 +948,12 @@ pub(super) fn plan_automatic_batch(
             .initial_ranges
             .get(&owner.account_id)
             .and_then(|v| v.get(name));
-        let since = progress
-            .and_then(|p| p.since)
-            .or_else(|| cursor.map(|c| c.time))
-            .or_else(|| range.and_then(|r| r.since))
-            .unwrap_or(Utc::now().timestamp() - 7 * 86400);
+        let position = progress.map(|p| p.position).or(cursor);
+        let since = match (position, range) {
+            (Some(position), _) => Some(position.time),
+            (None, Some(range)) => range.since,
+            (None, None) => Some(Utc::now().timestamp() - 7 * 86400),
+        };
         let latest = if wa {
             whatsapp::latest_position(data, name)?
         } else {
@@ -958,10 +987,8 @@ pub(super) fn plan_automatic_batch(
         } else {
             None
         };
-        let position = progress.map(|p| p.position).or(cursor);
         // Read a bounded oldest-first page; do not build a full-history inventory.
         let after = None;
-        let since = position.map_or(since, |p| p.time);
         let read_limit =
             (per_chat + position.and_then(|p| p.boundary_count).unwrap_or(0) + 1).min(1001);
         let rows = if wa {
@@ -997,7 +1024,7 @@ pub(super) fn plan_automatic_batch(
         chunks.insert(
             name.clone(),
             settings::InitialChunk {
-                since: Some(since),
+                since,
                 until,
                 baseline: if cursor.is_none() { baseline } else { pos },
                 position: pos,
