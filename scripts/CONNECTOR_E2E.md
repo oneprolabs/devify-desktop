@@ -18,7 +18,13 @@ The fixture renders the production `PrototypeShell`, connector catalogue, WeChat
 
 `runWechatRestartUiE2E(task, base)` advances the chat poll with backup disabled. It checks that a temporarily unavailable WeChat account leaves history visible, a newer cached snapshot appears without a click, unchanged snapshots skip reload, and a late result is ignored after switching platforms.
 
-Use `runChatMessageRetryUiE2E(task, base)` to verify a failed read keeps the visible messages and a successful retry dismisses the error. Use `runChatRefreshPagingUiE2E(task, base)` to verify a delayed older-page request cannot leave a gap after refresh.
+Use `runChatMessageRetryUiE2E(task, base)` to verify a failed read keeps the visible messages and a successful retry dismisses the error. Use `runChatRefreshPagingUiE2E(task, base)` to check that late pages cannot leave a gap after refresh, and that a successful older-page retry clears only the pagination error.
+
+`runChatSessionSwitchUiE2E(task, base)` checks WeChat and WhatsApp conversation switches with delayed first pages, cached returns, late history and image reads, and a failed first read with a retry in place.
+
+`runChatLatestPageCacheUiE2E(task, base)` loads two older pages, switches away and back, then holds and rejects the first-page request to verify that the reader keeps only the newest cached page visible with retry available.
+
+`runChatVoiceSwitchUiE2E(task, base)` uses simulated audio to check that switching chats pauses playback and discards late voice requests without blocking the next chat or interrupting playback on a same-chat refresh.
 
 Covered paths:
 

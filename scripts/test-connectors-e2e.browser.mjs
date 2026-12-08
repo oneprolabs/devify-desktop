@@ -1158,7 +1158,7 @@ export async function runWakeChatRefreshUiE2E(task, base, pageLabel = 'p1') {
     const calls = window.__E2E__.calls;
     const start = calls.length;
     window.__WAKE_CHAT_EMIT__({account_id, usernames});
-    return calls.slice(start).map(call => call.command);
+    return calls.slice(start).map(call => call.command).filter(command => command !== 'diagnostic_flow');
   }, [id, names]);
   const fillMessages = newest => page.evaluate(({ id, end }) => {
     window.__E2E__.chatMessageOverrides[id] = Array.from({ length: end - 39 }, (_, index) => {
@@ -1203,6 +1203,7 @@ export async function runWechatAvatarRefreshUiE2E(task, base, pageLabel = 'p1') 
   const shows = (selectors, color) => page.waitForFunction(({selectors, color}) => selectors.every(selector =>
     document.querySelector(selector)?.getAttribute('src')?.includes(`fill='${color}'`)), {selectors, color}, {timeout: 5000});
   await shows([sidebar, newest], 'gray');
+  await page.evaluate(() => { document.querySelector('.wxv-messages').scrollTop = 0; });
   await page.click('.wxv-more');
   await shows([oldest], 'gray');
   const emit = (id, color, hold = false) => page.evaluate(({id, color, hold}) => {
@@ -1302,6 +1303,249 @@ export async function runChatTodoCountUiE2E(task, base, pageLabel = 'p1') {
   await page.waitForFunction(() => document.querySelectorAll('.chat-event-card').length === 60);
   assert.equal(await count(), '60');
   return 'PASS chat to-do count: unknown, zero, request failure, stale response and lazy list';
+}
+
+export async function runChatSessionSwitchUiE2E(task, base, pageLabel = 'p1') {
+  const page = task.page(pageLabel);
+  const bubbles = () => page.evaluate(() => [...document.querySelectorAll('.wxv-messages .wxv-bubble')].map(node => node.textContent));
+  const pending = (name, count = 1) => page.waitForFunction(({ name, count }) =>
+    window.__E2E__.switchReads.pending[name]?.length === count, { name, count }, { timeout: 5000 });
+  const reply = (name, { text, error, latest = false } = {}) => page.evaluate(async ({ name, text, error, latest }) => {
+    const queue = window.__E2E__.switchReads.pending[name];
+    const read = latest ? queue.pop() : queue.shift();
+    if (error) read.reject(error);
+    else read.resolve(text);
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }, { name, text, error, latest });
+
+  for (const [platform, account] of [['wechat', 'e2e-wechat'], ['whatsapp', '10000000000@s.whatsapp.net']]) {
+    const select = index => page.click(`[data-session-key='${JSON.stringify([account, `${account}-chat-${index}`])}']`, { label: `打开测试会话 ${index}` });
+    await page.goto(`${base}/scripts/connectors-e2e.html?chat&controlled-chat-poll`);
+    if (platform === 'whatsapp') await page.click('[role="tab"][data-platform="whatsapp"]', { label: '切换到 WhatsApp' });
+    await page.waitForFunction(account => document.querySelector('.wxv-messages')?.textContent.includes(`${account}-chat-0 的测试消息`), account);
+    await page.evaluate(({ account, platform }) => {
+      const reads = window.__E2E__.switchReads = { pending: {}, holdA: false };
+      const hold = name => new Promise((resolve, reject) => (reads.pending[name] ??= []).push({ resolve, reject }));
+      const [a, b, c] = [0, 1, 2].map(index => `${account}-chat-${index}`);
+      const wechat = platform === 'wechat';
+      const row = (local_id, text, kind = wechat ? 1 : 0) => ({
+        local_id, text, time: 1795000000 + local_id, kind,
+        source_shard: wechat ? 'switch-fixture' : 'whatsapp', is_self: false, sender: 'test', sender_name: '测试成员',
+      });
+      const image = row(199, '[图片]', 3);
+      const original = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+        if (args.accountId !== account) return original(command, args);
+        // An already selected sidebar row must not need another index read to open.
+        if (command === 'chat_sessions' && args.focusUsername === b) await hold('metadata');
+        if (command === 'wechat_messages') {
+          if (args.username === b) return [row(201, await hold('B'))];
+          if (args.username === c) return [row(301, await hold('C'))];
+          if (args.username === a) {
+            if (args.before != null) { await hold('older'); return [row(100, 'A 的旧分页')]; }
+            if (reads.holdA) return [row(250, await hold('A'))];
+            if (wechat) return [row(200, 'A 的消息'), image, ...Array.from({ length: 98 }, (_, i) => row(198 - i, 'A 的历史'))];
+          }
+        }
+        if (wechat && command === 'wechat_message_media' && args.username === a) {
+          return { items: [{ ...image, server_id: 199, server_id_exact: '199', kind: 'image', name: null, rel_path: 'test.dat', size: null,
+            exists: true, encrypted: true, decoded: false, thumb: null, preview: null, sources: ['test.dat'], duration: null, note: null }],
+            counts: { images: 1, videos: 0, files: 0, voices: 0, encrypted: 1, missing: 0 } };
+        }
+        if (wechat && command === 'wechat_media_preview' && args.localId === 199) { await hold('image'); return null; }
+        return original(command, args);
+      };
+      if (wechat) window.__WAKE_CHAT_EMIT__({ account_id: account, usernames: [a] });
+    }, { account, platform });
+    if (platform === 'wechat') {
+      await pending('image');
+      await page.waitForSelector('.wxv-more:not(:disabled)');
+      await page.evaluate(() => { document.querySelector('.wxv-messages').scrollTop = 0; });
+      await page.click('.wxv-more', { label: '读取 A 的历史分页' });
+      await pending('older');
+      await reply('older', { error: 'A 的分页读取失败' });
+      await page.waitForSelector('.wxv-main [role="alert"]');
+      await page.click('.wxv-more', { label: '让 A 的历史分页等待' });
+      await pending('older');
+    }
+    await select(1);
+    assert.deepEqual(await page.evaluate(() => ({
+      title: document.querySelector('.chat-workbench-title h2').textContent,
+      selected: document.querySelector('.chat-workbench-session.selected strong').textContent,
+      bubbles: document.querySelectorAll('.wxv-messages .wxv-bubble').length,
+      image: Boolean(document.querySelector('.wxv-image-placeholder')),
+      busy: Boolean(document.querySelector('.chat-workbench-raw-content .loading-skeleton-messages')),
+      oldError: Boolean(document.querySelector('.wxv-main [role="alert"]')),
+    })), { title: `${platform === 'wechat' ? '微信' : 'WA'}测试私聊 2`,
+      selected: `${platform === 'wechat' ? '微信' : 'WA'}测试私聊 2`, bubbles: 0, image: false, busy: true, oldError: false },
+    `${platform}: B must show loading immediately, not A's body, image, or error`);
+    await pending('B');
+    await reply('B', { text: 'B 的消息' });
+    if (platform === 'wechat') {
+      await reply('older');
+      await reply('image');
+    }
+    assert.deepEqual(await bubbles(), ['B 的消息'], 'late pagination and preview cannot write to B');
+
+    await page.evaluate(() => { window.__E2E__.switchReads.holdA = true; });
+    await select(0);
+    await pending('A');
+    assert.ok((await bubbles()).some(text => text.includes(platform === 'wechat' ? 'A 的消息' : `${account}-chat-0`)),
+      'returning to A shows its own cache without waiting for the new read');
+    assert.ok(await page.evaluate(() => {
+      const pane = document.querySelector('.wxv-messages');
+      return pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 24;
+    }), 'a new visit starts at the newest cached messages, not the previous history scroll');
+    await select(1);
+    await pending('B');
+    assert.deepEqual(await bubbles(), ['B 的消息'], 'B reuses only B’s cache');
+    await select(0);
+    await pending('A', 2);
+    await reply('A', { text: 'A 的新消息', latest: true });
+    await reply('A', { text: 'A 的过期响应' });
+    await reply('B', { error: 'B 的过期错误' });
+    assert.deepEqual(await bubbles(), ['A 的新消息'], 'a previous visit to A cannot overwrite the current one');
+    assert.ok(!await page.evaluate(() => document.querySelector('.wxv-main')?.textContent.includes('B 的过期错误')));
+
+    await select(2);
+    await pending('C');
+    await reply('C', { error: 'C 的读取失败' });
+    const retry = '.wxv-main [role="alert"] button:has-text("重试")';
+    assert.deepEqual(await bubbles(), [], 'a failed first read does not show another chat');
+    assert.ok(await page.evaluate(() => document.querySelector('.wxv-main [role="alert"]')?.textContent.includes('C 的读取失败')),
+      'the newly selected chat has its own read error');
+    await page.click(retry, { label: '只重试当前会话 C' });
+    await pending('C');
+    await reply('C', { text: 'C 已恢复' });
+    assert.deepEqual(await bubbles(), ['C 已恢复']);
+    assert.ok(!await page.evaluate(() => document.querySelector('.wxv-main [role="alert"]')));
+  }
+  return 'PASS conversation switch: WeChat and WhatsApp loading, scoped cache, late replies, image and history, and direct retry';
+}
+
+export async function runChatLatestPageCacheUiE2E(task, base, pageLabel = 'p1') {
+  const page = task.page(pageLabel);
+  const accountId = 'e2e-wechat';
+  const a = `${accountId}-chat-0`, b = `${accountId}-chat-1`;
+  const select = username => page.click(`[data-session-key='${JSON.stringify([accountId, username])}']`, {label:'切换测试会话'});
+  const messages = '.wxv-messages';
+  const visiblePage = () => page.evaluate(selector => {
+    const pane = document.querySelector(selector);
+    const rows = pane.querySelectorAll('.wxv-msg');
+    return { count: rows.length, oldest: rows[0]?.id, newest: rows[rows.length - 1]?.id,
+      atBottom: pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 24 };
+  }, messages);
+  await page.goto(`${base}/scripts/connectors-e2e.html?chat&controlled-chat-poll`);
+  await page.waitForFunction(() => document.querySelector('.wxv-messages')?.textContent.includes('e2e-wechat-chat-0 的测试消息'));
+  await page.evaluate(({ accountId, username }) => {
+    window.__E2E__.chatMessageOverrides[accountId] = Array.from({ length: 300 }, (_, index) => {
+      const local_id = 300 - index;
+      return { local_id, time: 1795000000 + local_id, source_shard: 'latest-page-fixture', kind: 1, text: `A 的消息 ${local_id}`,
+        is_self: false, sender: 'test', sender_name: '测试成员' };
+    });
+    window.__WAKE_CHAT_EMIT__({ account_id: accountId, usernames: [username] });
+  }, { accountId, username: a });
+  await page.waitForSelector(`${messages} #msg-300`);
+  for (const oldest of [101, 1]) {
+    await page.waitForSelector('.wxv-more:not(:disabled)');
+    await page.evaluate(() => document.querySelector('.wxv-more').scrollIntoView({ block:'center', behavior:'instant' }));
+    await page.click('.wxv-more', {label:'加载 A 的更早消息'});
+    await page.waitForSelector(`${messages} #msg-${oldest}`);
+  }
+  assert.equal((await visiblePage()).newest, 'msg-200', 'two older pages displace the newest page in the history window');
+  await page.evaluate(id => { delete window.__E2E__.chatMessageOverrides[id]; }, accountId);
+  await select(b);
+  await page.waitForFunction(username => document.querySelector('.wxv-messages')?.textContent.includes(`${username} 的测试消息`), b);
+  await page.evaluate(({ accountId, username }) => {
+    const original = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = (command, args = {}) =>
+      command === 'wechat_messages' && args.accountId === accountId && args.username === username && args.before == null
+        ? new Promise((_, reject) => { window.__E2E__.rejectLatestOnReturn = reject; })
+        : original(command, args);
+  }, { accountId, username: a });
+
+  await select(a);
+  await page.waitForFunction(() => Boolean(window.__E2E__.rejectLatestOnReturn));
+  const latest = { count: 100, oldest: 'msg-201', newest: 'msg-300', atBottom: true };
+  assert.deepEqual(await visiblePage(), latest, 'returning to A uses the latest page, not the history window, while the first read waits');
+  await page.evaluate(() => window.__E2E__.rejectLatestOnReturn('A 的首屏读取失败（模拟）'));
+  await page.waitForFunction(() => document.querySelector('.wxv-main [role="alert"]')?.textContent.includes('A 的首屏读取失败'));
+  await page.waitForSelector('.wxv-main [role="alert"] button:has-text("重试")');
+  assert.deepEqual(await visiblePage(), latest, 'a failed first read leaves the newest cache on screen with retry available');
+  return 'PASS chat latest-page cache: returning after two history pages shows the newest page during a delayed and failed read';
+}
+
+export async function runChatVoiceSwitchUiE2E(task, base, pageLabel = 'p1') {
+  const page = task.page(pageLabel);
+  const accountId = 'e2e-wechat';
+  const chats = [0, 1].map(index => `${accountId}-chat-${index}`);
+  const button = index => `#msg-${501 + index} .wxv-voice-bubble`;
+  const select = async index => {
+    await page.click(`[data-session-key='${JSON.stringify([accountId, chats[index]])}']`, { label: '切换到另一个语音测试会话' });
+    await page.waitForSelector(button(index));
+  };
+  const play = index => page.click(button(index), { label: '播放当前会话的测试语音' });
+  const reads = () => page.evaluate(() => window.__E2E__.voiceReads.map(read => read.username));
+  const playback = () => page.evaluate(() => window.__E2E__.voicePlayback);
+  const release = index => page.evaluate(async index => {
+    window.__E2E__.voiceReads[index].resolve({ data_uri: `voice-${index}`, duration_secs: 1 });
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }, index);
+
+  await page.goto(`${base}/scripts/connectors-e2e.html?chat&controlled-chat-poll`);
+  await page.waitForFunction(() => document.querySelector('.wxv-messages')?.textContent.includes('e2e-wechat-chat-0 的测试消息'));
+  await page.evaluate(({ accountId, chats }) => {
+    const state = window.__E2E__;
+    state.voiceReads = [];
+    state.voicePlayback = [];
+    window.Audio = class {
+      constructor(source) { this.source = source; }
+      async play() { state.voicePlayback.push(`play ${this.source}`); }
+      pause() { state.voicePlayback.push(`pause ${this.source}`); }
+    };
+    const original = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      const index = chats.indexOf(args.username);
+      if (args.accountId !== accountId || index < 0) return original(command, args);
+      const local_id = 501 + index, time = 1795000000 + local_id, source_shard = 'voice-fixture';
+      const voice = { local_id, time, source_shard, kind: 34, text: '[语音]', is_self: false, sender: 'test', sender_name: '测试成员' };
+      if (command === 'wechat_messages') return state.voiceRefreshed
+        ? [{ ...voice, local_id: 509, time: time + 10, kind: 1, text: '同一会话的新消息' }, voice]
+        : [voice];
+      if (command === 'wechat_message_media') return { items: [{
+        local_id, time, source_shard, server_id: local_id, server_id_exact: String(local_id), kind: 'voice', duration: 1,
+        name: null, rel_path: null, size: null, exists: true, encrypted: false, decoded: false, thumb: null, preview: null, sources: [], note: null,
+      }], counts: { images: 0, videos: 0, files: 0, voices: 1, encrypted: 0, missing: 0 } };
+      if (command === 'wechat_voice_audio') return new Promise(resolve => state.voiceReads.push({ username: args.username, resolve }));
+      return original(command, args);
+    };
+    window.__WAKE_CHAT_EMIT__({ account_id: accountId, usernames: [chats[0]] });
+  }, { accountId, chats });
+
+  await page.waitForSelector(button(0));
+  await play(0);
+  await select(1);
+  await play(1);
+  assert.deepEqual(await reads(), chats, 'A’s pending voice must not block a read in B');
+  await select(0);
+  await play(0);
+  assert.deepEqual(await reads(), [...chats, chats[0]], 'returning to A allows a new playback request');
+  await release(1);
+  await release(0);
+  assert.deepEqual(await playback(), [], 'late replies from prior visits cannot play, even after returning to A');
+  assert.ok(await page.evaluate(selector => document.querySelector(selector).disabled, button(0)), 'late replies cannot clear the current loading state');
+
+  await page.evaluate(({ accountId, username }) => {
+    window.__E2E__.voiceRefreshed = true;
+    window.__WAKE_CHAT_EMIT__({ account_id: accountId, usernames: [username] });
+  }, { accountId, username: chats[0] });
+  await page.waitForSelector('.wxv-messages #msg-509');
+  await release(2);
+  await page.waitForSelector(`${button(0)}.playing`);
+  assert.deepEqual(await playback(), ['play voice-2'], 'refreshing the same chat must not cancel its playback');
+  await select(1);
+  assert.deepEqual(await playback(), ['play voice-2', 'pause voice-2'], 'leaving a chat pauses its playing voice');
+  return 'PASS chat voice switch: later visits load independently, stale replies cannot play, and same-chat refresh keeps playback';
 }
 
 export async function runChatMessageRetryUiE2E(task, base, pageLabel = 'p1') {
@@ -1431,6 +1675,13 @@ export async function runConversationSearchCycleUiE2E(task, base, pageLabel = 'p
 export async function runChatRefreshPagingUiE2E(task, base, pageLabel = 'p1') {
   const page = task.page(pageLabel);
   const refresh = '.chat-workbench-refresh';
+  const retry = '.wxv-toast.error button:has-text("重试")';
+  const alertText = () => page.evaluate(() => document.querySelector('.wxv-toast.error')?.textContent ?? '');
+  const failRead = async (message, action) => {
+    await page.evaluate(text => { window.__E2E__.chatMessagesError = text; }, message);
+    await action();
+    await page.waitForFunction(text => document.querySelector('.wxv-toast.error')?.textContent.includes(text), message, {timeout: 5000});
+  };
   const fillMessages = newest => page.evaluate(end => {
     window.__E2E__.chatMessageOverrides['e2e-wechat'] = Array.from({length:end-100},(_,i) => {
       const id = end - i;
@@ -1442,7 +1693,7 @@ export async function runChatRefreshPagingUiE2E(task, base, pageLabel = 'p1') {
     await page.evaluate(() => document.querySelector('.wxv-more').scrollIntoView({block:'center',behavior:'instant'}));
     await page.click('.wxv-more', {label:'加载更早一页消息'});
   };
-  await page.goto(`${base}/scripts/connectors-e2e.html?chat`);
+  await page.goto(`${base}/scripts/connectors-e2e.html?chat&controlled-chat-poll`);
   await page.waitForFunction(() => document.querySelector('.wxv-messages')?.textContent.includes('的测试消息'));
   await fillMessages(300);
   await page.click(refresh, {label:'刷新初始消息窗口'});
@@ -1465,11 +1716,35 @@ export async function runChatRefreshPagingUiE2E(task, base, pageLabel = 'p1') {
     window.__E2E__.chatOlderResolvers.shift()();
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   });
+  await failRead('历史分页读取失败（模拟）', older);
+  assert.ok(!await page.evaluate(() => document.querySelector('.wxv-messages #msg-350')), 'failed pagination leaves the current message window intact');
+  await failRead('当前会话刷新失败（模拟）', () => page.click(refresh, {label:'模拟会话刷新失败'}));
+  await page.waitForSelector(retry);
+  await page.evaluate(() => { window.__E2E__.chatMessagesError = ''; });
   await older();
-  await page.waitForFunction(() => !document.querySelector('.wxv-more:disabled'));
-  assert.ok(await page.evaluate(() => Boolean(document.querySelector('.wxv-messages #msg-350'))), 'pagination fills the page directly below the refreshed messages');
+  await page.waitForSelector('.wxv-messages #msg-350');
+  const alert = await alertText();
+  assert.doesNotMatch(alert, /历史分页读取失败/, 'success clears the pagination error');
+  assert.match(alert, /当前会话刷新失败（模拟）/, 'pagination success does not dismiss an unrelated refresh error');
   assert.ok(!await page.evaluate(() => Boolean(document.querySelector('.wxv-messages #msg-101'))), 'the old request cannot append a disconnected window');
-  return 'PASS chat refresh while paging: the older request cannot skip messages';
+  await page.click('.wxv-toast.error [aria-label="关闭提示"]', {label:'关闭当前刷新错误'});
+  assert.equal(await alertText(), '', 'successful pagination cleared its own error');
+
+  await failRead('历史分页再次失败（模拟）', older);
+  await page.evaluate(() => { window.__E2E__.chatMessagesError = ''; });
+  await fillMessages(120);
+  await page.click(refresh, {label:'刷新为不足一页的记录'});
+  await page.waitForSelector('.wxv-messages #msg-120');
+  await page.waitForSelector('.wxv-more', {state: 'hidden'});
+  assert.equal(await alertText(), '', 'a successful refresh clears the obsolete pagination error');
+
+  await failRead('短页面刷新失败（模拟）', () => page.click(refresh, {label:'模拟短页面刷新失败'}));
+  await page.evaluate(() => { window.__E2E__.chatMessagesError = ''; });
+  await fillMessages(121);
+  await page.click(retry, {label:'直接重试当前会话读取'});
+  await page.waitForSelector('.wxv-messages #msg-121');
+  assert.equal(await alertText(), '', 'successful retry clears the current error');
+  return 'PASS chat refresh and paging: late pages are ignored, refresh errors can be retried, and obsolete pagination errors clear';
 }
 
 export async function runEventRelevanceUiE2E(task, base = 'http://localhost:1434', pageLabel = 'p1') {

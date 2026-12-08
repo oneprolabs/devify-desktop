@@ -14,7 +14,7 @@ import { listen } from '@tauri-apps/api/event';
 import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { EvidenceDrawer, type EvidenceTarget } from '../../shared/ui/EvidenceDrawer';
 import WeChatLocal from './local-reader/WeChatLocal';
-import type { MessageItem } from './local-reader/nativeTypes';
+import type { MessageItem, SessionItem } from './local-reader/nativeTypes';
 import { ConversationSummary } from './summary/ConversationSummary';
 import type { SummaryMessage } from './summary/summaryInput';
 import { WhitelistSettings } from '../settings/Settings';
@@ -25,7 +25,7 @@ import { requestFeedback } from '../../shared/api/desktopInvoke';
 import { currentAccount as pickAccount, type ChatAccount } from '../connectors/connectorDetect';
 import { useTaskRuntime } from '../tasks/taskRuntime';
 
-type Session = { username: string; display: string; is_group: boolean; last_time: number | null; preview?: string | null; unread?: number | null; member_count?: number | null; community?: { id: string; name: string; is_parent: boolean } | null };
+type Session = SessionItem & { community?: { id: string; name: string; is_parent: boolean } | null };
 type OwnedSession = Session & { accountId: string; source: string; previewFromMessages?: boolean };
 type Settings = { sync?: { enabled?: boolean }; backup?: { mode?: string }; active_account_id?: string; connectors?: { wechat_enabled?: boolean; whatsapp_enabled?: boolean }; chat?: { sync_interval_seconds?: number; allowed_usernames?: Record<string, string[]> }; devify?: { active_space_id?: string | null; base_url?: string }; upload_queue?: Array<{ status?: string }> };
 type SyncResult = { uploaded: number; message_count: number; batch_ids?: number[]; error?: string | null };
@@ -79,7 +79,6 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   const configuredKey = JSON.stringify(runtime.sources?.filter(source => source.setup_complete).map(source => source.account_id).sort() ?? null);
   const [view, setView] = useState<View>('raw');
   const [addingSession, setAddingSession] = useState(false);
-  const [sessionRevision, setSessionRevision] = useState(0);
   const [filter, setFilter] = useState<Filter>('all');
   const [connectedAccounts, setConnectedAccounts] = useState<ChatAccount[]>([]);
   const [activeSource, setActiveSource] = useState('');
@@ -145,12 +144,12 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   const [eventRefresh, setEventRefresh] = useState(0);
   const [loadError, setLoadError] = useState<{ message: string; refreshScope?: object } | null>(null);
   const [eventsError, setEventsError] = useState('');
-  const [rawFocus, setRawFocus] = useState<{ conversationId: string; messageId?: string | number } | null>(null);
   const [rawMounted, setRawMounted] = useState(false);
   const loadGeneration = useRef(0);
   const refreshLock = useRef(false);
   // The raw pane reports loaded and selected messages to the conversation header.
-  const [chatState, setChatState] = useState({ active: false, messages: 0, selected: 0, agentReady: false, agentName: '', agentModel: '' });
+  const [chatState, setChatState] = useState({ accountId: '', username: null as string | null, messages: 0, selected: 0, agentReady: false, agentName: '', agentModel: '' });
+  const showingSelectedMessages = chatState.accountId === accountId && chatState.username === selectedSession?.username;
   const [evidence, setEvidence] = useState<EvidenceTarget | null>(null);
   // Read messages only for the selected conversation, including the initial first chat.
   useEffect(() => { if (selectedSession && view === 'raw') setRawMounted(true); }, [selectedSession, view]);
@@ -503,7 +502,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
       && settings?.chat?.allowed_usernames?.[remembered.accountId]?.includes(remembered.username)
       ? sessions.find(item => item.accountId === remembered.accountId && item.username === remembered.username) ?? remembered
       : sessions.find(item => item.source === source) ?? null);
-    setQuery(previous?.query ?? ''); setFilter(previous?.filter ?? 'all'); setRawFocus(null);
+    setQuery(previous?.query ?? ''); setFilter(previous?.filter ?? 'all');
   };
   useEffect(() => {
     if (sessionList.current) sessionList.current.scrollTop = platformMemory.current.get(activeSource)?.scrollTop ?? 0;
@@ -605,13 +604,6 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
     else { setView('events'); }
   };
 
-  const openRaw = (username: string) => {
-    const next = sessions.find(item => item.accountId === accountId && item.username === username);
-    if (next) setSelectedSession(next);
-    setRawFocus({ conversationId: username });
-    setView('raw');
-  };
-
   if (!isTauri()) return null;
 
   const conversation = selectedSession?.display ?? platforms.find(platform => platform.id === activeSource)?.label ?? t("聊天");
@@ -663,7 +655,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
               const meta = sessionMeta(session);
               return <Fragment key={key}>
                 {showCommunity && <div className="chat-workbench-community-label">{community.name} {t("· 社区")}</div>}
-                <button type="button" data-session-key={key} className={`chat-workbench-session${selectedSession?.accountId === session.accountId && selectedSession?.username === session.username ? ' selected' : ''}`} onClick={() => { setRawFocus(null); setSelectedSession(session); }}>
+                <button type="button" data-session-key={key} className={`chat-workbench-session${selectedSession?.accountId === session.accountId && selectedSession?.username === session.username ? ' selected' : ''}`} onClick={() => setSelectedSession(session)}>
                   <span className="chat-workbench-avatar">
                     <LocalChatAvatar key={key} accountId={session.accountId} username={session.username} label={session.display} avatarRevision={avatarRevisions[session.accountId] ?? 0} />
                     <i className="chat-workbench-avatar-badge" aria-hidden="true"><img src={session.source === 'whatsapp' ? whatsappIcon : wechatIcon} alt="" /></i>
@@ -697,7 +689,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
         </div>
         <div className="chat-workbench-head-right">
           <div className="chat-workbench-tabs" role="tablist" aria-label={t("聊天视图")}>
-            <button type="button" role="tab" aria-selected={view === 'raw'} className={view === 'raw' ? 'active' : ''} onClick={() => setView('raw')}>{t("原始记录")}{view === 'raw' && chatState.active && <small>{chatState.messages}</small>}</button>
+            <button type="button" role="tab" aria-selected={view === 'raw'} className={view === 'raw' ? 'active' : ''} onClick={() => setView('raw')}>{t("原始记录")}{view === 'raw' && showingSelectedMessages && <small>{chatState.messages}</small>}</button>
             <button type="button" role="tab" aria-selected={showEvents} className={showEvents ? 'active' : ''} onClick={() => setView('events')}>{t("待办")}{scopedEventCount !== null && <> <small>{scopedEventCount}</small></>}</button>
             <button type="button" role="tab" aria-selected={view === 'summary'} className={view === 'summary' ? 'active' : ''} onClick={() => setView('summary')}>
               {t("聊天总结")}
@@ -715,7 +707,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
           }} placeholder={view === 'raw' ? t("在此会话中搜索") : view === 'summary' ? t("搜索聊天总结") : t("搜索待办")}/>
           </div>
         </div>
-        {selectedSession && <p className="chat-workbench-conversation-meta"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">{selectedSession.is_group?<><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2M16 5a3 3 0 0 1 0 6M21 20v-2a6 6 0 0 0-3-5"/></>:<><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></>}</svg>{selectedSession.is_group ? t("群聊") : t("单聊")}{selectedSession.is_group && selectedSession.member_count != null ? tf(" · {0} 人", selectedSession.member_count) : ''}{view === 'raw' && chatState.active ? ` · ${tf('已加载 {0} 条消息', chatState.messages)}` : ''}</p>}
+        {selectedSession && <p className="chat-workbench-conversation-meta"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">{selectedSession.is_group?<><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2M16 5a3 3 0 0 1 0 6M21 20v-2a6 6 0 0 0-3-5"/></>:<><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></>}</svg>{selectedSession.is_group ? t("群聊") : t("单聊")}{selectedSession.is_group && selectedSession.member_count != null ? tf(" · {0} 人", selectedSession.member_count) : ''}{view === 'raw' && showingSelectedMessages ? ` · ${tf('已加载 {0} 条消息', chatState.messages)}` : ''}</p>}
       </header>
 
       {refreshAccount && refreshIssue && <ChatRefreshNotice
@@ -740,8 +732,8 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
         onOpenEvidence={event => setEvidence({ kind: 'event', id: event.id, title: event.title })}
       />
 
-      {(!rawMounted || !accountId) && view === 'raw' && <div className="chat-workbench-empty" role="status">{platformSessions.length ? t("选择一个会话开始查看") : t("该平台暂无已导入的会话。")}</div>}
-      {rawMounted && accountId && <div className={`chat-workbench-pane chat-workbench-raw-content chat-workbench-embedded${view === 'raw' ? '' : ' is-hidden'}`}>
+      {!selectedSession && view === 'raw' && <div className="chat-workbench-empty" role="status">{platformSessions.length ? t("选择一个会话开始查看") : t("该平台暂无已导入的会话。")}</div>}
+      {(rawMounted || view === 'raw') && selectedSession && <div className={`chat-workbench-pane chat-workbench-raw-content chat-workbench-embedded${view === 'raw' ? '' : ' is-hidden'}`}>
         {syncToastVisible && (syncing || syncNotice) && <div className={`sync-feedback-toast${syncNoticeError ? ' is-error' : ''}${syncScopeConfirmation ? ' is-confirmation' : ''}`} role={syncNoticeError ? 'alert' : 'status'}>
           <span className={`sync-feedback-icon${syncing || syncNoticePending ? ' is-loading' : ''}`} aria-hidden="true">{syncing || syncNoticePending ? '' : syncNoticeError ? '!' : '✓'}</span>
           <span className="sync-feedback-text">{syncing ? t("正在提交记录…") : syncNotice}</span>
@@ -754,16 +746,14 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
           </>}
           <button type="button" className="sync-feedback-close" onClick={() => setSyncToastVisible(false)} aria-label={t("关闭提示")}>×</button>
         </div>}
-        {accountId && <WeChatLocal
-          key={accountId}
-          accountId={accountId}
+        <WeChatLocal
+          key={selectedSession.accountId}
+          accountId={selectedSession.accountId}
           accountDisplay={connectedAccounts.find(account => account.id === accountId)?.display}
-          sessionRevision={sessionRevision}
-          messageRevision={messageRevisions[accountId] ?? 0}
-          avatarRevision={avatarRevisions[accountId] ?? 0}
+          messageRevision={messageRevisions[selectedSession.accountId] ?? 0}
+          avatarRevision={avatarRevisions[selectedSession.accountId] ?? 0}
           refreshOnWake={visible && view === 'raw'}
-          focusConversation={rawFocus?.conversationId ?? selectedSession?.username}
-          focusMessageId={rawFocus?.messageId}
+          focusedSession={selectedSession}
           searchKeyword={view === 'raw' ? detailQuery : ''}
           searchAdvance={searchAdvance}
           onClearSearch={() => setDetailQueries(current => ({ ...current, raw: '' }))}
@@ -774,7 +764,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
           onSummarizeSelection={()=>{setSummaryPickRequest(value=>value+1);setView('summary');}}
           onOpenData={onOpenData}
           onOpenWhitelist={onOpenWhitelist}
-        />}
+        />
       </div>}
 
       <div className={`chat-workbench-pane${view === 'summary' ? '' : ' is-hidden'}`}>
@@ -799,7 +789,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
       </div>
     </main>
 
-    {addingSession && <div className="chat-add-overlay" role="presentation"><section className="chat-add-dialog" role="dialog" aria-modal="true" aria-label={t("添加会话")}><button type="button" className="chat-add-close" onClick={() => setAddingSession(false)} aria-label={t("关闭")}>×</button><WhitelistSettings onSaved={() => { setAddingSession(false); setSessionRevision(value => value + 1); void load(); }}/></section></div>}
+    {addingSession && <div className="chat-add-overlay" role="presentation"><section className="chat-add-dialog" role="dialog" aria-modal="true" aria-label={t("添加会话")}><button type="button" className="chat-add-close" onClick={() => setAddingSession(false)} aria-label={t("关闭")}>×</button><WhitelistSettings onSaved={() => { setAddingSession(false); void load(); }}/></section></div>}
     {evidence && <EvidenceDrawer
       spaceId={settings?.devify?.active_space_id ?? null}
       target={evidence}
