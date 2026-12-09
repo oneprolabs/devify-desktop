@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { dateLocale, getUiLanguage, t, tf } from '../../shared/i18n/locale';
 import { errorText } from '../../shared/i18n/errorText';
 import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
-import { useTaskRuntime, refreshTaskRuntime, type RuntimeJob } from './taskRuntime';
+import { useTaskRuntime, refreshTaskRuntime, type RuntimeJob, type RuntimeSource } from './taskRuntime';
 import { WizardActionButton } from '../../shared/ui/WizardActionButton';
 import { BackupRuntimeSwitch } from '../backup/BackupRuntimeSwitch';
 
@@ -10,6 +10,17 @@ const emptyBackup = (job: { kind?: string; status: string; message: string }) =>
   job.kind !== 'summary' && job.status === 'completed'
   && (job.message === '本批未新增消息' || /^服务端解析完成，共 0 条消息$/.test(job.message));
 const labels: Record<string, string> = { queued: '等待备份', running: '正在准备', uploading: '正在上传', processing: '服务端处理中', completed: '已完成', failed: '等待重试', cancelled: '已取消' };
+function recoveryCopy(source: RuntimeSource): string {
+  switch (source.recovery_phase) {
+    case 'submitted': return t('已提交恢复检查，即将重新读取微信数据库。');
+    case 'checking': return t('正在检查微信数据库并尝试恢复。');
+    case 'failed': return t('恢复检查未通过，完整备份仍暂停。');
+    case 'recovered': return t('数据库已恢复。');
+    case 'backup_succeeded': return t('完整备份已继续，文字、图片和附件已纳入本次备份。');
+    default: return source.backup_needs_keys ? t('微信备份已暂停，请更新密钥。') : '';
+  }
+}
+
 function taskMessage(job: RuntimeJob): string {
   if (emptyBackup(job)) return t('本批未新增消息');
   if (job.summary_progress) {
@@ -110,12 +121,17 @@ export function Tasks({ onContinueSetup, onRecoverWechatKeys }: { onNewUpload: (
     </header>
     {runtime.pending_config > 0 && <p role="status">{t('设置已保存在本地，正在等待同步。同步完成后自动继续备份。')}</p>}
     {[...new Set((runtime.sources ?? []).filter(source => !source.setup_complete).map(source => source.platform))].map(platform => <div key={platform} className="task-setup-notice" role="status"><p>{tf('{0} 配置未完成，备份已暂停。', platform === 'whatsapp' ? 'WhatsApp' : t('微信'))}</p>{onContinueSetup && <button type="button" className="wxv-btn" onClick={() => onContinueSetup(platform)}>{t('继续配置')}</button>}</div>)}
-    {runtime.sources?.filter(source => source.backup_needs_keys && source.setup_complete && source.backup_enabled).map(source => (
+    {runtime.sources?.filter(source => source.setup_complete && source.backup_enabled && (source.backup_needs_keys || (source.recovery_phase && source.recovery_phase !== 'idle'))).map(source => {
+      const waiting = source.recovery_phase === 'checking' || source.recovery_phase === 'submitted';
+      const failed = source.backup_needs_keys || source.recovery_phase === 'failed';
+      return (
       <div key={source.account_id} className="task-setup-notice">
-        <p role="alert">{t('微信备份已暂停，请更新密钥。')}</p>
-        <button type="button" className="wxv-btn" onClick={() => onRecoverWechatKeys(source.account_id)}>{t('更新微信密钥')}</button>
+        <p role={failed ? 'alert' : 'status'}>{recoveryCopy(source)}</p>
+        {failed && <button type="button" className="wxv-btn" disabled={waiting} onClick={() => { void invoke('wechat_backup_retry', { accountId: source.account_id }).then(() => refreshTaskRuntime()).catch(reason => setError(errorText(reason))); }}>{t('立即重试')}</button>}
+        {source.backup_needs_keys && <button type="button" className="wxv-btn" onClick={() => onRecoverWechatKeys(source.account_id)}>{t('更新微信密钥')}</button>}
       </div>
-    ))}
+      );
+    })}
     {(error || runtime.error) && <p className="wx-setup-error" role="alert">{errorText(error || runtime.error)}</p>}
     {!visible.length && <p>{t('暂无任务。完成备份设置或生成聊天总结后，会显示在这里。')}</p>}
     <div className="task-runtime-list">{visible.map(job => <article key={job.id} className="task-runtime-job"><div><strong>{taskTitle(job)}</strong><p>{taskMessage(job)}{emptyCounts.has(job.id) && <> · {tf('当天 {0} 次', emptyCounts.get(job.id)!)}</>}</p>{job.kind==='summary'&&<p className="task-summary-caller">{job.caller} · {tf('发起账号：{0}',job.initiator_id??'—')}</p>}<small>{new Date(job.updated_at).toLocaleString(dateLocale())}</small>{job.status === 'failed' && <WizardActionButton disabled={job.kind!=='summary'&&runtime.paused} onAction={async () => { if(job.kind==='summary')await invoke('summary_task_retry',{taskId:job.id});else await invoke('task_runtime_retry', { jobId: job.id }); await refreshTaskRuntime(); }}>{t('重试')}</WizardActionButton>}</div><span className={`task-status ${job.status === 'completed' ? 'done' : job.status === 'failed' ? 'failed' : 'pending'}`}>{t(job.kind==='summary'?({queued:'排队中',running:'正在生成',processing:'云端生成中',completed:'已完成',failed:'等待重试'} as Record<string,string>)[job.status]||job.status:labels[job.status] || job.status)}</span></article>)}</div>

@@ -25,6 +25,7 @@ pub(crate) enum UiReason {
     VerificationFailed,
     NetworkUnavailable,
     UploadInProgress,
+    BackupBlocked,
 }
 
 impl UiReason {
@@ -36,6 +37,7 @@ impl UiReason {
             Self::VerificationFailed => "verification_failed",
             Self::NetworkUnavailable => "network_unavailable",
             Self::UploadInProgress => "upload_in_progress",
+            Self::BackupBlocked => "backup_blocked",
         }
     }
 }

@@ -4836,6 +4836,7 @@ async fn reconcile_owned_job(data: &Path, owner: &settings::UploadOwner, token: 
         result => result?,
     };
     validate_remote_owner(owner, batch_id, &batch, None)?;
+    let ingested_messages = batch.get("message_count").and_then(serde_json::Value::as_i64).unwrap_or(0);
     let (state, message) = match batch.get("status").and_then(serde_json::Value::as_str) {
         Some("completed") => ("completed", match batch.get("message_count").and_then(serde_json::Value::as_i64) {
             Some(0) => "本批未新增消息".into(),
@@ -4918,6 +4919,13 @@ async fn reconcile_owned_job(data: &Path, owner: &settings::UploadOwner, token: 
         live.continue_sync = processed.continue_sync;
         live.voice_processed = processed.voice_processed.clone();
         live.voice_pending = processed.voice_pending.clone();
+        if state == "completed" {
+            if let Some(source) = current.runtime.sources.get_mut(&owner.account_id) {
+                if source.owner.as_ref().is_some_and(|old| config_runtime::same_principal(old, owner)) {
+                    task_runtime::note_confirmed_backup(source, &current.backup.attachments, ingested_messages);
+                }
+            }
+        }
         Ok(())
     });
     if state == "completed" {
@@ -6140,6 +6148,23 @@ fn import_key_text(
         let mut check = WechatBackupCheck::new(WechatBackupTrigger::KeyImport);
         check.saved_key_entries = Some(stats.matched);
         check.record(&data);
+        let refreshed: Vec<String> = stats
+            .accounts
+            .iter()
+            .filter(|entry| entry.matched > 0)
+            .map(|entry| entry.account.clone())
+            .collect();
+        let _ = settings::update(&data, |value| {
+            for account in &refreshed {
+                if let Some(source) = value.runtime.sources.get_mut(account) {
+                    if source.wechat_key_failure.is_some() {
+                        source.retry_after = None;
+                    }
+                }
+            }
+            Ok(())
+        });
+        TASK_WAKE.notify_one();
     }
     let message = import_summary(selected, stats.matched, &stats.accounts);
     Ok(KeyImportResult {
@@ -6435,6 +6460,10 @@ async fn wechat_sync(app: AppHandle, account_id: String) -> Result<WechatSyncRes
         if !begin_sync(&state, &account_id) {
             return Err("该账号正在同步，请稍后重试。".into());
         }
+        let Some(_recovery) = task_runtime::RecoveryLease::begin(&account_id) else {
+            end_sync(&state, &account_id);
+            return Err("微信数据库恢复检查正在进行，请稍后重试。".into());
+        };
         let (store, status) = keys::load_with_status(&keys::store_path(&data));
         check.key_store = Some(status);
         let blocked_backup = settings::load(&data).ok().and_then(|value| {
@@ -6989,14 +7018,14 @@ pub fn run() {
                 let mut skips = diagnostics::wechat_backup::Skips::default();
                 loop {
                     summary_jobs::tick(&sync_handle).await;
-                    task_runtime::backup_tick(&sync_handle, &mut wake_pending, &mut skips).await;
+                    let delay = task_runtime::backup_tick(&sync_handle, &mut wake_pending, &mut skips).await;
                     emit_task_runtime(&sync_handle);
                     let idle=sync_handle.state::<UploadState>().syncing.uploading_accounts().is_ok_and(|v|v.is_empty());
                     if idle {let data=app_data(&sync_handle);let _=tauri::async_runtime::spawn_blocking(move||task_store::idle_maintenance(&data)).await;}
                     reconcile_local_service(&sync_handle).await;
-                    // A short fixed tick keeps "每天定点" close to the minute it promises;
-                    // `backup::due` decides whether this tick actually uploads.
-                    tokio::select! { _=tokio::time::sleep(Duration::from_secs(30))=>{}, _=TASK_WAKE.notified()=>{} }
+                    // Wake at the next database retry. The cap stays at 30 seconds so a daily
+                    // schedule is still checked within a minute.
+                    tokio::select! { _=tokio::time::sleep(delay)=>{}, _=TASK_WAKE.notified()=>{} }
                 }
             });
             Ok(())
@@ -7078,6 +7107,7 @@ pub fn run() {
             devify_upload_list,
             runtime_commands::connector_setup_state,
             task_runtime::task_runtime_retry,
+            task_runtime::wechat_backup_retry,
             runtime_commands::task_runtime_pause,
             runtime_commands::task_runtime_status,
             app_settings_get,

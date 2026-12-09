@@ -16,7 +16,7 @@ export function recordDiagnostic(event: DiagnosticEvent) {
 
 type Outcome = 'start' | 'success' | 'empty' | 'failure' | 'skipped' | 'cancelled' | 'waiting';
 type Reason = 'signed_out' | 'service_unavailable' | 'connector_unavailable' |
-  'verification_failed' | 'network_unavailable' | 'upload_in_progress';
+  'verification_failed' | 'network_unavailable' | 'upload_in_progress' | 'backup_blocked';
 
 const tracked = new Set([
   'devify_auth_start', 'devify_auth_open', 'devify_auth_callback',
@@ -75,6 +75,9 @@ function commandOutcome(command: string, result: unknown): [Outcome, Reason?] {
     if (command === 'devify_auth_status' && 'authenticated' in result && result.authenticated === false) {
       return 'unavailable' in result && result.unavailable === true
         ? ['failure', 'service_unavailable'] : ['skipped', 'signed_out'];
+    }
+    if (command === 'wechat_sync' && 'backup_read_error' in result && result.backup_read_error) {
+      return ['skipped', 'backup_blocked'];
     }
     if (command === 'whatsapp_status' && 'error' in result && result.error) {
       return ['failure', 'connector_unavailable'];
