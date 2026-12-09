@@ -6,38 +6,88 @@ use super::{crypto, keys};
 
 pub const DATABASE: &str = "message/message_resource.db";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RecoveryReject {
+    #[cfg_attr(unix, allow(dead_code))]
+    UnsupportedPlatform,
+    AuthorizationMissing,
+    AuthorizationUnreadable,
+    AuthorizationPermission,
+    AuthorizationOwner,
+    AuthorizationTooLarge,
+    AuthorizationInvalid,
+    AuthorizationMismatch,
+    PageAuthFailed,
+}
+
+impl RecoveryReject {
+    /// These failures stay paused until a new authorization can open the database.
+    pub(crate) fn needs_authorization(self) -> bool {
+        matches!(
+            self,
+            Self::AuthorizationMissing
+                | Self::AuthorizationPermission
+                | Self::AuthorizationOwner
+                | Self::AuthorizationTooLarge
+                | Self::AuthorizationInvalid
+                | Self::AuthorizationMismatch
+                | Self::PageAuthFailed
+                | Self::UnsupportedPlatform
+        )
+    }
+}
+
 #[cfg(unix)]
-fn read_private_passphrase(path: &Path) -> Option<Vec<u8>> {
+fn read_private_passphrase(path: &Path) -> Result<Vec<u8>, RecoveryReject> {
     use std::fs::OpenOptions;
-    use std::io::Read;
+    use std::io::{ErrorKind, Read};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file()
-        || metadata.mode() & 0o077 != 0
-        || metadata.uid() != unsafe { libc::geteuid() }
-    {
-        return None;
+        .map_err(|error| match error.kind() {
+            ErrorKind::NotFound => RecoveryReject::AuthorizationMissing,
+            ErrorKind::PermissionDenied => RecoveryReject::AuthorizationPermission,
+            _ => RecoveryReject::AuthorizationUnreadable,
+        })?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| RecoveryReject::AuthorizationUnreadable)?;
+    if !metadata.is_file() {
+        return Err(RecoveryReject::AuthorizationInvalid);
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(RecoveryReject::AuthorizationPermission);
+    }
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(RecoveryReject::AuthorizationOwner);
     }
 
     const MAX_BYTES: u64 = 4096;
     let mut text = String::new();
-    file.take(MAX_BYTES + 1).read_to_string(&mut text).ok()?;
+    file.take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| RecoveryReject::AuthorizationUnreadable)?;
     if text.len() as u64 > MAX_BYTES {
-        return None;
+        return Err(RecoveryReject::AuthorizationTooLarge);
     }
-    let source: serde_json::Value = serde_json::from_str(&text).ok()?;
-    keys::passphrase_from_text(source.get("passphrase")?.as_str()?)
+    let source: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| RecoveryReject::AuthorizationInvalid)?;
+    keys::passphrase_from_text(
+        source
+            .get("passphrase")
+            .and_then(|value| value.as_str())
+            .ok_or(RecoveryReject::AuthorizationInvalid)?,
+    )
+    .ok_or(RecoveryReject::AuthorizationInvalid)
 }
 
 #[cfg(not(unix))]
-fn read_private_passphrase(_path: &Path) -> Option<Vec<u8>> {
-    None
+fn read_private_passphrase(_path: &Path) -> Result<Vec<u8>, RecoveryReject> {
+    Err(RecoveryReject::UnsupportedPlatform)
 }
 
 pub(super) fn revalidate(
@@ -45,13 +95,15 @@ pub(super) fn revalidate(
     previous_key: &[u8; crypto::KEY_LEN],
     previous_salt: &[u8],
     passphrase_file: &Path,
-) -> Option<[u8; crypto::KEY_LEN]> {
+) -> Result<[u8; crypto::KEY_LEN], RecoveryReject> {
     let passphrase = read_private_passphrase(passphrase_file)?;
     // The saved file is shared across accounts. Prove it matches this account's old key.
-    if crypto::derive_enc_key(&passphrase, previous_salt).ok()? != *previous_key {
-        return None;
+    let derived = crypto::derive_enc_key(&passphrase, previous_salt)
+        .map_err(|_| RecoveryReject::AuthorizationMismatch)?;
+    if derived != *previous_key {
+        return Err(RecoveryReject::AuthorizationMismatch);
     }
-    crypto::verify_passphrase(page, &passphrase)
+    crypto::verify_passphrase(page, &passphrase).ok_or(RecoveryReject::PageAuthFailed)
 }
 
 #[cfg(all(test, unix))]
@@ -130,6 +182,28 @@ mod tests {
 
         let outcomes = decrypt_account(temp.path(), &account, &store, true, true);
         assert_eq!(outcomes[0].status, "no-key");
+        assert_eq!(
+            outcomes[0].failure,
+            Some(ReadFailure::PageOneAuth {
+                salt_changed: Some(true),
+                recovery: None,
+            })
+        );
+        let missing = decrypt_account_with_recovery(
+            temp.path(),
+            &account,
+            &store,
+            true,
+            true,
+            Some(&temp.path().join("missing-passphrase.json")),
+        );
+        assert_eq!(
+            missing[0].failure,
+            Some(ReadFailure::PageOneAuth {
+                salt_changed: Some(true),
+                recovery: Some(RecoveryReject::AuthorizationMissing),
+            })
+        );
         assert!(verify_wechat_backup_read(&account.id, Some(rel), &outcomes, None).is_err());
 
         // Keep the database readable while denying writes to the key store.
@@ -195,6 +269,15 @@ mod tests {
                 Some(&passphrase_file),
             );
             assert_eq!(outcomes[0].status, "no-key");
+            assert!(matches!(
+                outcomes[0].failure,
+                Some(ReadFailure::PageOneAuth {
+                    salt_changed: Some(true),
+                    recovery: Some(
+                        RecoveryReject::AuthorizationMismatch | RecoveryReject::PageAuthFailed
+                    ),
+                })
+            ));
             assert_eq!(
                 keys::lookup(&keys::load(&key_store), &account.id, rel),
                 keys::lookup(&saved, &account.id, rel),

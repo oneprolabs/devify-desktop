@@ -31,6 +31,18 @@ pub struct Source {
     pub last_run_at: Option<String>,
     pub key_recovery_pending: bool,
     pub wechat_key_failure: Option<WechatKeyFailure>,
+    /// Pauses saved before classified recovery get one review, then follow retry_after.
+    #[serde(default)]
+    pub recovery_review: u32,
+    /// The user asked for a database check that must not wait for the upload window.
+    #[serde(default)]
+    pub recovery_requested: bool,
+    /// Databases are readable again. This is not a completed backup.
+    #[serde(default)]
+    pub recovery_hold: bool,
+    /// The server confirmed a recovered backup that included more than text.
+    #[serde(default)]
+    pub full_backup_resumed: bool,
     pub scan_index: usize,
     pub scan_remaining: usize,
     pub retry_after: Option<String>,
@@ -43,6 +55,9 @@ pub struct WechatKeyFailure {
     pub confirmed: bool,
     #[serde(default)]
     pub interrupted: bool,
+    /// The saved key cannot open this database until authorization is updated.
+    #[serde(default)]
+    pub authorization_required: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,13 +77,27 @@ pub fn set_backup_enabled(value: &mut AppSettings, enabled: bool) {
     value.runtime.paused = !enabled;
 }
 
-pub fn enqueue_current_sources(data: &Path, value: &mut AppSettings, allow_pause_overflow: bool) -> Result<(), String> {
-    let accounts: std::collections::BTreeSet<_> = value.chat.allowed_usernames.keys()
-        .chain(value.runtime.sources.keys()).cloned().collect();
+pub fn enqueue_current_sources(
+    data: &Path,
+    value: &mut AppSettings,
+    allow_pause_overflow: bool,
+) -> Result<(), String> {
+    let accounts: std::collections::BTreeSet<_> = value
+        .chat
+        .allowed_usernames
+        .keys()
+        .chain(value.runtime.sources.keys())
+        .cloned()
+        .collect();
     for account in accounts {
         if let Ok(owner) = local_owner(data, value, &account) {
-            if value.runtime.sources.get(&account).and_then(|s| s.owner.as_ref())
-                .is_none_or(|old| same_principal(old, &owner)) {
+            if value
+                .runtime
+                .sources
+                .get(&account)
+                .and_then(|s| s.owner.as_ref())
+                .is_none_or(|old| same_principal(old, &owner))
+            {
                 enqueue_with_pause_reserve(value, owner, allow_pause_overflow)?;
             }
         }
@@ -139,7 +168,11 @@ pub fn enqueue(value: &mut AppSettings, owner: UploadOwner) -> Result<(), String
     enqueue_with_pause_reserve(value, owner, false)
 }
 
-fn enqueue_with_pause_reserve(value: &mut AppSettings, owner: UploadOwner, allow_pause_overflow: bool) -> Result<(), String> {
+fn enqueue_with_pause_reserve(
+    value: &mut AppSettings,
+    owner: UploadOwner,
+    allow_pause_overflow: bool,
+) -> Result<(), String> {
     let account = owner.account_id.clone();
     let source = value.runtime.sources.entry(account.clone()).or_default();
     if source
@@ -198,6 +231,24 @@ fn enqueue_with_pause_reserve(value: &mut AppSettings, owner: UploadOwner, allow
         "local_revision":value.settings_revision.saturating_add(1),"target":{"platform":crate::expected_source_type(&account),"source_account_id":account},"payload":desired});
     value.runtime.pending.push(Mutation { owner, body });
     Ok(())
+}
+
+/// A paused backup can still re-read databases. Uploads keep using `ready`.
+pub fn database_check_allowed(value: &AppSettings, owner: &UploadOwner) -> bool {
+    value
+        .runtime
+        .sources
+        .get(&owner.account_id)
+        .is_some_and(|source| {
+            source.completed
+                && !source.draft
+                && source.backup_enabled != Some(false)
+                && source
+                    .owner
+                    .as_ref()
+                    .is_some_and(|old| same_principal(old, owner))
+                && source.acknowledged.is_some()
+        })
 }
 
 pub fn ready(value: &AppSettings, owner: &UploadOwner) -> bool {

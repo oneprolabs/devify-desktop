@@ -44,7 +44,11 @@ pub(crate) enum ReadFailure {
     InvalidHeader,
     KeyMissing,
     KeyInvalid,
-    PageOneAuth { salt_changed: Option<bool> },
+    PageOneAuth {
+        salt_changed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recovery: Option<resource_recovery::RecoveryReject>,
+    },
     SourceChanged,
     PageAuth,
     Decrypt,
@@ -226,17 +230,17 @@ fn validate_key(
             .ok()
             .filter(|saved| saved.len() == salt.len());
         let salt_changed = saved_salt.as_deref().map(|saved| saved != salt);
-        if let Some(new_key) = passphrase_file
-            .filter(|_| db.rel == resource_recovery::DATABASE && salt_changed == Some(true))
-            .zip(saved_salt.as_deref())
-            .and_then(|(path, previous_salt)| {
-                resource_recovery::revalidate(&page, &enc_key, previous_salt, path)
-            })
-        {
-            return Ok((salt, new_key, true));
+        let mut recovery = None;
+        if db.rel == resource_recovery::DATABASE && salt_changed == Some(true) {
+            if let (Some(path), Some(previous_salt)) = (passphrase_file, saved_salt.as_deref()) {
+                match resource_recovery::revalidate(&page, &enc_key, previous_salt, path) {
+                    Ok(new_key) => return Ok((salt, new_key, true)),
+                    Err(reason) => recovery = Some(reason),
+                }
+            }
         }
         return Err(no_key(
-            ReadFailure::PageOneAuth { salt_changed },
+            ReadFailure::PageOneAuth { salt_changed, recovery },
             "已保存的密钥未通过数据库首页校验。",
         ));
     }
@@ -946,7 +950,8 @@ mod tests {
             assert_eq!(
                 outcome[0].failure,
                 Some(ReadFailure::PageOneAuth {
-                    salt_changed: Some(true)
+                    salt_changed: Some(true),
+                    recovery: None,
                 })
             );
             assert_eq!(fs::read(&out).unwrap(), b"previous snapshot");
@@ -1110,7 +1115,8 @@ mod tests {
             assert_eq!(
                 result[0].failure,
                 Some(ReadFailure::PageOneAuth {
-                    salt_changed: Some(false)
+                    salt_changed: Some(false),
+                    recovery: None,
                 })
             );
             assert_eq!(fs::read(&out).unwrap(), previous);

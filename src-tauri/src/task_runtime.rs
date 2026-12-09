@@ -8,8 +8,13 @@ mod wechat_recovery;
 pub(crate) mod whatsapp_history_repair;
 
 pub(super) use wechat_recovery::{
-    resume_wechat_backup, verify_wechat_backup_read, wechat_backup_needs_keys,
-    WechatBackupReadError, WechatBackupRecovery, WECHAT_BACKUP_RECHECK,
+    classify_recovery, finish_recovery_request, legacy_review_due, note_confirmed_backup,
+    note_database_replacement, note_recovery_request, recovery_check_due, recovery_detail,
+    recovery_phase, recovery_request_is,
+    recovery_request_token, replaced_database_accounts, request_replacement_recheck, request_user_retry,
+    resume_wechat_backup, retry_delay_seconds, retry_needs_authorization,
+    scheduler_delay, verify_wechat_backup_read, wechat_backup_needs_keys, RecoveryKind, RecoveryLease,
+    WechatBackupReadError, WechatBackupRecovery, RECOVERY_REVIEW, WECHAT_BACKUP_RECHECK,
 };
 
 #[derive(Debug, PartialEq)]
@@ -124,6 +129,27 @@ pub(super) async fn reconcile_current_jobs(app: &AppHandle) {
     }
 }
 
+/// End the current wait and run the same authenticated check again.
+/// This does not clear a confirmed pause or mark the backup successful.
+#[tauri::command]
+pub(super) async fn wechat_backup_retry(app: AppHandle, account_id: String) -> Result<(), String> {
+    let data = app_data(&app);
+    settings::update(&data, |value| {
+        if whatsapp::is_account(&account_id) {
+            return Err("这个操作只适用于微信备份。".into());
+        }
+        let source = value
+            .runtime
+            .sources
+            .get_mut(&account_id)
+            .ok_or("来源已移除。")?;
+        request_user_retry(source)
+    })?;
+    note_recovery_request(&account_id);
+    TASK_WAKE.notify_one();
+    Ok(())
+}
+
 #[tauri::command]
 pub(super) async fn task_runtime_retry(app: AppHandle, job_id: String) -> Result<(), String> {
     let state = app.state::<UploadState>();
@@ -221,16 +247,176 @@ pub(super) async fn task_runtime_retry(app: AppHandle, job_id: String) -> Result
     Ok(())
 }
 
+fn wechat_read_error(
+    outcomes: &[DecryptOutcome],
+    error: WechatBackupReadError,
+) -> SourceTickError {
+    match error {
+        WechatBackupReadError::Key(database) => {
+            let failure = outcomes
+                .iter()
+                .find(|outcome| outcome.rel == database)
+                .and_then(|outcome| outcome.failure);
+            let kind = classify_recovery(failure);
+            SourceTickError::WechatKey {
+                database,
+                authorization_required: kind == RecoveryKind::Authorization,
+                detail: recovery_detail(kind).into(),
+            }
+        }
+        WechatBackupReadError::Read(message) => SourceTickError::WechatChecked(message),
+    }
+}
+
+async fn recover_due_wechat_accounts(app: &AppHandle, skips: &mut Skips) {
+    let data = app_data(app);
+    let Ok(value) = settings::load(&data) else {
+        return;
+    };
+    let accounts: Vec<_> = value.runtime.sources.keys().cloned().collect();
+    for account in accounts {
+        let Ok(value) = settings::load(&data) else {
+            return;
+        };
+        let Some(source) = value.runtime.sources.get(&account) else {
+            continue;
+        };
+        if !recovery_check_due(&account, source, Utc::now()) {
+            continue;
+        }
+        let Ok(owner) = config_runtime::local_owner(&data, &value, &account) else {
+            continue;
+        };
+        if !config_runtime::database_check_allowed(&value, &owner) {
+            continue;
+        }
+        let Some(lease) = RecoveryLease::begin(&account) else {
+            let _ = record_source_result(
+                &data,
+                &owner,
+                value.user_settings_revision,
+                source.key_recovery_pending,
+                &Err(SourceTickError::RecoveryBusy),
+                None,
+            );
+            continue;
+        };
+        let token = recovery_request_token(&account);
+        emit_task_runtime(app);
+        let mut check = Check::new(if source.recovery_requested {
+            Trigger::Refresh
+        } else {
+            Trigger::Background
+        });
+        check.state_before = Some(Retry::from(source));
+        skips.executing(&account);
+        let result = run_wechat_database_recovery(app, &owner, &mut check).await;
+        drop(lease);
+        let _ = record_source_result(
+            &data,
+            &owner,
+            value.user_settings_revision,
+            source.key_recovery_pending,
+            &result,
+            Some(check),
+        );
+        if recovery_request_is(&account, token) {
+            let _ = settings::update(&data, |value| {
+                if recovery_request_is(&account, token) {
+                    if let Some(source) = value.runtime.sources.get_mut(&account) {
+                        finish_recovery_request(source);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+async fn run_wechat_database_recovery(
+    app: &AppHandle,
+    owner: &settings::UploadOwner,
+    check: &mut Check,
+) -> Result<(), SourceTickError> {
+    let data = app_data(app);
+    let value = settings::load(&data).map_err(SourceTickError::Backup)?;
+    let expected = value
+        .runtime
+        .sources
+        .get(&owner.account_id)
+        .and_then(|source| source.wechat_key_failure.as_ref().map(|failure| failure.database.clone()));
+    let scan = discover::scan();
+    check.capture_discovery(&scan, &owner.account_id);
+    let local = scan
+        .accounts
+        .into_iter()
+        .find(|account| account.id == owner.account_id)
+        .ok_or_else(|| SourceTickError::WechatChecked(WECHAT_ACCOUNT_UNAVAILABLE.into()))?;
+    let (store, status) = keys::load_with_status(&keys::store_path(&data));
+    check.key_store = Some(status);
+    let app = app.clone();
+    let copy = data.clone();
+    let outcomes = tauri::async_runtime::spawn_blocking(move || {
+        read_new_wechat_data(&app, &copy, &local, &store, true, true)
+    })
+    .await
+    .map_err(|error| SourceTickError::WechatChecked(error.to_string()))?
+    .map_err(SourceTickError::WechatChecked)?;
+    match verify_wechat_backup_read(
+        &owner.account_id,
+        expected.as_deref(),
+        &outcomes,
+        Some(check),
+    ) {
+        Ok(()) => {
+            match resume_wechat_backup(&data, owner, &outcomes, Some(check))
+                .map_err(SourceTickError::Backup)?
+            {
+                WechatBackupRecovery::Blocked(error) => Err(wechat_read_error(&outcomes, error)),
+                WechatBackupRecovery::Resumed | WechatBackupRecovery::Unchanged => Ok(()),
+            }
+        }
+        Err(error) => Err(wechat_read_error(&outcomes, error)),
+    }
+}
+
 /// One coordinator, one preparation/upload at a time. Sources and chats rotate;
 /// each batch contains at most 200 messages from eight conversations.
 pub(super) async fn backup_tick(
     app: &AppHandle,
     wake_pending: &mut Vec<(settings::UploadOwner, backup_wake::WakeScan)>,
     skips: &mut Skips,
-) {
+) -> std::time::Duration {
+    let data = app_data(app);
+    if let Ok(value) = settings::load(&data) {
+        let paused: Vec<_> = value
+            .runtime
+            .sources
+            .iter()
+            .filter(|(account, source)| {
+                !whatsapp::is_account(account) && source.wechat_key_failure.is_some()
+            })
+            .map(|(account, _)| account.clone())
+            .collect();
+        let replaced = replaced_database_accounts(&paused);
+        if !replaced.is_empty() {
+            let _ = settings::update(&data, |value| {
+                for account in &replaced {
+                    if let Some(source) = value.runtime.sources.get_mut(account) {
+                        request_replacement_recheck(source);
+                    }
+                }
+                Ok(())
+            });
+            for account in &replaced {
+                note_recovery_request(account);
+            }
+        }
+    }
+    recover_due_wechat_accounts(app, skips).await;
     let data = app_data(app);
     let Ok(value) = settings::load(&data) else {
-        return;
+        return std::time::Duration::from_secs(30);
     };
     let woke = backup_wake::take();
     skips.retain_sources(&value.runtime.sources);
@@ -245,7 +431,7 @@ pub(super) async fn backup_tick(
         for account in value.runtime.sources.keys() {
             skips.record(&data, account, reason, None);
         }
-        return;
+        return scheduler_delay(&value.runtime.sources, Utc::now());
     }
     let accounts: Vec<_> = value.runtime.sources.keys().cloned().collect();
     if woke {
@@ -266,7 +452,7 @@ pub(super) async fn backup_tick(
     wake_pending.retain(|(_, scan)| scan.keep(Instant::now()));
     for account in accounts {
         let Ok(value) = settings::load(&data) else {
-            return;
+            return std::time::Duration::from_secs(30);
         };
         let Ok(owner) = config_runtime::local_owner(&data, &value, &account) else {
             skips.record(&data, &account, Skip::SourceNotReady, None);
@@ -277,11 +463,12 @@ pub(super) async fn backup_tick(
             continue;
         }
         let source = &value.runtime.sources[&account];
-        if source
-            .retry_after
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|t| t > Utc::now())
+        if !legacy_review_due(&account, source)
+            && source
+                .retry_after
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|t| t > Utc::now())
         {
             skips.record(&data, &account, Skip::Backoff, Some(source));
             continue;
@@ -338,6 +525,9 @@ pub(super) async fn backup_tick(
         );
     }
     emit_task_runtime(app);
+    settings::load(&data)
+        .map(|value| scheduler_delay(&value.runtime.sources, Utc::now()))
+        .unwrap_or(std::time::Duration::from_secs(30))
 }
 
 /// Check the local schedule before network identity verification or the activity
@@ -425,7 +615,13 @@ fn source_scan_due(
 pub(super) enum SourceTickError {
     Backup(String),
     WakeFollowUp(String),
-    WechatKey(String),
+    WechatChecked(String),
+    WechatKey {
+        database: String,
+        authorization_required: bool,
+        detail: String,
+    },
+    RecoveryBusy,
 }
 
 impl From<String> for SourceTickError {
@@ -473,7 +669,12 @@ pub(super) fn record_source_result(
                 .state_before
                 .get_or_insert_with(|| Retry::from(&*source));
         }
-        if let Err(SourceTickError::Backup(_) | SourceTickError::WakeFollowUp(_)) = result {
+        if let Err(
+            SourceTickError::Backup(_)
+            | SourceTickError::WakeFollowUp(_)
+            | SourceTickError::WechatChecked(_),
+        ) = result
+        {
             // Temporary failures interrupt initial confirmation. A confirmed failure
             // keeps its recovery action until the required databases are readable.
             if let Some(failure) = source
@@ -485,7 +686,12 @@ pub(super) fn record_source_result(
             }
         }
         match result {
-            Err(SourceTickError::WechatKey(database)) => {
+            Err(SourceTickError::RecoveryBusy) => {}
+            Err(SourceTickError::WechatKey {
+                database,
+                authorization_required,
+                detail,
+            }) => {
                 let confirmed = source.wechat_key_failure.as_ref().is_some_and(|previous| {
                     previous.confirmed || (!previous.interrupted && previous.database == *database)
                 });
@@ -493,16 +699,32 @@ pub(super) fn record_source_result(
                     database: database.clone(),
                     confirmed,
                     interrupted: false,
+                    authorization_required: *authorization_required,
                 });
+                source.recovery_hold = false;
+                source.full_backup_resumed = false;
+                source.recovery_review = RECOVERY_REVIEW;
                 source.failures = if confirmed {
                     source.failures.saturating_add(1)
                 } else {
                     0
                 };
-                let delay = (30_i64 << source.failures.min(6)).min(1800);
+                let delay = if *authorization_required && confirmed {
+                    retry_delay_seconds(source.failures, true)
+                } else {
+                    retry_delay_seconds(source.failures, false)
+                };
                 source.retry_after =
                     Some((Utc::now() + chrono::Duration::seconds(delay)).to_rfc3339());
-                source.last_error = Some(WECHAT_BACKUP_RECHECK.into());
+                source.last_error = Some(detail.clone());
+            }
+            Err(SourceTickError::WechatChecked(error)) => {
+                source.recovery_review = RECOVERY_REVIEW;
+                source.failures = source.failures.saturating_add(1);
+                let delay = retry_delay_seconds(source.failures, false);
+                source.retry_after =
+                    Some((Utc::now() + chrono::Duration::seconds(delay)).to_rfc3339());
+                source.last_error = Some(error.clone());
             }
             Err(SourceTickError::Backup(error)) => {
                 source.failures = source.failures.saturating_add(1);
@@ -520,6 +742,7 @@ pub(super) fn record_source_result(
                 source.last_error = Some(error.clone());
             }
             Ok(()) => {
+                source.recovery_review = RECOVERY_REVIEW;
                 source.failures = 0;
                 source.retry_after = None;
                 source.last_error = None;
@@ -729,7 +952,13 @@ async fn run_source_tick(
     let finishing = !unfinished.is_empty();
     let scan_names = if finishing { &unfinished } else { &names };
     let epoch = upload_epoch();
-    let starts_scan = source.scan_remaining == 0 && !finishing;
+    let scan_index = source.scan_index;
+    let scan_remaining = source.scan_remaining;
+    let expected_database = source
+        .wechat_key_failure
+        .as_ref()
+        .map(|failure| failure.database.clone());
+    let starts_scan = scan_remaining == 0 && !finishing;
     if starts_scan && (regular_due || wake_allowed) {
         if let Some(scan) = &mut next_wake_scan {
             scan.start(now, regular_due);
@@ -747,6 +976,7 @@ async fn run_source_tick(
     check.stage = None;
     // A new scan refreshes changed WeChat databases before planning its first batch.
     if starts_scan && !whatsapp::is_account(account) {
+        let _lease = RecoveryLease::begin(account).ok_or(SourceTickError::RecoveryBusy)?;
         let scan = discover::scan();
         check.capture_discovery(&scan, account);
         let local = scan
@@ -764,22 +994,19 @@ async fn run_source_tick(
         .await
         .map_err(|error| scan_error(error.to_string()))?
         .map_err(scan_error)?;
-        let expected = source
-            .wechat_key_failure
-            .as_ref()
-            .map(|failure| failure.database.as_str());
-        verify_wechat_backup_read(account, expected, &outcomes, Some(check)).map_err(|error| {
-            match error {
-                WechatBackupReadError::Key(database) => SourceTickError::WechatKey(database),
-                WechatBackupReadError::Read(message) => scan_error(message),
-            }
-        })?;
+        verify_wechat_backup_read(
+            account,
+            expected_database.as_deref(),
+            &outcomes,
+            Some(check),
+        )
+        .map_err(|error| wechat_read_error(&outcomes, error))?;
     }
-    let start = source.scan_index % scan_names.len();
-    let remaining = if source.scan_remaining == 0 {
+    let start = scan_index % scan_names.len();
+    let remaining = if scan_remaining == 0 {
         scan_names.len()
     } else {
-        source.scan_remaining.min(scan_names.len())
+        scan_remaining.min(scan_names.len())
     };
     let scan_count = remaining.min(8);
     let scan_complete = !finishing && remaining == scan_count;
@@ -836,6 +1063,7 @@ async fn run_source_tick(
         if starts_scan && !whatsapp::is_account(account) {
             source.wechat_key_failure = None;
         }
+        let resumed_backup = source.key_recovery_pending;
         source.scan_index = (start + scan_count) % scan_names.len();
         source.scan_remaining = if finishing { 0 } else { remaining - scan_count };
         // An empty first wake scan establishes the interval; later checks leave it alone.
@@ -843,6 +1071,9 @@ async fn run_source_tick(
             source.last_run_at = Some(Utc::now().to_rfc3339());
         }
         if scan_complete {
+            if resumed_backup {
+                source.recovery_hold = true;
+            }
             source.key_recovery_pending = false;
         }
         source.retry_after = None;

@@ -310,6 +310,7 @@ fn source_snapshots(s: &settings::AppSettings, owners: &HashMap<String, settings
         "setup_complete": source.completed && !source.draft,
         "backup_enabled": source.backup_enabled != Some(false),
         "backup_needs_keys": task_runtime::wechat_backup_needs_keys(account, source),
+        "recovery_phase": task_runtime::recovery_phase(account, source),
         "wizard_step": if source.completed && !source.draft { None } else { Some(resume_step(source)) },
     })).collect()
 }
