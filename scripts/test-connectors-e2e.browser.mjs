@@ -126,14 +126,42 @@ export async function runLoginUiE2E(task, base = 'http://localhost:1420', pageLa
   await page.evaluate(() => {
     window.__E2E__.authStartError = '读取服务端登录配置失败：服务端暂不可用，请稍后重试。';
   });
+  const beforeConfigFailure = await page.evaluate(() => window.__E2E__.externalUrls.length);
   await click('通过浏览器登录');
   await page.waitForSelector('.auth-connection-recovery select:not(:disabled)');
   assert.ok(await page.evaluate(() =>
     window.__loginDialog === document.querySelector('.auth-login-modal') &&
     !document.querySelector('.auth-connection-form, .auth-connection-link') &&
-    document.querySelector('.auth-connection-recovery').textContent.includes('如果本机开启了代理')
+    document.querySelector('.auth-connection-recovery').textContent.includes('浏览器尚未打开') &&
+    document.querySelector('.auth-connection-advice').textContent.includes('不会绕过 TUN 或 VPN')
   ), 'a connection timeout reveals a single inline recovery control');
+  assert.equal(await page.evaluate(() => window.__E2E__.externalUrls.length), beforeConfigFailure);
   assert.equal(await page.evaluate(() => document.querySelector('.auth-connection-recovery select').value), 'system_proxy');
+
+  const sameModeBeforeRetry = await page.evaluate(() => ({
+    starts: window.__E2E__.calls.filter(call => call.command === 'devify_auth_start').length,
+    saves: window.__E2E__.calls.filter(call => call.command === 'network_connection_set').length,
+  }));
+  await click('重试浏览器登录');
+  await page.waitForFunction(expected =>
+    window.__E2E__.calls.filter(call => call.command === 'devify_auth_start').length === expected &&
+    !!document.querySelector('.auth-connection-retry:not(:disabled)'), sameModeBeforeRetry.starts + 1);
+  assert.deepEqual(await page.evaluate(() => ({
+    mode: window.__E2E__.networkMode,
+    saves: window.__E2E__.calls.filter(call => call.command === 'network_connection_set').length,
+    opened: window.__E2E__.externalUrls.length,
+  })), {mode:'system_proxy', saves:sameModeBeforeRetry.saves, opened:beforeConfigFailure});
+
+  await click('反馈此问题');
+  const includeDiagnostics = '.feedback-dialog[open] .feedback-checkbox input';
+  await page.waitForSelector(includeDiagnostics);
+  assert.equal(await page.evaluate(() => window.__E2E__.calls.filter(call => call.command === 'feedback_diagnostics').length), 0);
+  await page.click(includeDiagnostics);
+  await page.waitForFunction(() => document.querySelector('.feedback-diagnostic-tools select')?.value === '24');
+  assert.deepEqual(await page.evaluate(() => window.__E2E__.calls.filter(call => call.command === 'feedback_diagnostics').map(call => call.args.hours)), [24]);
+  await click('保存并关闭反馈');
+  await page.waitForFunction(() => !document.querySelector('.feedback-dialog'));
+
   await page.selectOption('.auth-connection-recovery select', 'direct');
   await page.waitForFunction(() => window.__E2E__.networkMode === 'direct');
   await page.waitForSelector('.auth-connection-recovery select:not(:disabled)');

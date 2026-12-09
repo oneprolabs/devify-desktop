@@ -145,7 +145,7 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
   useEffect(() => {
     if (busy !== 'browser') return;
     const timer = window.setTimeout(() => {
-      void invoke('devify_auth_cancel').catch(() => {});
+      void invoke('devify_auth_cancel', { timedOut: true }).catch(() => {});
       setBusy('');
       setInfo('');
       setError(t("等待浏览器授权超时，请确认服务端可访问后重试。"));
@@ -418,11 +418,11 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
             <div className={`auth-browser-option${configConnectionFailed ? ' auth-connection-recovery' : ''}`}>
               {configConnectionFailed && <>
                 <div className="auth-connection-recovery-head">
-                  <p role="alert"><span aria-hidden="true">{Icons.warning}</span>{t("无法连接登录服务")}</p>
+                  <p role="alert"><span aria-hidden="true">{Icons.warning}</span>{t("未能读取登录配置，浏览器尚未打开。")}</p>
                   <button type="button" className="auth-connection-feedback" disabled={connectionSaving}
                     aria-label={t("反馈此问题")} onClick={() => requestFeedback('login', 'login')}>{t("问题反馈")}</button>
                 </div>
-                <p className="auth-connection-advice">{t("如果本机开启了代理，可选择「直接连接」后重试。")}</p>
+                <p className="auth-connection-advice">{t("可重试或切换连接方式。直接连接不会绕过 TUN 或 VPN。")}</p>
                 <NetworkConnectionControl compact onSavingChange={setConnectionSaving} />
               </>}
               <button type="button" className={configConnectionFailed ? 'auth-connection-retry' : 'auth-alt'}

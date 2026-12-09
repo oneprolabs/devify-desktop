@@ -5,6 +5,7 @@
 //! ```
 //!
 //! Read only diagnostic files. HTTP traces keep a scrubbed route and omit request bodies.
+use crate::{http_client::ProxyUse, network_connection::Mode};
 use chrono::{DateTime, Duration, Local, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -25,6 +26,8 @@ const EVENT_LOG: &str = "events";
 const INCIDENT_LOG: &str = "incidents";
 const INCIDENT_SNAPSHOT_LINES: usize = 450;
 const WECHAT_BACKUP_LOG: &str = "wechat-backup";
+const BROWSER_AUTH_LOG: &str = "browser-auth";
+const BROWSER_AUTH_SNAPSHOT_LINES: usize = 120;
 /// One text line; the server accepts at most 4000 characters per line.
 const LINE_MAX: usize = 3800;
 /// Captured URL budget.
@@ -90,6 +93,7 @@ pub enum Code {
     UnhandledRejection,
     RustPanic,
     HttpError,
+    NetworkConnectTimeout,
     NetworkTimeout,
     NetworkConnect,
     NetworkRequest,
@@ -103,6 +107,7 @@ impl Code {
             Self::UnhandledRejection => "UNHANDLED_REJECTION",
             Self::RustPanic => "RUST_PANIC",
             Self::HttpError => "HTTP_ERROR",
+            Self::NetworkConnectTimeout => "NETWORK_CONNECT_TIMEOUT",
             Self::NetworkTimeout => "NETWORK_TIMEOUT",
             Self::NetworkConnect => "NETWORK_CONNECT",
             Self::NetworkRequest => "NETWORK_REQUEST",
@@ -264,20 +269,43 @@ pub fn record(root: &Path, event: EventInput) -> Result<(), String> {
     append(root, stream, |at| text_line(at, &event))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BrowserAuthAttempt<'a> {
+    pub id: &'a str,
+    pub mode: Mode,
+    pub route: &'static str,
+    pub proxy: ProxyUse,
+}
+
 pub(crate) fn record_http(
     root: &Path,
     event: EventInput,
     flow: &crate::devify_http::RequestId,
     attempt: u32,
+    browser_auth: Option<BrowserAuthAttempt<'_>>,
 ) -> Result<(), String> {
     let flow = String::from(flow.clone());
-    let stream = if matches!(event.operation, Operation::Failure) || attempt > 1 {
+    let stream = if browser_auth.is_some() {
+        BROWSER_AUTH_LOG
+    } else if matches!(event.operation, Operation::Failure) || attempt > 1 {
         INCIDENT_LOG
     } else {
         EVENT_LOG
     };
     append(root, stream, |at| {
-        format!("{} flow_id={flow} attempt={attempt}", text_line(at, &event))
+        let mut line = format!("{} flow_id={flow} attempt={attempt}", text_line(at, &event));
+        if let Some(auth) = browser_auth {
+            let mode = match auth.mode {
+                Mode::Auto => "auto",
+                Mode::SystemProxy => "system_proxy",
+                Mode::Direct => "direct",
+            };
+            line.push_str(&format!(
+                " browser_flow_id={} mode={mode} route={} proxy={}",
+                auth.id, auth.route, auth.proxy.as_str()
+            ));
+        }
+        line
     })
 }
 
@@ -324,7 +352,7 @@ fn remove_expired(dir: &Path) {
         .to_string();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         if let Some(name) = entry.file_name().to_str() {
-            let Some(date) = [EVENT_LOG, INCIDENT_LOG, WECHAT_BACKUP_LOG]
+            let Some(date) = [EVENT_LOG, INCIDENT_LOG, WECHAT_BACKUP_LOG, BROWSER_AUTH_LOG]
                 .iter()
                 .find_map(|stream| {
                     let date = name.strip_prefix(stream)?.strip_prefix('-')?;
@@ -348,6 +376,7 @@ fn remove_expired(dir: &Path) {
 pub fn snapshot(root: &Path, hours: u32) -> serde_json::Value {
     let cutoff = Utc::now() - Duration::minutes(if hours == 24 { 1440 } else { 30 });
     let mut lines: Vec<(DateTime<Utc>, String)> = Vec::new();
+    let mut browser_auth_lines = Vec::new();
     let mut backup_lines = Vec::new();
     let mut incidents = Vec::new();
     let mut rotated = false;
@@ -361,6 +390,7 @@ pub fn snapshot(root: &Path, hours: u32) -> serde_json::Value {
             (EVENT_LOG, &mut lines),
             (INCIDENT_LOG, &mut incidents),
             (WECHAT_BACKUP_LOG, &mut backup_lines),
+            (BROWSER_AUTH_LOG, &mut browser_auth_lines),
         ] {
             for suffix in ["previous.log", "log"] {
                 let Ok(raw) = fs::read_to_string(dir.join(format!("{stream}-{date}.{suffix}")))
@@ -413,9 +443,10 @@ pub fn snapshot(root: &Path, hours: u32) -> serde_json::Value {
         }
     }
     lines.sort_by_key(|(at, _)| *at);
+    browser_auth_lines.sort_by_key(|(at, _)| *at);
     backup_lines.sort_by_key(|(at, _)| *at);
     incidents.sort_by_key(|(at, _)| *at);
-    let total = lines.len() + backup_lines.len() + incidents.len();
+    let total = lines.len() + browser_auth_lines.len() + backup_lines.len() + incidents.len();
     let mut snapshot = serde_json::json!({
         "schema_version": 2,
         "generated_at": Utc::now().to_rfc3339(),
@@ -424,11 +455,12 @@ pub fn snapshot(root: &Path, hours: u32) -> serde_json::Value {
     // Feedback validates the encoded JSON size, including escaped quotes and tabs.
     let mut remaining = SNAPSHOT_MAX_BYTES - snapshot.to_string().len() - 256;
     let mut latest = Vec::new();
-    // Keep recent backup diagnostics even when ordinary events fill the export.
-    let newest = backup_lines
+    // Reserve space for browser sign-in and backup even when background failures fill the export.
+    let newest = browser_auth_lines
         .into_iter()
         .rev()
-        .take(WECHAT_BACKUP_SNAPSHOT_LINES)
+        .take(BROWSER_AUTH_SNAPSHOT_LINES)
+        .chain(backup_lines.into_iter().rev().take(WECHAT_BACKUP_SNAPSHOT_LINES))
         .chain(incidents.into_iter().rev().take(INCIDENT_SNAPSHOT_LINES))
         .chain(lines.into_iter().rev());
     for (at, line) in newest.take(SNAPSHOT_MAX_LINES - 1) {
@@ -484,6 +516,9 @@ fn sanitize_url(url: &reqwest::Url) -> String {
     let _ = clean.set_password(None);
     clean.set_fragment(None);
     clean.set_query(None);
+    if clean.path() == "/api/v1/auth/desktop/config" {
+        return truncate(clean.as_str(), URL_MAX);
+    }
     let path = clean
         .path_segments()
         .into_iter()
@@ -585,6 +620,44 @@ mod tests {
         );
         assert_eq!(info.url, "https://example.test/api/v1/spaces/_/messages");
         assert!(!serde_json::to_string(&info).unwrap().contains("body"));
+    }
+
+    #[test]
+    fn busy_feedback_keeps_browser_auth_failure_and_recovery_in_the_selected_window() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("diagnostics");
+        fs::create_dir_all(&dir).unwrap();
+        let now = Local::now();
+        let earlier = now - Duration::minutes(40);
+        let browser_rows = [
+            "INFO\tflow.auth_config.start\tsource=browser_auth flow_id=login-test",
+            "INFO\tauth.start\tbrowser_flow_id=login-test attempt=1",
+            "ERROR\tauth.failure\tbrowser_flow_id=login-test attempt=1 code=NETWORK_CONNECT_TIMEOUT",
+            "INFO\tauth.start\tbrowser_flow_id=login-test attempt=2",
+            "INFO\tauth.success\tbrowser_flow_id=login-test attempt=2 status=200",
+            "INFO\tflow.auth_config.success\tsource=browser_auth flow_id=login-test",
+        ];
+        let browser_log: String = browser_rows.iter()
+            .map(|line| format!("{}\t{line}\n", earlier.to_rfc3339()))
+            .collect();
+        fs::write(dir.join(format!("{BROWSER_AUTH_LOG}-{}.log", earlier.format("%Y-%m-%d"))), browser_log).unwrap();
+        for (stream, record) in [
+            (INCIDENT_LOG, "ERROR\tauth.failure\tcode=NETWORK_CONNECT method=POST url=https://example.test/api/v1/auth/desktop/devices"),
+            (EVENT_LOG, "INFO\tapp.success\tpoll"),
+        ] {
+            fs::write(dir.join(format!("{stream}-{}.log", now.format("%Y-%m-%d"))),
+                format!("{}\t{record}\n", now.to_rfc3339()).repeat(1_100)).unwrap();
+        }
+
+        assert!(!snapshot(root.path(), 0).to_string().contains("login-test"));
+        let value = snapshot(root.path(), 24);
+        let lines = value["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), SNAPSHOT_MAX_LINES);
+        assert!(value.to_string().len() <= SNAPSHOT_MAX_BYTES);
+        assert!(lines.last().unwrap().as_str().unwrap().contains("diagnostics.coverage"));
+        for (line, expected) in lines.iter().zip(browser_rows) {
+            assert!(line.as_str().unwrap().ends_with(expected));
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { t, tf, ctf, dateLocale, sortLocale } from '../../shared/i18n/locale';
-import { errorText } from '../../shared/i18n/errorText';
+import { errorText, nativeErrorCode } from '../../shared/i18n/errorText';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { listen } from '@tauri-apps/api/event';
@@ -601,13 +601,17 @@ export function DevifySettings({ initialUser = '', initialAuthenticated = false,
       return;
     }
     setError('');
-    setAuthStatus(t("正在打开服务端登录…"));
+    setAuthStatus(t("正在读取登录配置…"));
     try {
       const url = await invoke<string>('devify_auth_start', { deviceLabel: settings.devify.device_label });
+      const opening = t("正在打开浏览器…");
+      setAuthStatus(opening);
       await invoke('devify_auth_open', { url });
+      setAuthStatus(current => current === opening ? t("已在浏览器打开登录页，完成授权后会自动返回。") : current);
     } catch (e) {
       setAuthStatus('');
-      setError(String(e));
+      setError(nativeErrorCode(e) === 'AUTH_CONFIG_UNAVAILABLE'
+        ? t("未能读取登录配置，浏览器尚未打开。") : String(e));
     }
   };
 

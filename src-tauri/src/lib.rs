@@ -212,6 +212,7 @@ struct PendingDevifyAuth {
     base_url: String,
     generation: u64,
     config: DevifyAuthConfig,
+    browser_flow_id: String,
 }
 
 #[derive(Default)]
@@ -238,27 +239,53 @@ struct DevifyAuthConfig {
 
 async fn devify_auth_config(
     data: &Path,
-    settings: &settings::DevifySettings,
+    base_url: &str,
+    browser_flow_id: &str,
 ) -> Result<DevifyAuthConfig, String> {
-    let base_url = settings.resolved_base_url()?;
-    let response = http_client::strict()
+    use diagnostics::flow::{Outcome, Pipeline, BROWSER_AUTH_SOURCE};
+    let mut trace = Pipeline::new(data, browser_flow_id.to_owned(), "auth_config", BROWSER_AUTH_SOURCE);
+    let client = http_client::browser_auth(base_url);
+    client.refresh_system_proxy();
+    let policy = if base_url == settings::OFFICIAL_API_BASE {
+        RetryPolicy::BROWSER_CONFIG
+    } else {
+        RetryPolicy::READ
+    };
+    let response = client
         .get(format!("{}/api/v1/auth/desktop/config", base_url))
-        .send_traced_retrying(data, diagnostics::Module::Auth, RetryPolicy::READ)
+        .send_browser_auth(data, policy, browser_flow_id)
         .await
         .map_err(|error| {
-            let code = if devify_unreachable(&error) { "AUTH_CONFIG_UNAVAILABLE" } else { "AUTH_CONFIG_INVALID" };
+            let code = if devify_unreachable(&error) {
+                trace.finish(Outcome::Failure, "network_unavailable");
+                "AUTH_CONFIG_UNAVAILABLE"
+            } else {
+                trace.finish(Outcome::Failure, "request_failed");
+                "AUTH_CONFIG_INVALID"
+            };
             let message = devify_network_message("读取服务端登录配置失败", &error);
             format!("{code}: {message}")
         })?;
     if !response.status().is_success() {
+        trace.finish(Outcome::Failure, "http_error");
         return Err(format!("AUTH_CONFIG_INVALID: 读取服务端登录配置失败：{}", response.status()));
     }
-    let payload: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|_| "AUTH_CONFIG_INVALID: 服务端登录配置响应无效，请检查服务地址并稍后重试。".to_string())?;
-    serde_json::from_value(payload.get("data").unwrap_or(&payload).clone())
-        .map_err(|e| format!("AUTH_CONFIG_INVALID: 服务端登录配置格式无效：{e}"))
+    let payload: serde_json::Value = response.json().await.map_err(|error| {
+        if error.is_timeout() {
+            trace.finish(Outcome::Failure, "response_body_timeout");
+            "AUTH_CONFIG_UNAVAILABLE: 读取服务端登录配置失败：服务端暂不可用，请稍后重试。".to_string()
+        } else {
+            trace.finish(Outcome::Failure, "invalid_response");
+            "AUTH_CONFIG_INVALID: 服务端登录配置响应无效，请检查服务地址并稍后重试。".to_string()
+        }
+    })?;
+    let config = serde_json::from_value(payload.get("data").unwrap_or(&payload).clone())
+        .map_err(|e| {
+            trace.finish(Outcome::Failure, "invalid_config");
+            format!("AUTH_CONFIG_INVALID: 服务端登录配置格式无效：{e}")
+        })?;
+    trace.finish(Outcome::Success, "none");
+    Ok(config)
 }
 
 /// Read a string claim from a JWT without verifying it. The server remains the
@@ -3296,10 +3323,12 @@ async fn devify_auth_start(
     state: State<'_, DevifyAuthState>,
     device_label: Option<String>,
 ) -> Result<String, String> {
+    use diagnostics::flow::{self, Outcome, Pipeline, BROWSER_AUTH_SOURCE};
     let _start = AUTH_START_LOCK.lock().await;
-    recover_local_logout(&app_data(&app))?;
+    let data = app_data(&app);
+    recover_local_logout(&data)?;
     let auth_generation = desktop_credentials::begin_auth_attempt()?;
-    let settings = settings::load(&app_data(&app))?;
+    let settings = settings::load(&data)?;
     let base_url = settings.devify.resolved_base_url()?;
     let device_label = device_label
         .map(|value| value.trim().to_string())
@@ -3309,10 +3338,8 @@ async fn devify_auth_start(
                 && value != "AIMyChats Desktop"
         })
         .unwrap_or_else(settings::device_default_label);
-    let config_started = std::time::Instant::now();
-    let config_result = devify_auth_config(&app_data(&app), &settings.devify).await;
-    eprintln!("桌面授权：读取登录配置耗时 {} 毫秒", config_started.elapsed().as_millis());
-    let auth_config = config_result?;
+    let browser_flow_id = flow::id();
+    let auth_config = devify_auth_config(&data, &base_url, &browser_flow_id).await?;
     let auth_address = format!("127.0.0.1:{}", build_flavor::AUTH_PORT);
     if desktop_credentials::generation()? != auth_generation {
         return Err("登录状态已改变，请重新登录。".into());
@@ -3325,6 +3352,7 @@ async fn devify_auth_start(
     let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
     let digest = sha2::Sha256::digest(verifier.as_bytes());
     let challenge = URL_SAFE_NO_PAD.encode(digest);
+    let mut trace = Pipeline::new(&data, browser_flow_id.clone(), "auth_loopback_bind", BROWSER_AUTH_SOURCE);
     {
         let mut previous = state
             .listener
@@ -3346,8 +3374,10 @@ async fn devify_auth_start(
             }
             Err(error) => {
                 if error.kind() == std::io::ErrorKind::AddrInUse {
+                    trace.finish(Outcome::Failure, "callback_port_in_use");
                     return Err("另一个客户端正在进行浏览器登录，请先完成或取消后重试，也可使用账号密码登录。".into());
                 }
+                trace.finish(Outcome::Failure, "bind_failed");
                 return Err(format!(
                     "无法启动本地登录回调服务（{}）：{error}。请稍后重试。", build_flavor::AUTH_PORT
                 ))
@@ -3357,6 +3387,8 @@ async fn devify_auth_start(
     let listener = bound.ok_or_else(|| {
         "另一个客户端正在进行浏览器登录，请先完成或取消后重试，也可使用账号密码登录。".to_string()
     })?;
+    trace.finish(Outcome::Success, "none");
+    drop(trace);
     let callback_origin = format!("http://{auth_address}");
     let callback_handle = app.clone();
     let handle = tauri::async_runtime::spawn(async move {
@@ -3387,10 +3419,17 @@ async fn devify_auth_start(
     {
         let mut pending = state.pending.lock().map_err(|_| "读取登录状态失败。".to_string())?;
         if desktop_credentials::generation()? != auth_generation
-            || settings::load(&app_data(&app))?.devify.resolved_base_url()? != base_url {
+            || settings::load(&data)?.devify.resolved_base_url()? != base_url {
             return Err("登录状态已改变，请重新登录。".into());
         }
-        pending.replace(PendingDevifyAuth { state: oauth_state.clone(), verifier, base_url: base_url.clone(), generation: auth_generation, config: auth_config.clone() });
+        pending.replace(PendingDevifyAuth {
+            state: oauth_state.clone(),
+            verifier,
+            base_url: base_url.clone(),
+            generation: auth_generation,
+            config: auth_config.clone(),
+            browser_flow_id,
+        });
     }
     let mut url = Url::parse(&format!(
         "{}{}",
@@ -3411,7 +3450,17 @@ async fn devify_auth_start(
 }
 
 #[tauri::command]
-fn devify_auth_open(url: String) -> Result<(), String> {
+fn devify_auth_open(app: AppHandle, state: State<'_, DevifyAuthState>, url: String) -> Result<(), String> {
+    use diagnostics::flow::{Outcome, Pipeline, BROWSER_AUTH_SOURCE};
+    // This command also opens registration, password recovery and download links.
+    let browser_flow_id = Url::parse(&url).ok().and_then(|parsed| {
+        let (_, state_param) = parsed.query_pairs().find(|(key, _)| key == "state")?;
+        let pending = state.pending.lock().ok()?;
+        pending.as_ref().filter(|pending| pending.state == state_param.as_ref())
+            .map(|pending| pending.browser_flow_id.clone())
+    });
+    let data = app_data(&app);
+    let mut trace = browser_flow_id.map(|id| Pipeline::new(&data, id, "auth_open", BROWSER_AUTH_SOURCE));
     #[cfg(target_os = "macos")]
     let mut command = Command::new("open");
     #[cfg(target_os = "windows")]
@@ -3431,7 +3480,43 @@ fn devify_auth_open(url: String) -> Result<(), String> {
         .map_err(|e| format!("打开浏览器失败：{e}"))?
         .success()
         .then_some(())
-        .ok_or_else(|| "打开浏览器失败。".to_string())
+        .ok_or_else(|| "打开浏览器失败。".to_string())?;
+    if let Some(trace) = &mut trace {
+        trace.finish(Outcome::Success, "launch_requested");
+    }
+    Ok(())
+}
+
+fn take_browser_callback(
+    root: &Path,
+    state: &DevifyAuthState,
+    callback_url: &str,
+) -> Result<(PendingDevifyAuth, String), String> {
+    use diagnostics::flow::{self, Outcome, BROWSER_AUTH_SOURCE};
+    let started = Instant::now();
+    let url = Url::parse(callback_url).map_err(|e| format!("回调地址无效：{e}"))?;
+    let returned_state = url
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .map(|(_, value)| value)
+        .unwrap_or_default();
+    let mut slot = state.pending.lock().map_err(|_| "读取登录状态失败。")?;
+    let expected = slot.as_ref().ok_or("没有待处理的登录请求。")?;
+    if returned_state.as_ref() != expected.state {
+        return Err("登录 state 校验失败。".into());
+    }
+    let Some((_, code)) = url.query_pairs().find(|(key, _)| key == "code")
+        .filter(|(_, value)| !value.is_empty())
+    else {
+        let id = expected.browser_flow_id.clone();
+        drop(slot);
+        let _ = flow::record(
+            root, "auth_callback", BROWSER_AUTH_SOURCE, &id,
+            Outcome::Failure, "missing_code", Some(flow::elapsed(started)),
+        );
+        return Err("回调缺少授权码。".into());
+    };
+    Ok((slot.take().ok_or("没有待处理的登录请求。")?, code.into_owned()))
 }
 
 #[tauri::command]
@@ -3440,24 +3525,11 @@ async fn devify_auth_callback(
     state: State<'_, DevifyAuthState>,
     callback_url: String,
 ) -> Result<DevifyAuthResult, String> {
-    let url = Url::parse(&callback_url).map_err(|e| format!("回调地址无效：{e}"))?;
-    let code = url
-        .query_pairs()
-        .find(|(key, _)| key == "code")
-        .map(|(_, value)| value.to_string())
-        .ok_or_else(|| "回调缺少授权码。".to_string())?;
-    let returned_state = url
-        .query_pairs()
-        .find(|(key, _)| key == "state")
-        .map(|(_, value)| value.to_string())
-        .unwrap_or_default();
-    let pending = {
-        let mut slot = state.pending.lock().map_err(|_| "读取登录状态失败。".to_string())?;
-        let expected = slot.as_ref().ok_or_else(|| "没有待处理的登录请求。".to_string())?;
-        if returned_state != expected.state { return Err("登录 state 校验失败。".into()); }
-        slot.take().ok_or_else(|| "没有待处理的登录请求。".to_string())?
-    };
-    let settings = settings::load(&app_data(&app))?;
+    use diagnostics::flow::{Outcome, Pipeline, BROWSER_AUTH_SOURCE};
+    let app_data = app_data(&app);
+    let (pending, code) = take_browser_callback(&app_data, &state, &callback_url)?;
+    let mut trace = Pipeline::new(&app_data, pending.browser_flow_id.clone(), "auth_callback", BROWSER_AUTH_SOURCE);
+    let settings = settings::load(&app_data)?;
     if settings.devify.resolved_base_url()? != pending.base_url
         || desktop_credentials::generation()? != pending.generation {
         return Err("登录状态已改变，请重新登录。".into());
@@ -3469,8 +3541,8 @@ async fn devify_auth_callback(
         settings.devify.platform.clone()
     };
     let device_label = settings::resolved_device_label(&settings.devify);
-    let exchange_started = std::time::Instant::now();
-    let exchange_result = http_client::strict()
+    trace.advance("auth_exchange");
+    let response = http_client::browser_auth(&pending.base_url)
         .post(format!(
             "{}{}",
             pending.base_url,
@@ -3486,10 +3558,9 @@ async fn devify_auth_callback(
             "device_id": settings.devify.device_id.clone(),
             "platform": platform.clone(),
         }))
-        .send_traced_retrying(&app_data(&app), diagnostics::Module::Auth, RetryPolicy::WRITE)
-        .await;
-    eprintln!("桌面授权：换取登录令牌耗时 {} 毫秒", exchange_started.elapsed().as_millis());
-    let response = exchange_result.map_err(|e| devify_network_message("换取服务端登录令牌失败", &e))?;
+        .send_browser_auth(&app_data, RetryPolicy::WRITE, &pending.browser_flow_id)
+        .await
+        .map_err(|e| devify_network_message("换取服务端登录令牌失败", &e))?;
     if !response.status().is_success() {
         return Err(format!("服务端登录失败：{}", response.status()));
     }
@@ -3517,7 +3588,7 @@ async fn devify_auth_callback(
     // Save it atomically with the JWT pair so the first refresh does not need to
     // create a second session (which could invalidate the just-issued token pair).
     let (device_session, session_device_id) = device_session_from_response(data, &device_id)?;
-    let app_data = app_data(&app);
+    trace.advance("auth_store_session");
     let credentials = desktop_credentials::Credentials {
         base_url: pending.base_url.clone(), access: access.to_string(), refresh: refresh.to_string(), device_session, session_device_id,
     };
@@ -3553,6 +3624,7 @@ async fn devify_auth_callback(
     tauri::async_runtime::spawn(async move {
         refresh_entitlements_then_reconcile(&service).await;
     });
+    trace.finish(Outcome::Success, "none");
     Ok(DevifyAuthResult {
         device_id,
         expires_in: data
@@ -3563,7 +3635,8 @@ async fn devify_auth_callback(
 }
 
 #[tauri::command]
-fn devify_auth_cancel(state: State<'_, DevifyAuthState>) -> Result<(), String> {
+fn devify_auth_cancel(app: AppHandle, state: State<'_, DevifyAuthState>, timed_out: Option<bool>) -> Result<(), String> {
+    use diagnostics::flow::{self, Outcome, BROWSER_AUTH_SOURCE};
     // A callback may already have consumed pending and be awaiting the token endpoint.
     desktop_credentials::begin_auth_attempt()?;
     if let Some(handle) = state
@@ -3574,11 +3647,22 @@ fn devify_auth_cancel(state: State<'_, DevifyAuthState>) -> Result<(), String> {
     {
         handle.abort();
     }
-    state
+    let pending = state
         .pending
         .lock()
         .map_err(|_| "读取登录状态失败。".to_string())?
         .take();
+    if let Some(pending) = pending {
+        let (outcome, reason) = if timed_out == Some(true) {
+            (Outcome::Failure, "callback_timeout")
+        } else {
+            (Outcome::Cancelled, "none")
+        };
+        let _ = flow::record(
+            &app_data(&app), "auth_wait", BROWSER_AUTH_SOURCE, &pending.browser_flow_id,
+            outcome, reason, None,
+        );
+    }
     Ok(())
 }
 

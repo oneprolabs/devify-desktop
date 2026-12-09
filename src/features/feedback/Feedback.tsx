@@ -14,7 +14,8 @@ export function Feedback({ category = 'other', page = 'app', relatedBatchIds = [
   const [closeFailed, setCloseFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<number | null>(null);
-  const [hours, setHours] = useState(0);
+  const defaultHours = page === 'login' || category === 'login' ? 24 : 0;
+  const [hours, setHours] = useState<number | null>(null);
   const [history, setHistory] = useState<FeedbackReport[]>([]);
   const [historyPage, setHistoryPage] = useState(1);
   const [hasNext, setHasNext] = useState(false);
@@ -40,7 +41,9 @@ export function Feedback({ category = 'other', page = 'app', relatedBatchIds = [
   useEffect(() => {
     let active = true;
     void invoke<FeedbackDraft>('feedback_draft_get').then(value => {
-      if (active) setDraft(value.description || value.screenshots.length || value.diagnostics || value.attempted ? value : { ...value, category, page, related_batch_ids: relatedBatchIds });
+      if (!active) return;
+      setHours(null);
+      setDraft(value.description || value.screenshots.length || value.diagnostics || value.attempted ? value : { ...value, category, page, related_batch_ids: relatedBatchIds });
     }).catch(value => { if (active) setError(String(value)); }).finally(() => { if (active) setLoading(false); });
     recordDiagnostic({ module: 'feedback', operation: 'open' });
     return () => { active = false; };
@@ -67,10 +70,11 @@ export function Feedback({ category = 'other', page = 'app', relatedBatchIds = [
     finally { filesBusy.current = false; setAdding(false); }
   };
   const bounds = diagnosticBounds(draft?.diagnostics ?? null);
-  const diagnostics = async (enabled: boolean, range = hours) => {
+  const diagnostics = async (enabled: boolean, range = hours ?? defaultHours) => {
     setError(''); setBusy(true);
     try {
       const snapshot = enabled ? await invoke<DiagnosticSnapshot>('feedback_diagnostics', { hours: range }) : null;
+      if (snapshot) setHours(range);
       setDraft(value => value && { ...value, diagnostics: snapshot });
     } catch (value) { setError(String(value)); }
     finally { setBusy(false); }
@@ -94,6 +98,7 @@ export function Feedback({ category = 'other', page = 'app', relatedBatchIds = [
         ? t("反馈已提交，但当前服务端不支持诊断日志，本次日志未上传。")
         : t("反馈已提交。处理进度可在「我的反馈」查看。"));
       setDraft(null);
+      setHours(null);
       setDraft(await invoke<FeedbackDraft>('feedback_draft_get'));
     } catch (value) {
       setError(String(value)); recordDiagnostic({ module: 'feedback', operation: 'failure', code: 'COMMAND_FAILED' });
@@ -103,7 +108,7 @@ export function Feedback({ category = 'other', page = 'app', relatedBatchIds = [
   };
   const newDraft = async () => {
     setBusy(true); setError('');
-    try { await queue.current.catch(() => {}); await invoke('feedback_draft_discard'); setDraft(await invoke<FeedbackDraft>('feedback_draft_get')); setNotice(t("已新建反馈。")); }
+    try { await queue.current.catch(() => {}); await invoke('feedback_draft_discard'); setDraft(await invoke<FeedbackDraft>('feedback_draft_get')); setHours(null); setNotice(t("已新建反馈。")); }
     catch (value) { setError(String(value)); }
     finally { setBusy(false); }
   };
@@ -135,14 +140,11 @@ export function Feedback({ category = 'other', page = 'app', relatedBatchIds = [
             <input type="checkbox" checked={!!draft.diagnostics} disabled={disabled} onChange={event => void diagnostics(event.target.checked)} />
             <strong>{t("附带诊断日志")}</strong>
           </label>
-          <p>{t("诊断日志包含操作阶段、结果和耗时。网络记录只保留请求方法、脱敏后的接口地址和状态，不采集请求体、聊天内容、数据库、密钥或登录凭据。")}</p>
+          <p>{t("诊断日志包含操作阶段、耗时和脱敏后的网络记录，不采集请求体、聊天内容、数据库、密钥或登录凭据。")}</p>
           {draft.diagnostics && <>
             <div className="feedback-diagnostic-tools">
-              <select aria-label={t("日志范围")} value={hours} disabled={disabled} onChange={event => {
-                const value = Number(event.target.value);
-                setHours(value);
-                void diagnostics(true, value);
-              }}>
+              <select aria-label={t("日志范围")} value={hours ?? ''} disabled={disabled} onChange={event => void diagnostics(true, Number(event.target.value))}>
+                {hours === null && <option value="" disabled>{t("已保存的日志")}</option>}
                 <option value={0}>{t("最近 30 分钟")}</option>
                 <option value={24}>{t("最近 24 小时")}</option>
               </select>

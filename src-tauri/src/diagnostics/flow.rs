@@ -1,7 +1,9 @@
-use super::{append, INCIDENT_LOG};
+use super::{append, BROWSER_AUTH_LOG, INCIDENT_LOG};
 use serde::Deserialize;
 use std::path::Path;
 use std::time::Instant;
+
+pub(crate) const BROWSER_AUTH_SOURCE: &str = "browser_auth";
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -68,7 +70,12 @@ pub(crate) fn record(
     elapsed_ms: Option<u64>,
 ) -> Result<(), String> {
     let (level, outcome) = outcome.fields();
-    append(root, INCIDENT_LOG, |at| {
+    let stream = if source == BROWSER_AUTH_SOURCE {
+        BROWSER_AUTH_LOG
+    } else {
+        INCIDENT_LOG
+    };
+    append(root, stream, |at| {
         let duration = elapsed_ms.map_or(String::new(), |ms| format!(" duration_ms={ms}"));
         format!("{at}\t{level}\tflow.{stage}.{outcome}\tsource={source} flow_id={id} reason={detail}{duration}")
     })
