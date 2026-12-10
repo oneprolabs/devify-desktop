@@ -170,11 +170,17 @@ fn matching_browser_callback_without_a_code_is_diagnosed_without_consuming_the_a
     let callback = "http://127.0.0.1:47832/auth/callback";
     for query in ["state=fixture-state&error=fixture-private-error", "state=fixture-state&code="] {
         let result = take_browser_callback(dir.path(), &state, &format!("{callback}?{query}"));
-        assert_eq!(result.err().as_deref(), Some("回调缺少授权码。"));
+        assert_eq!(
+            result.err().as_deref(),
+            Some("浏览器未返回完整的登录结果。请重新发起浏览器登录。")
+        );
         assert!(state.pending.lock().unwrap().is_some());
     }
     let stale = take_browser_callback(dir.path(), &state, &format!("{callback}?state=stale&code=fixture-code"));
-    assert_eq!(stale.err().as_deref(), Some("登录 state 校验失败。"));
+    assert_eq!(
+        stale.err().as_deref(),
+        Some("无法确认这次浏览器登录，请重新发起登录。")
+    );
     assert!(state.pending.lock().unwrap().is_some());
 
     let snapshot = diagnostics::snapshot(dir.path(), 0);

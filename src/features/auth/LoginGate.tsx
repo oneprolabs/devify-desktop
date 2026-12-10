@@ -42,7 +42,8 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState<'' | 'password' | 'browser-config' | 'browser-opening' | 'browser' | 'session'>('');
   const [connectionSaving, setConnectionSaving] = useState(false);
-  const [error, setError] = useState('');
+  const [{ message: error, browser: browserError }, setSignInError] = useState({ message: '', browser: false });
+  const setError = useCallback((message: string) => setSignInError({ message, browser: false }), []);
   const [info, setInfo] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
   const [connectionSettingsOpen, setConnectionSettingsOpen] = useState(false);
@@ -79,7 +80,7 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
     } catch (reason) {
       setBusy('');
       setInfo('');
-      setError(String(reason));
+      setSignInError({ message: String(reason), browser: true });
     }
   }, [onAuthenticated]);
 
@@ -148,7 +149,7 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
       void invoke('devify_auth_cancel', { timedOut: true }).catch(() => {});
       setBusy('');
       setInfo('');
-      setError(t("等待浏览器授权超时，请确认服务端可访问后重试。"));
+      setSignInError({ message: "浏览器登录超时。请重新发起登录，并在浏览器中完成授权。", browser: true });
     }, 120_000);
     return () => window.clearTimeout(timer);
   }, [busy]);
@@ -158,6 +159,7 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
   const configError = nativeErrorCode(error);
   const configConnectionFailed = configError === 'AUTH_CONFIG_UNAVAILABLE';
   const configFailed = configConnectionFailed || configError === 'AUTH_CONFIG_INVALID';
+  const browserFailed = configFailed || browserError;
   const retrySavedSession = async () => {
     if (sessionCheckLock.current || busy !== '' || connectionSaving) return;
     sessionCheckLock.current = true;
@@ -171,7 +173,7 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
         completed.current = true;
         onAuthenticated();
       } else {
-        setError(status.unavailable ? status.error || '暂时无法验证登录，请稍后重试。' : '没有可用的已保存登录，请重新登录。');
+        setError(status.unavailable ? status.error || '暂时无法验证已保存的登录状态，请重试。' : '没有可用的已保存登录，请重新登录。');
       }
     } catch (reason) { if (mounted.current) setError(String(reason)); }
     finally { sessionCheckLock.current = false; if (mounted.current) setBusy(''); }
@@ -311,9 +313,12 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
       setBusy('');
       setInfo('');
       const message = String(reason);
-      setError(nativeErrorCode(message) === 'AUTH_UPLOAD_BUSY'
-        ? t("后台备份尚未结束，暂时无法登录。如果长时间没有进展，请退出并重新打开 AIMyChats 后重试。")
-        : message);
+      setSignInError({
+        message: nativeErrorCode(message) === 'AUTH_UPLOAD_BUSY'
+          ? t("后台备份尚未结束，暂时无法登录。如果长时间没有进展，请退出并重新打开 AIMyChats 后重试。")
+          : message,
+        browser: true,
+      });
     } finally { loginActionLock.current = false; }
   };
 
@@ -432,8 +437,8 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
                 {busy === 'browser-config' ? t("正在读取登录配置…") : busy === 'browser-opening' ? t("正在打开浏览器…")
                   : configConnectionFailed ? t("重试") : t("通过浏览器登录")}
               </button>
-              {!configConnectionFailed && <p className="auth-alt-help">{t("在浏览器完成登录后，将自动返回客户端。")}</p>}
-              {configFailed && signInError}
+              {!browserFailed && <p className="auth-alt-help">{t("在浏览器完成登录后，将自动返回客户端。")}</p>}
+              {browserFailed && signInError}
             </div>
             <div className="auth-divider"><span>{t("或")}</span></div>
             <label className="auth-field">{t("AI 邮箱用户名")}
@@ -449,7 +454,7 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
               </span>
             </label>
             <div className="auth-forgot"><button type="button" disabled={busy !== '' || connectionSaving} onClick={() => void openExternal('/login?forgot=1')}>{t("忘记密码？")}</button></div>
-            {!configFailed && signInError}
+            {!browserFailed && signInError}
             {info && busy !== 'browser' && <p className="auth-info" role="status">{info}</p>}
             {busy === 'browser' && <div className="auth-waiting" role="status"><span className="auth-gate-pulse"/><span>{t("正在等待浏览器完成授权…")}</span><button type="button" onClick={() => void cancelBrowserLogin()}>{t("取消")}</button></div>}
             <button type="submit" className="auth-submit" disabled={busy !== '' || connectionSaving} aria-busy={busy === 'password'}>{busy === 'password' && <span className="auth-button-spinner" aria-hidden="true"/>}{busy === 'password' ? t("正在登录…") : t("登录")}</button>

@@ -674,9 +674,10 @@ export function DevifySettings({ initialUser = '', initialAuthenticated = false,
     <section className="account-profile-card account-identity"><h3>{t("AIMyChats 账户")}</h3><div className="account-profile-content">
       <span className="account-profile-avatar">{(profile?.display_name || profile?.username || t("账")).slice(0, 1)}</span>
       <span className="account-profile-info"><strong>{authenticated ? (profile?.display_name || profile?.username || t("账号信息暂不可用")) : t("未登录")}</strong><small>{profile?.username ? `@${profile.username}` : t("AIMyChats 账号")}</small></span>
-      <span className={`account-login-status${connection === 'connected' ? ' is-active' : ''}`}><i/>{!authenticated ? t("未登录") : connection === 'connected' ? t("已登录 · 已连接") : t("服务连接异常")}</span>
+      <span className={`account-login-status${connection === 'connected' ? ' is-active' : ''}`}><i/>{!authenticated ? t("未登录") : connection === 'connected' ? t("已登录 · 已连接") : t("已登录 · 连接异常")}</span>
       {authenticated ? <button type="button" className="plan-button account-auth-action" onClick={() => void logoutDevify()}>{t("退出登录")}</button> : <button type="button" className="plan-button primary account-auth-action" onClick={() => void loginDevify()}>{t("登录")}</button>}
-    </div>{authStatus && <p className="account-auth-notice" role="status">{authStatus}</p>}</section>
+    </div>{authStatus && <p className="account-auth-notice" role="status">{authStatus}</p>}
+    {authenticated && connection === 'unavailable' && <p className="account-auth-notice" role="status">{t("客户端会自动重试连接。")}</p>}</section>
     <section className="account-service-card"><h3>{t("服务与空间")}</h3><div className="plan-items">
       <div className="plan-row">
         <div className="plan-row-label">

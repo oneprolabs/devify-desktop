@@ -61,6 +61,7 @@ const state = {
  authPaused:false, authResolvers:[] as Array<()=>void>,
  loginPaused:false, loginResolvers:[] as Array<()=>void>, loginError:'', browserError:'', externalUrls:[] as string[],
  authStartError:'', authStartPaused:false, authStartResolvers:[] as Array<()=>void>,
+ authCallbackError:'', deviceError:query.has('device-unavailable')?'Simulated connection timeout':'',
  browserOpenPaused:false, browserOpenResolvers:[] as Array<()=>void>, networkMode:'auto',
 };
 const systemUiLanguage = query.get('startup-language') ?? '中文';
@@ -82,6 +83,7 @@ function emitFixtureEvent<T>(event: string, payload: T) {
 }
 Object.assign(window, {
   __TASK_EMIT__: () => emitFixtureEvent('task-runtime', state.runtime),
+  __AUTH_CALLBACK_EMIT__: () => emitFixtureEvent('devify-auth-loopback', 'http://127.0.0.1:47832/auth/callback?state=e2e&code=test'),
   __WAKE_CHAT_EMIT__: (payload: {account_id: string; usernames: string[]}) => emitFixtureEvent('wake-chat-messages-ready', payload),
   __AVATAR_REFRESH_EMIT__: (account_id: string) => emitFixtureEvent('wechat-avatars-updated', {account_id}),
 });
@@ -206,12 +208,19 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
     if(state.browserError) throw state.browserError;
     state.externalUrls.push(args.url);return null;
    }
+   case 'devify_auth_callback':{
+    if(state.authCallbackError) throw state.authCallbackError;
+    state.authStatus={authenticated:true,unavailable:false,error:''};return {device_id:'e2e-device'};
+   }
    case 'chat_remote_lookup':return {conversation:{id:10,title:'Synthetic backup'}};
    case 'devify_conversation_messages':return {list:Array.from({length:100},(_,i)=>({id:i+1,sender_name:'Synthetic sender',sender_key:'test',preview:`Synthetic preview ${i+1}`,occurred_at:'2026-11-19T10:00:00Z'})),pagination:{page:2,total:200,page_size:100}};
    case 'devify_message_detail':return {id:args.messageId,parts:[{id:1,kind:'text',text:'Synthetic full message'},{id:2,kind:'image',upload_item_id:50}]};
    case 'chat_remote_image':return 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
    case 'devify_current_user':return {id:1,display_name:localSnapshot?'本地预览':'E2E Tester'};
-   case 'devify_device_register':return {id:'e2e-device'};
+   case 'devify_device_register':{
+    if(state.deviceError) throw state.deviceError;
+    return {id:'e2e-device'};
+   }
    case 'devify_upload_identity':return {user_id:1,device_id:'e2e-device'};
    case 'entitlements_get':case 'entitlements_refresh':return {internal:query.has('internal'),features:['cloud.chat_summary'],enforced:false,grace_expired:false};
    case 'cloud_summary_list':{

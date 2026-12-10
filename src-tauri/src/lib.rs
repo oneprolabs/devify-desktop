@@ -105,6 +105,16 @@ fn devify_network_message(context: &str, error: &reqwest::Error) -> String {
     }
 }
 
+fn saved_sign_in_request_error(error: &reqwest::Error) -> String {
+    match (error.is_connect(), error.is_timeout()) {
+        (true, true) => "验证登录状态时连接超时，请重试。",
+        (false, true) => "验证登录状态时未及时收到服务响应，请重试。",
+        (true, false) => "无法连接服务，暂时无法验证登录状态。请检查网络后重试。",
+        (false, false) => "暂时无法验证已保存的登录状态，请重试。",
+    }
+    .into()
+}
+
 /// Errors raised while resolving a desktop token. `Unavailable` must not be
 /// treated as "the session expired": validation or credential persistence may
 /// be temporarily blocked, including by an upload's fixed-identity lease.
@@ -452,9 +462,7 @@ async fn devify_access_token_resolve(app_data: &Path, base_url: &str, cleared_ge
         .json(&body)
         .send_traced_retrying(app_data, diagnostics::Module::Auth, RetryPolicy::WRITE)
         .await
-        .map_err(|e| {
-            DevifyTokenError::Unavailable(devify_network_message("刷新服务端登录令牌失败", &e))
-        })?;
+        .map_err(|error| DevifyTokenError::Unavailable(saved_sign_in_request_error(&error)))?;
     let status = response.status();
     if !status.is_success() {
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -3475,16 +3483,31 @@ fn devify_auth_open(app: AppHandle, state: State<'_, DevifyAuthState>, url: Stri
         command.arg(&url);
         command
     };
+    let open_failed = "无法打开浏览器。请检查默认浏览器设置后重试。";
     command
         .status()
-        .map_err(|e| format!("打开浏览器失败：{e}"))?
+        .map_err(|_| open_failed)?
         .success()
         .then_some(())
-        .ok_or_else(|| "打开浏览器失败。".to_string())?;
+        .ok_or(open_failed)?;
     if let Some(trace) = &mut trace {
         trace.finish(Outcome::Success, "launch_requested");
     }
     Ok(())
+}
+
+const BROWSER_SIGN_IN_UNVERIFIED: &str = "无法确认这次浏览器登录，请重新发起登录。";
+const BROWSER_SIGN_IN_UNFINISHED: &str =
+    "已收到浏览器返回的结果，但未能完成登录。请重新发起浏览器登录。";
+
+fn browser_sign_in_exchange_error(error: &reqwest::Error) -> String {
+    match (error.is_connect(), error.is_timeout()) {
+        (true, true) => "连接登录服务超时，未能完成登录。请重新发起浏览器登录。",
+        (false, true) => "未及时收到登录服务的响应。请重新发起浏览器登录。",
+        (true, false) => "无法连接登录服务，未能完成登录。请检查网络后重试。",
+        (false, false) => BROWSER_SIGN_IN_UNFINISHED,
+    }
+    .into()
 }
 
 fn take_browser_callback(
@@ -3494,16 +3517,19 @@ fn take_browser_callback(
 ) -> Result<(PendingDevifyAuth, String), String> {
     use diagnostics::flow::{self, Outcome, BROWSER_AUTH_SOURCE};
     let started = Instant::now();
-    let url = Url::parse(callback_url).map_err(|e| format!("回调地址无效：{e}"))?;
+    let url = Url::parse(callback_url).map_err(|_| BROWSER_SIGN_IN_UNVERIFIED)?;
     let returned_state = url
         .query_pairs()
         .find(|(key, _)| key == "state")
         .map(|(_, value)| value)
         .unwrap_or_default();
-    let mut slot = state.pending.lock().map_err(|_| "读取登录状态失败。")?;
-    let expected = slot.as_ref().ok_or("没有待处理的登录请求。")?;
+    let mut slot = state
+        .pending
+        .lock()
+        .map_err(|_| BROWSER_SIGN_IN_UNVERIFIED)?;
+    let expected = slot.as_ref().ok_or(BROWSER_SIGN_IN_UNVERIFIED)?;
     if returned_state.as_ref() != expected.state {
-        return Err("登录 state 校验失败。".into());
+        return Err(BROWSER_SIGN_IN_UNVERIFIED.into());
     }
     let Some((_, code)) = url.query_pairs().find(|(key, _)| key == "code")
         .filter(|(_, value)| !value.is_empty())
@@ -3514,9 +3540,12 @@ fn take_browser_callback(
             root, "auth_callback", BROWSER_AUTH_SOURCE, &id,
             Outcome::Failure, "missing_code", Some(flow::elapsed(started)),
         );
-        return Err("回调缺少授权码。".into());
+        return Err("浏览器未返回完整的登录结果。请重新发起浏览器登录。".into());
     };
-    Ok((slot.take().ok_or("没有待处理的登录请求。")?, code.into_owned()))
+    Ok((
+        slot.take().ok_or(BROWSER_SIGN_IN_UNVERIFIED)?,
+        code.into_owned(),
+    ))
 }
 
 #[tauri::command]
@@ -3560,14 +3589,14 @@ async fn devify_auth_callback(
         }))
         .send_browser_auth(&app_data, RetryPolicy::WRITE, &pending.browser_flow_id)
         .await
-        .map_err(|e| devify_network_message("换取服务端登录令牌失败", &e))?;
+        .map_err(|error| browser_sign_in_exchange_error(&error))?;
     if !response.status().is_success() {
-        return Err(format!("服务端登录失败：{}", response.status()));
+        return Err(BROWSER_SIGN_IN_UNFINISHED.into());
     }
     let payload: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| format!("读取 token 响应失败：{e}"))?;
+        .map_err(|error| browser_sign_in_exchange_error(&error))?;
     let data = payload
         .get("data")
         .filter(|v| v.is_object())
@@ -3576,18 +3605,19 @@ async fn devify_auth_callback(
         .get("access")
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| "token 响应缺少 access。".to_string())?;
+        .ok_or(BROWSER_SIGN_IN_UNFINISHED)?;
     let refresh = data
         .get("refresh")
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| "token 响应缺少 refresh。".to_string())?;
+        .ok_or(BROWSER_SIGN_IN_UNFINISHED)?;
     let device_id = data.get("device_id").and_then(|v| v.as_str())
         .map(str::to_string).or_else(|| access_token_claim(access, "device_id")).unwrap_or_default();
     // New servers return the durable device-session secret in the PKCE exchange.
     // Save it atomically with the JWT pair so the first refresh does not need to
     // create a second session (which could invalidate the just-issued token pair).
-    let (device_session, session_device_id) = device_session_from_response(data, &device_id)?;
+    let (device_session, session_device_id) =
+        device_session_from_response(data, &device_id).map_err(|_| BROWSER_SIGN_IN_UNFINISHED)?;
     trace.advance("auth_store_session");
     let credentials = desktop_credentials::Credentials {
         base_url: pending.base_url.clone(), access: access.to_string(), refresh: refresh.to_string(), device_session, session_device_id,
@@ -3784,7 +3814,11 @@ async fn devify_auth_status(app: AppHandle) -> Result<DevifyAuthStatus, String> 
                     match response {
                         Ok(value) if value.status().is_success() => Ok(DevifyAuthStatus { authenticated: true, unavailable: false, error: String::new() }),
                         Ok(value) => Ok(DevifyAuthStatus { authenticated: false, unavailable: true, error: format!("登录验证失败（HTTP {}），请稍后重试。", value.status().as_u16()) }),
-                        Err(error) => Ok(DevifyAuthStatus { authenticated: false, unavailable: true, error: devify_network_message("检查登录状态失败", &error) }),
+                        Err(error) => Ok(DevifyAuthStatus {
+                            authenticated: false,
+                            unavailable: true,
+                            error: saved_sign_in_request_error(&error),
+                        }),
                     }
                 }
                 Err(DevifyTokenError::Unavailable(error)) => Ok(DevifyAuthStatus { authenticated: false, unavailable: true, error }),
@@ -3811,23 +3845,16 @@ async fn devify_auth_status(app: AppHandle) -> Result<DevifyAuthStatus, String> 
             clear_recovered_refresh_errors(&data, &settings.devify.resolved_base_url()?, &token);
             Ok(DevifyAuthStatus { authenticated: true, unavailable: false, error: String::new() })
         },
-        Err(error) if devify_unreachable(&error) => {
+        // A failed network check must not look like a logout.
+        Err(error) => {
             if request_generation(&data, &settings.devify.base_url, &token)? != generation {
                 return Err("登录状态已改变，请重新检查。".into());
             }
             Ok(DevifyAuthStatus {
                 authenticated: false,
                 unavailable: true,
-                error: devify_network_message("检查登录状态失败", &error),
+                error: saved_sign_in_request_error(&error),
             })
-        }
-        // Unknown failures (TLS, proxy, body) keep the stored session: a local
-        // problem must not look like a logout.
-        Err(error) => {
-            if request_generation(&data, &settings.devify.base_url, &token)? != generation {
-                return Err("登录状态已改变，请重新检查。".into());
-            }
-            Ok(DevifyAuthStatus { authenticated: false, unavailable: true, error: devify_network_message("检查登录状态失败", &error) })
         }
     }
 }

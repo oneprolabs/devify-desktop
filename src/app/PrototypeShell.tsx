@@ -194,7 +194,7 @@ function Shell() {
       .then(status => {
         if (!authMounted.current || authEpoch.current !== requestEpoch) return;
         if (status.unavailable) {
-          setAuthError(status.error || t("服务端暂不可用，请稍后重试。"));
+          setAuthError(status.error || '');
           setAuthState('unavailable');
           return;
         }
@@ -204,7 +204,7 @@ function Shell() {
           void registerDevifyDevice();
         }
       })
-      .catch(() => { if (authMounted.current && authEpoch.current === requestEpoch) { setAuthError(t("暂时无法检查服务连接，请稍后重试。")); setAuthState('unavailable'); } })
+      .catch(() => { if (authMounted.current && authEpoch.current === requestEpoch) { setAuthError(''); setAuthState('unavailable'); } })
       .finally(() => {
         authCheckPending.current = false;
         if (authMounted.current) setAuthChecking(false);
@@ -429,9 +429,9 @@ function Shell() {
       {authState === 'unavailable' && <div className="auth-gate">
         <div className="auth-gate-card">
           <span className="auth-gate-mark"><img src={brandMark} alt=""/></span>
-          <h1>{t("暂时无法验证登录")}</h1>
-          <p>{authError || t("服务端暂不可用，请稍后重试。")}</p>
-          <p className="auth-gate-hint">{t("已保存的登录状态会保留，请根据上方提示处理后重试。")}</p>
+          <h1>{t("暂时无法验证已保存的登录状态")}</h1>
+          <p>{errorText(authError, "请稍后重试。") || t("请稍后重试。")}</p>
+          <p className="auth-gate-hint">{t("已保存的登录信息会保留。")}</p>
           <button type="button" className="auth-gate-primary" disabled={authChecking || connectionSaving} aria-busy={authChecking} onClick={checkAuth}>{authChecking ? t("正在检查…") : t("重试")}</button>
           <button type="button" className="auth-gate-secondary" disabled={connectionSaving} onClick={() => { authEpoch.current += 1; setAuthNotice(''); setAuthState('anonymous'); }}>{t("返回登录")}</button>
           <button type="button" className="auth-gate-secondary" onClick={() => requestFeedback('login', 'login')}>{t("反馈此问题")}</button>

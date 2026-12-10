@@ -851,6 +851,22 @@ mod tests {
                 let error = result.expect("the request must respect its retry budget").unwrap_err();
                 assert!(error.is_timeout());
                 assert_eq!(error.is_connect(), tunnel);
+                assert_eq!(
+                    crate::saved_sign_in_request_error(&error),
+                    if tunnel {
+                        "验证登录状态时连接超时，请重试。"
+                    } else {
+                        "验证登录状态时未及时收到服务响应，请重试。"
+                    }
+                );
+                assert_eq!(
+                    crate::browser_sign_in_exchange_error(&error),
+                    if tunnel {
+                        "连接登录服务超时，未能完成登录。请重新发起浏览器登录。"
+                    } else {
+                        "未及时收到登录服务的响应。请重新发起浏览器登录。"
+                    }
+                );
             }
         });
         let snapshot = diagnostics::snapshot(root.path(), 0);
