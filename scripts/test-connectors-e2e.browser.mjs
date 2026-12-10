@@ -1007,12 +1007,26 @@ export async function runChatRefreshUiE2E(task, base = 'http://127.0.0.1:1437', 
   assert.deepEqual((await calls()).filter(c => c.command === 'wechat_import_keys').map(c => c.args), [{accountId:wx,targetOnly:true}]);
   assert.ok(!(await calls()).some(c => c.command === 'connector_setup_state'), 'key recovery preserves connector setup and backup settings');
   await page.waitForSelector(`${refresh}:not(:disabled)`);
-  await page.evaluate(() => { window.__E2E__.wechatSyncError = '该账号正在同步，请稍后重试。'; });
-  await page.click(refresh, {label:'验证同步暂忙时可重试'});
-  await page.waitForSelector(alert);
-  assert.match(await page.evaluate(selector => document.querySelector(selector).querySelector('[role="alert"]').textContent, alert), /稍等片刻.*重试/);
+  const busyStart = await page.evaluate(() => {
+    window.__E2E__.wechatSyncError = 'WECHAT_SYNC_BUSY: 该账号正在同步，请稍后重试。';
+    return window.__E2E__.calls.length;
+  });
+  await page.click(refresh, {label:'验证同步占用自动补刷'});
+  await page.waitForFunction(start => window.__E2E__.calls.slice(start)
+    .some(call => call.command === 'diagnostic_flow' && call.args.outcome === 'waiting' && call.args.reason === 'sync_in_progress'), busyStart);
+  await page.waitForSelector('.chat-workbench-list-tools [role="status"]');
+  assert.equal(await page.evaluate(selector => Boolean(document.querySelector(selector)), alert), false);
+  assert.ok(await page.evaluate(selector => document.querySelector(selector).textContent.includes('的测试消息'), message));
+  await page.evaluate(accountId => {
+    const state = window.__E2E__;
+    state.wechatSyncError = '';
+    state.wechatSyncRevision = 'snapshot-after-contention';
+    state.chatMessageOverrides[accountId] = [{local_id:2,source_shard:'synthetic',time:1795000100,sender:'tester',sender_name:'测试联系人',kind:1,text:'占用解除后自动收到的新消息',is_self:false}];
+  }, wx);
+  await page.waitForFunction(() => document.querySelector('.wxv-messages')?.textContent.includes('占用解除后自动收到的新消息'));
+  assert.equal(await sessionKey(), original, 'the automatic retry preserves the selected chat');
+  await page.waitForSelector(`${refresh}:not(:disabled)`);
   await page.evaluate(() => {
-    window.__E2E__.wechatSyncError = '';
     window.__E2E__.wechatSyncOutcomes = [
       {rel:'session/session.db',status:'cached',error:null},
       {rel:'message/message_0.db',status:'failed',error:'WAL 第 2 页 HMAC 校验失败'},
@@ -1071,7 +1085,7 @@ export async function runChatRefreshUiE2E(task, base = 'http://127.0.0.1:1437', 
   assert.equal(await page.evaluate(() => document.querySelector('.chat-workbench-session.selected small')?.textContent), 'WhatsApp 刷新后的新消息');
   assert.deepEqual(await page.evaluate(start => window.__E2E__.calls.slice(start).filter(c => c.command === 'wechat_sync'), whatsappStart), []);
   assert.deepEqual(await page.evaluate(() => window.__E2E__.errors), []);
-  return 'PASS chat refresh: prominent key recovery, preserved setup and selection, retry with collapsed diagnostics, refreshed WeChat messages, WhatsApp local reload';
+  return 'PASS chat refresh: key recovery, automatic retry after contention, preserved history and selection, read failure and retry, WhatsApp local reload';
 }
 
 export async function runWechatRestartUiE2E(task, base, pageLabel = 'p1') {

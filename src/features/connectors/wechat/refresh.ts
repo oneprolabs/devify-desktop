@@ -1,4 +1,5 @@
-import { desktopInvoke as invoke } from '../../../shared/api/desktopInvoke';
+import { invoke } from '@tauri-apps/api/core';
+import { startDiagnostic } from '../../../shared/api/desktopInvoke';
 import { t } from '../../../shared/i18n/locale';
 import { errorText, nativeErrorCode } from '../../../shared/i18n/errorText';
 import type { WechatSyncResponse } from './nativeTypes';
@@ -12,8 +13,9 @@ export type WechatRefreshIssue = {
 };
 
 type WechatRefreshResult =
-  | { revision: string; issue?: never }
-  | { revision?: never; issue: WechatRefreshIssue };
+  | { revision: string }
+  | { issue: WechatRefreshIssue }
+  | { busy: string };
 
 export function localRefreshError(reason: unknown): WechatRefreshIssue {
   return {
@@ -24,10 +26,14 @@ export function localRefreshError(reason: unknown): WechatRefreshIssue {
 }
 
 export async function syncWechatForRefresh(accountId: string, recoveringKeys = false): Promise<WechatRefreshResult> {
+  const diagnostic = startDiagnostic('wechat_sync');
   try {
     const { outcomes, revision, backup_read_error } = await invoke<WechatSyncResponse>('wechat_sync', { accountId });
     const backupIssue = recoveringKeys ? backup_read_error : null;
     const classified = classifyWechatRefresh(outcomes, backupIssue?.kind === 'key');
+    if (classified || backupIssue?.kind === 'read') void diagnostic.finish('failure', 'verification_failed');
+    else if (backup_read_error) void diagnostic.finish('skipped', 'backup_blocked');
+    else void diagnostic.finish('success');
     if (backupIssue?.kind === 'read' && (!classified?.wal || classified.error !== backupIssue.detail)) {
       return { issue: localRefreshError(backupIssue.detail) };
     }
@@ -39,7 +45,13 @@ export async function syncWechatForRefresh(accountId: string, recoveringKeys = f
       detail: classified.error ? `${t(classified.kind || '数据库')}：${errorText(classified.error)}` : undefined,
     } };
   } catch (reason) {
-    if (nativeErrorCode(reason) === 'WECHAT_ACCOUNT_UNAVAILABLE') {
+    const code = nativeErrorCode(reason);
+    if (code === 'WECHAT_SYNC_BUSY' || code === 'WECHAT_RECOVERY_BUSY') {
+      void diagnostic.finish('waiting', code === 'WECHAT_SYNC_BUSY' ? 'sync_in_progress' : 'recovery_in_progress');
+      return { busy: errorText(reason) };
+    }
+    void diagnostic.finish('failure');
+    if (code === 'WECHAT_ACCOUNT_UNAVAILABLE') {
       return { issue: {
         title: errorText(reason),
         message: t("请打开微信并确认已登录原账号，且本机数据访问权限未被关闭。"),

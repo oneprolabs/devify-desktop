@@ -10,6 +10,8 @@ const nativeErrorCodes = [
   'WHATSAPP_DATA_UNSUPPORTED',
   'WECHAT_SESSION_DB_MISSING',
   'WECHAT_ACCOUNT_UNAVAILABLE',
+  'WECHAT_SYNC_BUSY',
+  'WECHAT_RECOVERY_BUSY',
 ] as const;
 
 type NativeErrorCode = typeof nativeErrorCodes[number];

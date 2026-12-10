@@ -1,6 +1,7 @@
 import * as nativeErrors from '../src/shared/i18n/errorText.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { mock } from 'node:test';
 import ts from 'typescript';
 
 // Render the actual workbench while account discovery is delayed. The message pane must
@@ -36,9 +37,14 @@ const intervals = new Map();
 let intervalId = 0;
 let chatPoll;
 let syncRevision = 'fixture';
+let syncError = '';
+let pendingWechatSync;
+let pendingWechatSessionRead;
+let failNextWechatSessionRead = false;
+const syncReads = [];
 let uploadStateCalls = 0;
 let resolveUploadState;
-globalThis.window = { setTimeout: fn => (timers.push(fn), timers.length), clearTimeout() {}, setInterval(fn, delay) { intervals.set(++intervalId, fn); if (delay === 30_000) chatPoll = fn; return intervalId; }, clearInterval(id) { intervals.delete(id); }, addEventListener() {}, removeEventListener() {} };
+globalThis.window = { setTimeout: fn => (timers.push(fn), timers.length), clearTimeout() {}, setInterval(fn, delay) { intervals.set(++intervalId, { fn, delay }); if (delay === 30_000) chatPoll = fn; return intervalId; }, clearInterval(id) { intervals.delete(id); }, addEventListener() {}, removeEventListener() {} };
 globalThis.document = { hidden: true };
 let resolveAccounts;
 const accounts = new Promise(resolve => { resolveAccounts = resolve; });
@@ -61,6 +67,17 @@ const pagedUsernames = id => Array.from({ length: pagedTotal(id) }, (_, index) =
   longSessionPages && id !== account ? String(index) : `${id}-${index}`);
 const invoke = async (command, args) => {
   if (command === 'chat_accounts') return accounts;
+  if (command === 'wechat_sync') {
+    syncReads.push(args.accountId);
+    if (pendingWechatSync) await pendingWechatSync;
+    if (syncError) throw syncError;
+    return {
+      revision: syncRevision, backup_read_error: null,
+      outcomes: ['session/session.db', 'message/message_0.db'].map(rel => ({
+        account: args.accountId, rel, status: 'cached', pages: 1, error: null,
+      })),
+    };
+  }
   if (command === 'app_settings_get') {
     return {
       active_account_id: account,
@@ -76,6 +93,17 @@ const invoke = async (command, args) => {
   }
   if (command === 'chat_sessions') {
     sessionReads.push(args.accountId);
+    if (args.accountId === wechat) {
+      if (failNextWechatSessionRead) {
+        failNextWechatSessionRead = false;
+        throw Error('failed WeChat session list read');
+      }
+      if (pendingWechatSessionRead) {
+        const pending = pendingWechatSessionRead;
+        pendingWechatSessionRead = undefined;
+        await pending;
+      }
+    }
     if(removedWhatsApp&&args.accountId===account)return [];
     if (pagedSessions) {
       const offset=args.offset??0;
@@ -120,8 +148,11 @@ const invoke = async (command, args) => {
   if (['wechat_avatars', 'summary_history_list'].includes(command)) return [];
   return null;
 };
+mock.module('@tauri-apps/api/core', { namedExports: { invoke } });
+const wechatRefresh = await import('../src/features/connectors/wechat/refresh.ts');
 const MessagePane = () => null;
 const PlatformBar = () => null;
+const RefreshNotice = () => null;
 const component = () => null;
 const mockedRequire = id => {
   if (id === 'react') return react;
@@ -130,7 +161,8 @@ const mockedRequire = id => {
   if (id === '@tauri-apps/api/event') return { listen: async () => () => {} };
   if (id === '../../shared/api/desktopInvoke') return { desktopInvoke: invoke, requestFeedback() {} };
   if (id === './ChatPlatformBar') return { ChatPlatformBar: PlatformBar };
-  if (id === '../connectors/wechat/refresh') return { syncWechatForRefresh: async () => ({ revision: syncRevision }) };
+  if (id === './ChatRefreshNotice') return { ChatRefreshNotice: RefreshNotice };
+  if (id === '../connectors/wechat/refresh') return wechatRefresh;
   if (id === '../tasks/taskRuntime') return { useTaskRuntime: () => runtime };
   if (id === './local-reader/WeChatLocal') return { default: MessagePane };
   if (id === '../../entitlements') return {
@@ -240,7 +272,7 @@ assert.equal(bar().props.selected,'wechat');
 assert.equal(bar().props.platforms.length,2);
 assert.ok(rows().every(node=>textOf(node).includes('微信测试会话')),'one platform is displayed at a time');
 assert.equal(badgeReads[0].accountId,wechat,'badges follow the displayed account, not settings.active_account_id');
-for(const tick of intervals.values()){tick();tick();}
+for(const { fn } of intervals.values()){fn();fn();}
 assert.equal(uploadStateCalls,1,'slow badge scans cannot overlap');
 scrollList().props.ref.current={scrollTop:120,getBoundingClientRect:()=>({top:0}),querySelectorAll:()=>[]};
 selectPlatform('whatsapp');
@@ -481,4 +513,114 @@ assert.deepEqual(rowKeys().sort(), loadedKeys, 'retry refreshes the already-load
 assert.ok(!textOf(tree).includes('temporary local read failure'), 'successful retry dismisses the error');
 assert.deepEqual(backgroundOffsets, Array.from({ length: 10 }, (_, index) => (index + 1) * 100),
   'background refresh reuses the native maximum page size without reading beyond the loaded window');
+
+const quickPoll = () => [...intervals.values()].find(({ delay }) => delay < 5000)?.fn;
+const openMessagePane = () => nodes(tree).find(node => node.type === MessagePane);
+const notice = () => nodes(tree).find(node => node.type === RefreshNotice);
+const tickChat = async tick => { tick(); await flush(); tree = render(); await flush(); tree = render(); };
+const beforeBusy = openMessagePane().props.messageRevision;
+const readsBeforeBusy = sessionReads.length;
+document.hidden = false;
+syncError = 'WECHAT_SYNC_BUSY: 该账号正在同步，请稍后重试。';
+await tickChat(chatPoll);
+assert.equal(notice(), undefined, 'sync contention must not show a warning');
+assert.ok(textOf(tree).includes('正在刷新…'), 'the chat indicates that the refresh is still pending');
+assert.deepEqual(rowKeys().sort(), loadedKeys);
+assert.equal(openMessagePane().props.messageRevision, beforeBusy, 'waiting must not reload the message window');
+
+syncError = 'WECHAT_RECOVERY_BUSY: 微信数据库恢复检查正在进行，请稍后重试。';
+await tickChat(quickPoll());
+assert.equal(notice(), undefined, 'recovery contention must not show a warning either');
+assert.equal(sessionReads.length, readsBeforeBusy, 'no conversation pages are read until sync succeeds');
+syncError = '';
+syncRevision = 'snapshot-after-contention';
+await tickChat(quickPoll());
+assert.equal(openMessagePane().props.messageRevision, beforeBusy + 1, 'the retry automatically refreshes the open messages');
+assert.equal(openMessagePane().props.focusedSession.username, '1');
+assert.deepEqual(rowKeys().sort(), loadedKeys, 'the retry retains all loaded pages');
+assert.equal(quickPoll(), undefined, 'success restores the regular refresh interval');
+
+syncError = 'WECHAT_SYNC_BUSY: 该账号正在同步，请稍后重试。';
+await tickChat(chatPoll);
+for (let retry = 0; retry < 3; retry++) await tickChat(quickPoll());
+assert.equal(quickPoll(), undefined, 'persistent contention falls back to the regular poll');
+assert.equal(notice(), undefined, 'exhausting the quick retries is not a database failure');
+assert.ok(textOf(tree).includes('正在刷新…'));
+syncError = '真实读取失败';
+await tickChat(chatPoll);
+assert.equal(notice()?.props.issue.title, '聊天记录未能刷新', 'a real failure still shows the retry notice');
+
+syncError = 'WECHAT_SYNC_BUSY: 该账号正在同步，请稍后重试。';
+await tickChat(chatPoll);
+const queuedPoll = quickPoll();
+selectPlatform('whatsapp');
+assert.equal(quickPoll(), undefined, 'switching platforms clears the pending retry timer');
+const readsBeforeSwitch = syncReads.length;
+await tickChat(queuedPoll);
+assert.equal(syncReads.length, readsBeforeSwitch, 'a queued retry cannot refresh a previously selected account');
+assert.ok(!textOf(tree).includes('正在刷新…'), 'another platform does not inherit the waiting state');
+
+const refreshButton = () => buttons().find(node => node.props['aria-label'] === '刷新会话');
+const manualRefresh = () => tickChat(refreshButton().props.onClick);
+const sessionReadFailed = () => nodes(tree).some(node => node.props?.role === 'alert' && textOf(node).includes('微信聊天记录未能刷新'));
+selectPlatform('wechat');
+syncRevision = 'unchanged-after-list-read-failure';
+syncError = '';
+await manualRefresh();
+const retainedKeys = rowKeys().sort();
+failNextWechatSessionRead = true;
+await manualRefresh();
+assert.ok(sessionReadFailed(), 'a failed manual session read leaves a retryable error');
+syncError = 'WECHAT_SYNC_BUSY: 该账号正在同步，请稍后重试。';
+await manualRefresh();
+syncError = '';
+let finishSessionRead;
+pendingWechatSessionRead = new Promise(resolve => { finishSessionRead = resolve; });
+const beforeManualRetry = sessionReads.length;
+await tickChat(quickPoll());
+assert.ok(sessionReads.slice(beforeManualRetry).includes(wechat), 'a manual retry rereads sessions even when the revision is unchanged');
+assert.ok(sessionReadFailed(), 'the old error stays until the session read finishes');
+finishSessionRead();
+await flush(); tree = render();
+assert.ok(!sessionReadFailed(), 'a successful reread clears the old error');
+assert.deepEqual(rowKeys().sort(), retainedKeys, 'the manual retry retains the loaded session window');
+
+syncError = 'WECHAT_RECOVERY_BUSY: 微信数据库恢复检查正在进行，请稍后重试。';
+await manualRefresh();
+syncError = '';
+let finishSync;
+pendingWechatSync = new Promise(resolve => { finishSync = resolve; });
+const beforeInFlightRetry = syncReads.length;
+await tickChat(quickPoll());
+assert.equal(syncReads.length, beforeInFlightRetry + 1);
+selectPlatform('whatsapp');
+assert.equal(refreshButton().props.disabled, false, 'WhatsApp can refresh while the old WeChat IPC is still running');
+assert.ok(!textOf(tree).includes('正在刷新…'), 'a running WeChat request is not shown as WhatsApp activity');
+const beforeWhatsAppRefresh = openMessagePane().props.messageRevision;
+await manualRefresh();
+assert.equal(openMessagePane().props.messageRevision, beforeWhatsAppRefresh + 1, 'WhatsApp completes refresh before WeChat settles');
+selectPlatform('wechat');
+assert.equal(refreshButton().props.disabled, true, 'returning to the same account keeps its in-flight guard');
+await manualRefresh();
+assert.equal(syncReads.length, beforeInFlightRetry + 1, 'switching away and back cannot admit a duplicate sync');
+selectPlatform('whatsapp');
+const beforeLateSync = sessionReads.length;
+pendingWechatSync = undefined;
+finishSync();
+await flush(); tree = render();
+assert.equal(sessionReads.length, beforeLateSync, 'a stale WeChat sync result cannot start a session read');
+
+selectPlatform('wechat');
+pendingWechatSessionRead = new Promise(resolve => { finishSessionRead = resolve; });
+await manualRefresh();
+assert.equal(refreshButton().props.disabled, true, 'the selected account is still reading its sessions');
+selectPlatform('whatsapp');
+assert.equal(refreshButton().props.disabled, false, 'an old session list read also cannot block WhatsApp');
+const beforeWhatsAppListRead = openMessagePane().props.messageRevision;
+await manualRefresh();
+assert.equal(openMessagePane().props.messageRevision, beforeWhatsAppListRead + 1);
+finishSessionRead();
+await flush(); tree = render();
+assert.equal(openMessagePane().props.accountId, account, 'the late list read cannot replace the current platform');
+assert.equal(openMessagePane().props.messageRevision, beforeWhatsAppListRead + 1);
 console.log('Platform isolation, remembered selection/scroll/filter, stale badges, and session pagination/order/deduplication checks passed');
