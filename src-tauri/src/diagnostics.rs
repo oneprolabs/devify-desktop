@@ -270,8 +270,8 @@ pub fn record(root: &Path, event: EventInput) -> Result<(), String> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct BrowserAuthAttempt<'a> {
-    pub id: &'a str,
+pub(crate) struct AuthHttpAttempt<'a> {
+    pub browser_flow_id: Option<&'a str>,
     pub mode: Mode,
     pub route: &'static str,
     pub proxy: ProxyUse,
@@ -282,10 +282,11 @@ pub(crate) fn record_http(
     event: EventInput,
     flow: &crate::devify_http::RequestId,
     attempt: u32,
-    browser_auth: Option<BrowserAuthAttempt<'_>>,
+    auth_attempt: Option<AuthHttpAttempt<'_>>,
+    reason: Option<&'static str>,
 ) -> Result<(), String> {
     let flow = String::from(flow.clone());
-    let stream = if browser_auth.is_some() {
+    let stream = if auth_attempt.is_some_and(|auth| auth.browser_flow_id.is_some()) {
         BROWSER_AUTH_LOG
     } else if matches!(event.operation, Operation::Failure) || attempt > 1 {
         INCIDENT_LOG
@@ -294,16 +295,19 @@ pub(crate) fn record_http(
     };
     append(root, stream, |at| {
         let mut line = format!("{} flow_id={flow} attempt={attempt}", text_line(at, &event));
-        if let Some(auth) = browser_auth {
+        if let Some(auth) = auth_attempt {
             let mode = match auth.mode {
                 Mode::Auto => "auto",
                 Mode::SystemProxy => "system_proxy",
                 Mode::Direct => "direct",
             };
-            line.push_str(&format!(
-                " browser_flow_id={} mode={mode} route={} proxy={}",
-                auth.id, auth.route, auth.proxy.as_str()
-            ));
+            if let Some(id) = auth.browser_flow_id {
+                line.push_str(&format!(" browser_flow_id={id}"));
+            }
+            line.push_str(&format!(" mode={mode} route={} proxy={}", auth.route, auth.proxy.as_str()));
+        }
+        if let Some(reason) = reason {
+            line.push_str(&format!(" reason={reason}"));
         }
         line
     })

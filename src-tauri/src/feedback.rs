@@ -466,7 +466,11 @@ async fn authenticated(
     let (base, owner) = identity(root);
     let token = crate::devify_access_token_async(root, &base)
         .await
-        .map_err(|_| "请先登录当前服务端后再提交反馈。")?;
+        .map_err(|error| match error {
+            crate::DevifyTokenError::Unavailable(message) => message,
+            crate::DevifyTokenError::Message(message) if message == crate::REFRESH_EXPIRED => message,
+            _ => "请先登录当前服务端后再提交反馈。".into(),
+        })?;
     let guard = crate::UPLOAD_IDENTITY_LOCK.read().await;
     let (live_base, live_owner) = identity(root);
     if live_base != base || live_owner != owner || owner.is_none() {

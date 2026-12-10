@@ -307,7 +307,7 @@ export async function runLoginRecoveryE2E(task, base = 'http://localhost:1420', 
   })), {sameGate:true,fullPageLoading:false,busy:'true',disabled:true,requests:2});
   await page.evaluate(() => { window.__E2E__.authPaused = false; window.__E2E__.authResolvers.splice(0).forEach(resolve => resolve()); });
   await page.waitForFunction(() => document.querySelector('.auth-gate-primary')?.textContent === '重试');
-  assert.ok(await page.evaluate(() => document.querySelector('.auth-gate')?.textContent.includes('备份正在使用登录状态')));
+  assert.ok(await page.evaluate(() => document.querySelector('.auth-gate')?.textContent.includes('登录状态暂时被占用')));
 
   // Leaving the retry page must invalidate even a successful, delayed response.
   await page.evaluate(() => { window.__E2E__.authPaused = true; });

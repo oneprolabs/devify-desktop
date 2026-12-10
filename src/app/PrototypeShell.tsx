@@ -37,7 +37,7 @@ import { clearTaskSnapshot } from '../features/tasks/taskSnapshot';
 import { clearPageSnapshots } from '../shared/state/pageSnapshots';
 import { granted, refreshEntitlements, useInternalAccount } from '../features/auth/entitlements';
 import { applyLanguage, useUiLanguage, t, tf, ctf } from '../shared/i18n/locale';
-import { errorText } from '../shared/i18n/errorText';
+import { errorText, nativeErrorCode } from '../shared/i18n/errorText';
 import { shouldApplyAuthExpired } from '../features/auth/authEvents';
 import './styles/prototype-shell.css';
 import './styles/reference-theme.css';
@@ -176,6 +176,28 @@ function Shell() {
   }, [authState, authVersion]);
   useEffect(() => { resetTaskRuntime(authState === 'authed'); }, [authState, authVersion]);
   const handleAuthenticated = useCallback(() => { resetTaskRuntime(true); clearTaskSnapshot(); clearPageSnapshots(); authEpoch.current += 1; setCurrentUserId(null); setCurrentUser(''); setAuthVersion(version => version + 1); setAuthState('authed'); setConnectionState('connected'); setAuthNotice(''); setAuthError(''); setChatReady(false); setSection('chat'); setEventFocusId(null); setStartTaskCreate(false); void registerDevifyDevice(); }, []);
+  const recheckSessionEnd = useCallback((knownExpired = false) => {
+    if (authCheckPending.current) return;
+    authCheckPending.current = true;
+    const epoch = authEpoch.current;
+    const current = () => authMounted.current && authEpoch.current === epoch;
+    let notice = knownExpired ? '登录已失效，请重新登录。' : '';
+    setAuthError('');
+    void shouldApplyAuthExpired(async () => {
+      const status = await invoke<{ authenticated: boolean; unavailable?: boolean; error?: string }>('devify_auth_status');
+      if (current() && status.unavailable) setAuthError(status.error || '');
+      if (status.error && nativeErrorCode(status.error) === 'AUTH_SESSION_EXPIRED') notice = status.error;
+      return status;
+    }, current).then(apply => {
+      if (!apply || !current()) return;
+      clearTaskSnapshot();
+      clearPageSnapshots();
+      authEpoch.current += 1;
+      setAuthNotice(notice);
+      setAuthState('anonymous');
+    }).finally(() => { authCheckPending.current = false; });
+  }, []);
+  const signInAgain = () => recheckSessionEnd(true);
   /**
    * The backend caps every Devify request with a timeout, so this resolves even when the
    * server is unreachable. `unavailable` is a separate state from "logged out": it must not
@@ -199,8 +221,10 @@ function Shell() {
           return;
         }
         setAuthState(status.authenticated ? 'authed' : 'anonymous');
-        if (status.authenticated) setConnectionState('connected');
+        setAuthNotice(!status.authenticated && status.error && nativeErrorCode(status.error) === 'AUTH_SESSION_EXPIRED' ? status.error : '');
         if (status.authenticated) {
+          setConnectionState('connected');
+          setAuthError('');
           void registerDevifyDevice();
         }
       })
@@ -214,34 +238,20 @@ function Shell() {
     let active = true;
     let cleanExpired: (() => void) | undefined;
     checkAuth();
-    // The backend drops stale credentials and emits this when the server rejects
-    // the stored session (expired, revoked or deleted account), so the app falls
-    // back to the login gate instead of showing every Devify page as broken.
-    // A queued expiry event may belong to a previous login. Recheck the current
-    // credentials and discard the callback if another login finishes meanwhile.
-    void listen<{ message?: string }>('devify-auth-expired', event => {
-      const eventEpoch = authEpoch.current;
-      void shouldApplyAuthExpired(
-        () => invoke<{ authenticated: boolean }>('devify_auth_status'),
-        () => active && authEpoch.current === eventEpoch,
-      ).then(apply => {
-        if (!apply || !active || authEpoch.current !== eventEpoch) return;
-        clearTaskSnapshot();
-        clearPageSnapshots();
-        authEpoch.current += 1;
-        setAuthNotice(event.payload?.message ?? t("登录状态已失效，请重新登录。"));
-        setAuthState('anonymous');
-      });
+    // A business request's rejection is only a reason to recheck, not proof of expiry.
+    void listen('devify-auth-expired', () => {
+      if (active) recheckSessionEnd();
     }).then(unlisten => { if (active) cleanExpired = unlisten; else unlisten(); }).catch(() => {});
     const onAuthChanged = (event: Event) => {
       clearTaskSnapshot();
       clearPageSnapshots();
-      const detail = (event as CustomEvent<{ authenticated?: boolean }>).detail;
+      const detail = (event as CustomEvent<{ authenticated?: boolean; error?: string }>).detail;
       authEpoch.current += 1;
       setCurrentUserId(null);
       setCurrentUser('');
       setAuthVersion(version => version + 1);
-      setAuthNotice('');
+      setAuthNotice(detail?.authenticated === false && detail.error && nativeErrorCode(detail.error) === 'AUTH_SESSION_EXPIRED' ? detail.error : '');
+      setAuthError('');
       setAuthState(detail?.authenticated === false ? 'anonymous' : 'authed');
       setChatReady(false);
       setSection('chat');
@@ -252,7 +262,7 @@ function Shell() {
       cleanExpired?.();
       window.removeEventListener('aimychats:auth-changed', onAuthChanged);
     };
-  }, [checkAuth]);
+  }, [checkAuth, recheckSessionEnd]);
   useEffect(() => {
     if (authState !== 'unavailable') return;
     const retry = () => checkAuth();
@@ -284,9 +294,9 @@ function Shell() {
         if (device) { setConnectionState('connected'); return; }
         setConnectionState('unavailable');
         try {
-          const status = await invoke<{ authenticated: boolean; unavailable?: boolean }>('devify_auth_status');
+          const status = await invoke<{ authenticated: boolean; unavailable?: boolean; error?: string }>('devify_auth_status');
           if (authMounted.current && epoch === authEpoch.current && !status.authenticated && !status.unavailable) {
-            window.dispatchEvent(new CustomEvent('aimychats:auth-changed', { detail: { authenticated: false } }));
+            window.dispatchEvent(new CustomEvent('aimychats:auth-changed', { detail: { authenticated: false, error: status.error } }));
           }
         } catch { /* Retry on the next heartbeat. */ }
       });
@@ -430,7 +440,7 @@ function Shell() {
         <div className="auth-gate-card">
           <span className="auth-gate-mark"><img src={brandMark} alt=""/></span>
           <h1>{t("暂时无法验证已保存的登录状态")}</h1>
-          <p>{errorText(authError, "请稍后重试。") || t("请稍后重试。")}</p>
+          <p role="alert">{errorText(authError, "请稍后重试。") || t("请稍后重试。")}</p>
           <p className="auth-gate-hint">{t("已保存的登录信息会保留。")}</p>
           <button type="button" className="auth-gate-primary" disabled={authChecking || connectionSaving} aria-busy={authChecking} onClick={checkAuth}>{authChecking ? t("正在检查…") : t("重试")}</button>
           <button type="button" className="auth-gate-secondary" disabled={connectionSaving} onClick={() => { authEpoch.current += 1; setAuthNotice(''); setAuthState('anonymous'); }}>{t("返回登录")}</button>
@@ -464,7 +474,7 @@ function Shell() {
             <div className="first-backup-actions"><button className="chat-landing-primary" onClick={() => { setStartFirstBackup(true); setFirstBackupStep('none'); setChatReady(true); }}>{t("立即开始首次备份")} <span aria-hidden="true">→</span></button><button className="first-backup-later" onClick={() => { setFirstBackupStep('none'); setChatReady(true); }}>{t("稍后自动备份")}</button></div>
           </section><p className="first-backup-note">{t("备份进度可以在「任务」中查看，首次备份时间取决于记录数量和网络情况。")}</p>
         </div></div>}
-        {chatReady && firstBackupStep !== 'confirm' && <ChatWorkbench key={`workbench-${chatKey}`} visible={section === 'chat'} startFirstBackup={startFirstBackup} onFirstBackupStarted={() => setStartFirstBackup(false)} onOpenData={() => openSettings('connectors', true)} onRecoverWechatKeys={recoverWechatKeys} wechatRecovery={wechatRecovery} onOpenWhitelist={() => openSettings('imports')} onNewUpload={openNewUpload} onOpenTasks={() => { setStartTaskCreate(false); setSection('tasks'); }} onSchedule={() => openSettings('backup')} onOpenAccount={() => openSettings('account')} onOpenEvent={openEvent} onAddPlatform={() => openSettings('connectors')} />}
+        {chatReady && firstBackupStep !== 'confirm' && <ChatWorkbench key={`workbench-${chatKey}`} visible={section === 'chat'} startFirstBackup={startFirstBackup} onFirstBackupStarted={() => setStartFirstBackup(false)} onOpenData={() => openSettings('connectors', true)} onRecoverWechatKeys={recoverWechatKeys} wechatRecovery={wechatRecovery} onOpenWhitelist={() => openSettings('imports')} onNewUpload={openNewUpload} onOpenTasks={() => { setStartTaskCreate(false); setSection('tasks'); }} onSchedule={() => openSettings('backup')} onOpenAccount={() => openSettings('account')} onOpenEvent={openEvent} onAddPlatform={() => openSettings('connectors')} onSignInAgain={signInAgain} authRecheckError={authError} />}
       </div>
       {section === 'tasks' && <Tasks startCreating={startTaskCreate} onNewUpload={() => openSettings('account')} onContinueSetup={continueSetup} onRecoverWechatKeys={recoverWechatKeys} />}
       {section === 'settings' && <div className="prototype-settings-layout">
@@ -523,7 +533,7 @@ function Shell() {
         </div>
         </div>
       </div>}
-      {section === 'events' && <CloudAnalysisPage kind="events" userId={currentUserId} focusId={eventFocusId} onOpenEvent={openEvent} onOpenAnalysisSettings={() => { openSettings('analysis'); setAnalysisFocus('events'); }} />}
+      {section === 'events' && <CloudAnalysisPage kind="events" userId={currentUserId} focusId={eventFocusId} onOpenEvent={openEvent} onOpenAnalysisSettings={() => { openSettings('analysis'); setAnalysisFocus('events'); }} onSignInAgain={signInAgain} authRecheckError={authError} />}
       {section === 'reports' && <CloudAnalysisPage kind="reports" userId={currentUserId} />}
       {section === 'topics' && <TopicsPage userId={currentUserId} onOpenEvent={openEvent} />}
       {section === 'ask' && <AskPage onOpenEvent={openEvent} />}

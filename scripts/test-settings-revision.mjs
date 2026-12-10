@@ -1187,6 +1187,21 @@ savedSessionCheck.resolve({ authenticated: true }); await flush();
 assert.equal(recoveredSessions, 1);
 for (const hook of savedSessionGate.hooks) hook?.cleanup?.();
 assert.equal(cancelledSessions, 0, 'finishing recovery cannot invalidate its credential generation');
+
+const expiredSessionGate = { hooks: [] };
+invoke = command => {
+  if (command === 'app_settings_get') return Promise.resolve({ ...defaultSettings(), user_settings_revision: 140 });
+  if (command === 'devify_auth_status') return Promise.resolve({ authenticated: false, unavailable: false, error: 'AUTH_SESSION_EXPIRED: private diagnostic' });
+  if (command === 'devify_auth_cancel') return Promise.resolve();
+  throw Error(command);
+};
+const drawExpiredSession = () => render(expiredSessionGate, () => LoginGate({ onAuthenticated: () => assert.fail('an expired session is not authenticated') }));
+drawExpiredSession(); await flush();
+find(drawExpiredSession(), node => node.type === 'button' && node.props.children === '重新检查已有登录').props.onClick(); await flush();
+const expiryAlert = find(drawExpiredSession(), node => node.props?.role === 'alert');
+assert.ok(expiryAlert.props.children.includes('登录已失效，请重新登录。'));
+for (const hook of expiredSessionGate.hooks) hook?.cleanup?.();
+
 // Enter and a click in the same render must share one password action, including
 // the asynchronous server validation before the native login command starts.
 const passwordGate = { hooks: [] }, passwordResult = deferred();
