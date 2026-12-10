@@ -69,6 +69,7 @@ const find = (tree, predicate, message = 'expected element missing') => {
 const byClass = (tree, className) => find(tree, node => node.props?.className === className, `missing .${className}`);
 
 let invoke = () => { throw Error('unexpected IPC before setup'); };
+const feedbackRequests = [];
 const reportTimers = new Map();
 const setReportTimer = callback => {
   const id = Symbol();
@@ -87,7 +88,7 @@ const mocks = {
   react,
   './enCatalog': { en },
   'react/jsx-runtime': jsx,
-  '../../shared/api/desktopInvoke': { desktopInvoke: (...args) => invoke(...args) },
+  '../../shared/api/desktopInvoke': { desktopInvoke: (...args) => invoke(...args), requestFeedback: (...args) => feedbackRequests.push(args) },
   '@tauri-apps/api/core': { invoke: (...args) => invoke(...args), isTauri: () => true },
   '../../shared/ui/SidebarResizeHandle': { SidebarResizeHandle: () => null },
   '../../shared/ui/LoadingSkeleton': { LoadingPage: () => null, LoadingSkeleton: () => null },
@@ -103,7 +104,7 @@ const load = path => {
   const requireMock = id => {
     if (id === '../../shared/content/summary') return { renderAgentMarkdown: value => value };
     if (id in mocks) return mocks[id];
-  if (id.endsWith('/i18n/errorText')) return nativeErrors;
+    if (id.endsWith('/i18n/errorText')) return nativeErrors;
     throw Error(`unexpected import: ${id}`);
   };
   const isReportPage = path.endsWith('/CloudAnalysis.tsx');
@@ -775,10 +776,10 @@ console.log('Event empty-space analysis cadence and settings guidance passed');
 mocks['./chatPresentation'] = load('../src/features/chat/chatPresentation.ts');
 const { ChatEventsPane } = load('../src/features/chat/ChatEventsPane.tsx');
 const chatEvent = { id: 1, title: '测试待办' };
-const renderChatEvents = (events, query = '') => renderPage({ hooks: [] }, () => ChatEventsPane({
+const renderChatEvents = (events, query = '', error = '') => renderPage({ hooks: [] }, () => ChatEventsPane({
   active: true,
   loading: true,
-  error: '',
+  error,
   events,
   sessionCount: 1,
   query,
@@ -808,6 +809,10 @@ for (const query of ['', '没有匹配']) {
   assert.ok(!elements(tree).some(node => node.type === skeleton), 'Refresh does not insert an indicator into the feed');
   if (!query) assert.ok(text(tree).includes(chatEvent.title));
 }
+const chatRefreshFailure = renderChatEvents([chatEvent], '', 'AUTH_REFRESH_TLS: private diagnostic');
+assert.match(text(byClass(chatRefreshFailure, 'chat-workbench-error')), /无法验证安全连接/);
+assert.match(text(chatRefreshFailure), /测试待办/);
+assert.doesNotMatch(text(chatRefreshFailure), /private diagnostic|当前会话暂无待办/);
 
 // The current sidebar range must not rewrite the scope shown on an old answer.
 mocks['./analysisSettingsText'] = load('../src/features/analysis/analysisSettingsText.ts');
@@ -1016,3 +1021,107 @@ assert.equal(statusRequests.at(-1).viewerRelevance, 'my_todo');
 assert.equal(elements(statusTree).some(node => node.props?.['aria-label'] === '完成状态'), false);
 assert.match(text(byClass(statusTree, 'analysis-items')), /已完成的我的待办/);
 console.log('Late status replies and server capability downgrade passed');
+
+// An unavailable refresh is not an empty result. Retry the same todo page and timeline.
+{
+  const instance = { hooks: [] };
+  const requests = [];
+  let signInRequests = 0;
+  let authRecheckError = '';
+  const renderToDos = () => renderPage(instance, () => CloudAnalysisPage({ kind: 'events', userId: 172,
+    authRecheckError, onSignInAgain: () => { signInRequests++; } }));
+  const settle = async () => { for (let i = 0; i < 5; i++) { renderToDos(); await flush(); } return renderToDos(); };
+  const network = '暂时无法连接 AIMyChats，请检查网络或代理后重试。';
+  let failure = '';
+  let timelineFailure = '';
+  let baseUrl = 'https://retry.invalid';
+  let revision = '上次读取';
+  invoke = async (command, args) => {
+    if (command === 'app_settings_get') return { devify: { base_url: baseUrl, active_space_id: 'retry-space' } };
+    if (command === 'devify_analysis_list') {
+      requests.push(args.page);
+      if (failure) throw `${failure}: diagnostic-only`;
+      return { list: [raceRow(args.page + 1700, `${revision}第${args.page}页`)], pagination: { total: 60, next: args.page === 1 ? 'page=2' : null }, relevance_counts: pageCounts };
+    }
+    if (command === 'devify_analysis_detail') return { ...raceRow(args.itemId, `${revision}待办`), content: `${revision}正文` };
+    if (command === 'devify_event_notes') {
+      if (timelineFailure) throw `${timelineFailure}: diagnostic-only`;
+      return [{ id: 1, title: '进展', content: `${revision}进展`, origin: 'manual' }];
+    }
+    if (command === 'devify_event_relations') return [];
+    throw Error(command);
+  };
+  let tree = await settle();
+  find(tree, n => n.type === 'button' && text(n) === '下一页').props.onClick();
+  tree = await settle();
+  assert.equal(requests.at(-1), 2);
+  assert.match(text(tree), /上次读取正文/);
+  failure = 'AUTH_REFRESH_NETWORK';
+  refreshButton(tree).props.onClick();
+  tree = await settle();
+  assert.match(text(byClass(tree, 'analysis-items')), /上次读取第2页/);
+  assert.match(text(byClass(tree, 'analysis-doc')), /上次读取正文/);
+  assert.ok(text(byClass(tree, 'analysis-side')).includes(network));
+  assert.ok(text(byClass(tree, 'analysis-main')).includes(network));
+  assert.doesNotMatch(text(tree), /diagnostic-only|没有符合筛选条件/);
+
+  failure = '';
+  timelineFailure = 'AUTH_REFRESH_TLS';
+  find(tree, n => n.type === 'button' && text(n) === '重试').props.onClick();
+  tree = await settle();
+  assert.equal(requests.at(-1), 2);
+  assert.match(text(tree), /上次读取进展/);
+  assert.match(text(byClass(tree, 'analysis-main')), /无法验证安全连接/);
+  assert.doesNotMatch(text(tree), /还没有为这个待办记录进展/);
+
+  failure = 'AUTH_RECHECK_REQUIRED';
+  refreshButton(tree).props.onClick();
+  tree = await settle();
+  authRecheckError = 'AUTH_REFRESH_SERVER: diagnostic-only';
+  tree = await settle();
+  for (const pane of ['analysis-side', 'analysis-main']) {
+    const copy = text(byClass(tree, pane));
+    assert.match(copy, /服务暂时不可用，请稍后重试。/, `${pane} must show the current list recheck`);
+    assert.doesNotMatch(copy, /无法验证安全连接|diagnostic-only/);
+  }
+  assert.match(text(byClass(tree, 'analysis-items')), /上次读取第2页/);
+  assert.match(text(tree), /上次读取正文.*上次读取进展/);
+
+  failure = '';
+  timelineFailure = '';
+  revision = '恢复后';
+  find(tree, n => n.type === 'button' && text(n) === '重试').props.onClick();
+  tree = await settle();
+  assert.equal(requests.at(-1), 2);
+  assert.match(text(tree), /恢复后进展/);
+  assert.match(text(tree), /恢复后正文/);
+  assert.ok(!text(tree).includes(network));
+  assert.doesNotMatch(text(tree), /服务暂时不可用|无法验证安全连接/);
+
+  baseUrl = 'https://other-retry.invalid';
+  failure = 'AUTH_REFRESH_NETWORK';
+  refreshButton(tree).props.onClick();
+  tree = await settle();
+  assert.equal(requests.at(-1), 1);
+  assert.doesNotMatch(text(tree), /恢复后|上次读取/);
+
+  failure = 'AUTH_SESSION_EXPIRED';
+  refreshButton(tree).props.onClick();
+  tree = await settle();
+  assert.match(text(byClass(tree, 'analysis-main')), /登录已失效，请重新登录/);
+  const signInButton = find(tree, n => n.type === 'button' && text(n) === '重新登录');
+  assert.equal(signInRequests, 0, 'a page reply alone cannot sign out the current account');
+  signInButton.props.onClick();
+  assert.equal(signInRequests, 1);
+
+  failure = 'AUTH_REFRESH_UNKNOWN';
+  const cold = { hooks: [] };
+  const renderCold = () => renderPage(cold, () => CloudAnalysisPage({ kind: 'events', userId: 173 }));
+  for (let i = 0; i < 4; i++) { renderCold(); await flush(); }
+  tree = renderCold();
+  assert.match(text(tree), /暂时无法刷新登录状态/);
+  assert.doesNotMatch(text(tree), /没有符合筛选条件|当前空间还没有待办/);
+  find(tree, n => n.type === 'button' && text(n) === '反馈此问题').props.onClick();
+  assert.deepEqual(feedbackRequests.at(-1), ['login', 'events']);
+}
+console.log('To-do refresh failures share a cause, keep visible data, retry the same page and clear after recovery');

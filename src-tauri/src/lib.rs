@@ -89,8 +89,7 @@ mod security_identity_tests;
 /// timeout, a wrong LAN address or an unreachable host keeps "checking login"
 /// pending until the kernel gives up, which can be minutes. The clients that carry
 /// these deadlines live in [`http_client`] so one connection pool is reused.
-/// A timeout or a refused connection means "server unavailable", not "logged
-/// out". Keep reqwest's URL-heavy wording out of the UI.
+/// Older callers use this for a generic unavailable state, not proof of an HTTP outage.
 fn devify_unreachable(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_connect()
 }
@@ -103,6 +102,16 @@ fn devify_network_message(context: &str, error: &reqwest::Error) -> String {
     } else {
         format!("{context}：{error}")
     }
+}
+
+fn saved_sign_in_request_error(error: &reqwest::Error) -> String {
+    match (error.is_connect(), error.is_timeout()) {
+        (true, true) => "验证登录状态时连接超时，请重试。",
+        (false, true) => "验证登录状态时未及时收到服务响应，请重试。",
+        (true, false) => "无法连接服务，暂时无法验证登录状态。请检查网络后重试。",
+        (false, false) => "暂时无法验证已保存的登录状态，请重试。",
+    }
+    .into()
 }
 
 /// Errors raised while resolving a desktop token. `Unavailable` must not be
@@ -293,9 +302,22 @@ pub(crate) static UPLOAD_IDENTITY_LOCK: tokio::sync::RwLock<()> = tokio::sync::R
 /// Uploads capture the value when they start; a bump also stops the sync loop from opening
 /// another batch, which keeps the drain short even for long uploads.
 static UPLOAD_ABORT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-// Also serializes and remembers the last unsupported device-session request.
-static CREDENTIAL_REFRESH_LOCK: tokio::sync::Mutex<Option<(String, Instant)>> =
-    tokio::sync::Mutex::const_new(None);
+struct ConfirmedSessionExpiry {
+    app_data: PathBuf,
+    base_url: String,
+    generation: u64,
+}
+
+struct CredentialRefreshState {
+    expired: Option<ConfirmedSessionExpiry>,
+    unsupported_session: Option<(String, Instant)>,
+}
+
+static CREDENTIAL_REFRESH_LOCK: tokio::sync::Mutex<CredentialRefreshState> =
+    tokio::sync::Mutex::const_new(CredentialRefreshState {
+        expired: None,
+        unsupported_session: None,
+    });
 const DEVICE_SESSION_RETRY_DELAY: Duration = Duration::from_secs(300);
 static AUTH_START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -377,15 +399,87 @@ async fn devify_access_token_async(app_data: &Path, base_url: &str) -> Result<St
 }
 
 async fn devify_access_token_with_cleanup(app_data: &Path, base_url: &str, cleared_generation: &mut Option<u64>) -> Result<String, DevifyTokenError> {
-    devify_access_token_resolve(app_data, base_url, cleared_generation, false).await
+    devify_access_token_resolve(app_data, base_url, cleared_generation, None).await
 }
 
-async fn devify_access_token_resolve(app_data: &Path, base_url: &str, cleared_generation: &mut Option<u64>, force_refresh: bool) -> Result<String, DevifyTokenError> {
+const REFRESH_EXPIRED: &str = "AUTH_SESSION_EXPIRED: 登录已失效，请重新登录。";
+const AUTH_RECHECK_REQUIRED: &str = "AUTH_RECHECK_REQUIRED: 服务端需要重新验证登录，请稍后重试。";
+const REFRESH_BUSY: &str = "AUTH_REFRESH_BUSY: 登录状态暂时被占用。如果备份正在运行，请等待备份结束后重试。";
+const REFRESH_STORAGE: &str = "AUTH_REFRESH_STORAGE: 无法在本机保存登录状态，请检查磁盘空间或应用数据目录权限后重试。";
+const REFRESH_UNKNOWN: &str = "AUTH_REFRESH_UNKNOWN: 暂时无法刷新登录状态，请重试。";
+
+fn login_transport_message(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "dns_resolution" => "AUTH_REFRESH_DNS: 无法解析服务地址，请检查服务地址和网络设置后重试。",
+        "tls_certificate" => "AUTH_REFRESH_TLS: 无法验证安全连接，请检查设备的日期和时间；如仍失败，请联系管理员。",
+        "connect_timeout" => "AUTH_REFRESH_CONNECT_TIMEOUT: 验证登录状态时连接超时，请重试。",
+        "request_timeout" => "AUTH_REFRESH_RESPONSE_TIMEOUT: 验证登录状态时未及时收到服务响应，请重试。",
+        "connection_refused" | "connection_failed"
+        | "connection_interrupted" | "proxy_tunnel" => "AUTH_REFRESH_NETWORK: 暂时无法连接 AIMyChats，请检查网络或代理后重试。",
+        _ => return None,
+    })
+}
+
+fn login_http_failure(status: reqwest::StatusCode) -> Option<(&'static str, &'static str)> {
+    if status.is_server_error() {
+        let reason = if matches!(status.as_u16(), 502 | 504) { "gateway_status" } else { "server_error" };
+        Some(("AUTH_REFRESH_SERVER: 服务暂时不可用，请稍后重试。", reason))
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        Some(("AUTH_REFRESH_RATE_LIMITED: 请求过于频繁，请稍后重试。", "rate_limited"))
+    } else {
+        None
+    }
+}
+
+fn refresh_failed(trace: &mut diagnostics::flow::Pipeline<'_>, message: &str, reason: &'static str) -> DevifyTokenError {
+    trace.finish(diagnostics::flow::Outcome::Failure, reason);
+    DevifyTokenError::Unavailable(message.into())
+}
+
+fn refresh_cas_result(
+    trace: &mut diagnostics::flow::Pipeline<'_>,
+    result: Result<bool, desktop_credentials::CredentialChangeError>,
+    storage_reason: &'static str,
+) -> Result<(), DevifyTokenError> {
+    use desktop_credentials::CredentialChangeError;
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(refresh_failed(trace, "登录状态已改变，请重新检查。", "identity_changed")),
+        Err(CredentialChangeError::Busy) => Err(refresh_failed(trace, REFRESH_BUSY, "identity_busy")),
+        Err(CredentialChangeError::Storage(_)) => Err(refresh_failed(trace, REFRESH_STORAGE, storage_reason)),
+    }
+}
+
+async fn devify_access_token_resolve(
+    app_data: &Path,
+    base_url: &str,
+    cleared_generation: &mut Option<u64>,
+    rejected_generation: Option<u64>,
+) -> Result<String, DevifyTokenError> {
     recover_local_logout(app_data).map_err(DevifyTokenError::Unavailable)?;
     let base_url = settings::canonical_api_base(base_url)?;
     // Serialize refresh requests while allowing login/logout to invalidate their CAS.
-    let _refresh_guard = CREDENTIAL_REFRESH_LOCK.lock().await;
-    let (mut tokens, token_generation) = desktop_credentials::load_with_generation(app_data, &base_url)?;
+    let mut refresh_state = CREDENTIAL_REFRESH_LOCK.lock().await;
+    let (mut tokens, token_generation) = match desktop_credentials::load_with_generation(app_data, &base_url) {
+        Ok(value) => value,
+        Err(error) => {
+            // A background reader may have seen the 401 first. Missing credentials
+            // alone aren't proof of expiry, and a new login invalidates this receipt.
+            if let Some(expired) = refresh_state.expired.as_ref().filter(|expired| {
+                expired.app_data == app_data && expired.base_url == base_url
+                    && rejected_generation.is_none_or(|generation| generation.wrapping_add(1) == expired.generation)
+            }) {
+                if desktop_credentials::absent_at_generation(app_data, expired.generation)? {
+                    *cleared_generation = Some(expired.generation);
+                    return Err(REFRESH_EXPIRED.into());
+                }
+            }
+            return Err(error.into());
+        }
+    };
+    if rejected_generation.is_some_and(|generation| generation != token_generation) {
+        return Err(DevifyTokenError::Unavailable("登录状态已改变，请重新检查。".into()));
+    }
     let original_tokens = tokens.clone();
     let access = tokens.access.as_str();
     let exp = access
@@ -394,15 +488,16 @@ async fn devify_access_token_resolve(app_data: &Path, base_url: &str, cleared_ge
         .and_then(|part| URL_SAFE_NO_PAD.decode(part).ok())
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|payload| payload.get("exp").and_then(|v| v.as_i64()));
-    if !force_refresh && !access.is_empty()
+    if rejected_generation.is_none() && !access.is_empty()
         && exp
             .map(|value| value > chrono::Utc::now().timestamp() + 60)
             .unwrap_or(false)
     {
         return Ok(access.to_string());
     }
-    use diagnostics::flow::{self, Outcome, Pipeline};
-    let mut trace = Pipeline::new(app_data, flow::id(), "auth_refresh", "desktop");
+    use diagnostics::flow::{Outcome, Pipeline};
+    let flow = devify_http::new_request_id();
+    let mut trace = Pipeline::new(app_data, flow.clone().into(), "auth_refresh", "desktop");
     let refresh = if tokens.refresh.is_empty() && tokens.device_session.is_none() {
         trace.finish(Outcome::Failure, "refresh_credential_missing");
         return Err("服务端刷新令牌不存在，请重新登录。".into());
@@ -417,62 +512,76 @@ async fn devify_access_token_resolve(app_data: &Path, base_url: &str, cleared_ge
     // Do not rotate a remote refresh token when an active upload already makes
     // local credential persistence impossible. The response still uses CAS below
     // in case the identity changes after this availability check.
-    drop(UPLOAD_IDENTITY_LOCK.try_write().map_err(|_| DevifyTokenError::Unavailable(
-        "AUTH_UPLOAD_BUSY: 备份正在使用登录状态，请在当前上传结束后重试。".into(),
-    ))?);
+    drop(UPLOAD_IDENTITY_LOCK.try_write().map_err(|_| refresh_failed(&mut trace, REFRESH_BUSY, "identity_busy"))?);
     let response = http_client::strict()
         .post(format!("{}{path}", base_url.trim_end_matches('/')))
         .json(&body)
-        .send_traced_retrying(app_data, diagnostics::Module::Auth, RetryPolicy::WRITE)
+        .send_auth_refresh(app_data, &flow)
         .await
         .map_err(|e| {
-            DevifyTokenError::Unavailable(devify_network_message("刷新服务端登录令牌失败", &e))
+            let reason = devify_http::transport_reason(&e);
+            refresh_failed(&mut trace, login_transport_message(reason).unwrap_or(REFRESH_UNKNOWN), reason)
         })?;
     let status = response.status();
     if !status.is_success() {
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            trace.finish(Outcome::Failure, "session_expired");
             // The refresh token was revoked or its account no longer exists.
             // Keep trying it forever would only hide the real problem.
-            match desktop_credentials::clear_if_current(app_data, token_generation, &original_tokens) {
-                Ok(true) => *cleared_generation = Some(token_generation.wrapping_add(1)),
-                _ => return Err(DevifyTokenError::Unavailable("登录状态正在变更，请稍后重试。".into())),
-            }
-            return Err("服务端登录令牌已失效，请重新登录。".into());
+            refresh_cas_result(
+                &mut trace,
+                desktop_credentials::clear_if_current(app_data, token_generation, &original_tokens),
+                "credential_clear_failed",
+            )?;
+            let generation = token_generation.wrapping_add(1);
+            refresh_state.expired = Some(ConfirmedSessionExpiry { app_data: app_data.into(), base_url, generation });
+            *cleared_generation = Some(generation);
+            trace.finish(Outcome::Failure, "session_expired");
+            return Err(REFRESH_EXPIRED.into());
         }
-        return Err(DevifyTokenError::Unavailable(format!("刷新登录状态失败（HTTP {}），请稍后重试。", status.as_u16())));
+        let (message, reason) = login_http_failure(status).unwrap_or((REFRESH_UNKNOWN, "unexpected_status"));
+        return Err(refresh_failed(&mut trace, message, reason));
     }
-    trace.advance("auth_store_session");
+    trace.advance("auth_refresh_response");
     let payload: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| DevifyTokenError::Unavailable(format!("读取刷新响应失败：{e}")))?;
+        .map_err(|e| {
+            let reason = devify_http::transport_reason(&e);
+            refresh_failed(&mut trace, login_transport_message(reason).unwrap_or(REFRESH_UNKNOWN), reason)
+        })?;
     let data = payload.get("data").unwrap_or(&payload);
     let new_access = data
         .get("access")
         .and_then(|v| v.as_str())
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| DevifyTokenError::Unavailable("刷新响应缺少有效的 access。".into()))?;
+        .ok_or_else(|| refresh_failed(&mut trace, REFRESH_UNKNOWN, "missing_access"))?;
     tokens.access = new_access.to_string();
     if let Some(new_refresh) = data.get("refresh").and_then(|v| v.as_str()) {
         tokens.refresh = new_refresh.to_string();
     }
-    if !desktop_credentials::save_if_current(app_data, token_generation, &original_tokens, &tokens)
-        .map_err(DevifyTokenError::Unavailable)? {
-        return Err(DevifyTokenError::Unavailable("登录状态已改变，请重新检查。".into()));
-    }
-    config_runtime::activate_profile(app_data).map_err(DevifyTokenError::Unavailable)?;
+    trace.advance("auth_store_session");
+    refresh_cas_result(
+        &mut trace,
+        desktop_credentials::save_if_current(app_data, token_generation, &original_tokens, &tokens),
+        "credential_save_failed",
+    )?;
+    config_runtime::activate_profile(app_data).map_err(|_| refresh_failed(&mut trace, REFRESH_STORAGE, "profile_activation_failed"))?;
     clear_recovered_refresh_errors(app_data, &base_url, new_access);
     trace.finish(Outcome::Success, "session_refreshed");
     Ok(new_access.to_string())
 }
 
+fn is_transient_refresh_error(message: &str) -> bool {
+    message.starts_with("AUTH_REFRESH_")
+        || message.starts_with("刷新登录状态失败（HTTP ")
+        || message.starts_with("刷新服务端登录令牌失败：")
+        || message.starts_with("读取刷新响应失败：")
+        || message == "刷新响应缺少有效的 access。"
+        || message == "AUTH_UPLOAD_BUSY: 备份正在使用登录状态，请在当前上传结束后重试。"
+}
+
 fn clear_recovered_refresh_errors(data: &Path, base_url: &str, access: &str) {
-    let is_refresh_error = |error: &Option<String>| {
-        error
-            .as_deref()
-            .is_some_and(|message| message.starts_with("刷新登录状态失败（HTTP "))
-    };
+    let is_refresh_error = |error: &Option<String>| error.as_deref().is_some_and(is_transient_refresh_error);
     let Ok(snapshot) = settings::load(data) else {
         return;
     };
@@ -705,7 +814,7 @@ async fn devify_upload_list(
     }
     if !status.is_success() {
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(forget_devify_session(&app, &serde_json::Value::Null, &base_url, &token, generation));
+            return Err(forget_devify_session(&app, &base_url, &token, generation));
         }
         return Err(format!("读取服务端上传列表失败：HTTP {}。", status.as_u16()));
     }
@@ -738,36 +847,29 @@ fn pick_personal_space(spaces: &[DevifySpace]) -> Option<String> {
         .map(|space| space.id.clone())
 }
 
-/// Login should not leave the app without an upload target: select the personal space when
-/// nothing is chosen yet (or when the stored space no longer exists).
-async fn ensure_active_space(app: &AppHandle) -> Option<String> {
-    let mut ignored_generation = None;
-    ensure_active_space_for(app, None, &mut ignored_generation).await
-}
-
-async fn ensure_active_space_for(app: &AppHandle, expected: Option<(&desktop_credentials::Credentials, u64)>, completed_generation: &mut Option<u64>) -> Option<String> {
+/// Select the personal space when nothing is chosen yet (or the stored space no longer exists).
+async fn ensure_active_space_for(app: &AppHandle, expected: Option<(&desktop_credentials::Credentials, u64)>, completed_generation: &mut Option<u64>) -> Result<Option<String>, String> {
     let data = app_data(app);
-    let settings = settings::load(&data).ok()?;
-    let base = settings.devify.resolved_base_url().ok()?;
+    let settings = settings::load(&data)?;
+    let base = settings.devify.resolved_base_url()?;
     let token = if let Some((credentials, _)) = expected {
         credentials.access.clone()
     } else {
-        devify_access_token_async(&data, &base).await.ok()?
+        devify_access_token_async(&data, &base).await?
     };
-    let (credentials, generation) = desktop_credentials::load_with_generation(&data, &base).ok()?;
-    let current = settings::load(&data).ok()?;
-    if credentials.access != token || current.devify.resolved_base_url().ok()? != base
+    let (credentials, generation) = desktop_credentials::load_with_generation(&data, &base)?;
+    let current = settings::load(&data)?;
+    if credentials.access != token || current.devify.resolved_base_url()? != base
         || expected.is_some_and(|(expected, expected_generation)| credentials != *expected || generation != expected_generation)
         || current.devify.active_space_id != settings.devify.active_space_id
         || current.devify.device_id != settings.devify.device_id
-        || current.active_account_id != settings.active_account_id { return None; }
+        || current.active_account_id != settings.active_account_id { return Ok(None); }
     let (spaces_result,_,_)=tokio::join!(
         fixed_identity_get(&data,&base,&token,"/api/v1/spaces"),
         devify_current_user(app.clone()),
         entitlements::refresh(&data,&base,&token),
     );
-    let payload = spaces_result.ok()?;
-    let spaces: Vec<DevifySpace> = serde_json::from_value(payload).ok()?;
+    let Some(spaces) = spaces_result.ok().and_then(|payload| serde_json::from_value::<Vec<DevifySpace>>(payload).ok()) else { return Ok(None); };
     let known = |id: &str| spaces.iter().any(|space| space.id == id);
     let chosen = settings.devify.active_space_id.clone().filter(|id| known(id))
         .or_else(|| pick_personal_space(&spaces));
@@ -784,14 +886,14 @@ async fn ensure_active_space_for(app: &AppHandle, expected: Option<(&desktop_cre
         space_changed = current.devify.active_space_id.as_deref() != chosen.as_deref();
         current.devify.active_space_id = chosen.clone();
         Ok(())
-    }).ok()?;
+    })?;
     *completed_generation = Some(generation.wrapping_add(u64::from(space_changed)));
-    chosen
+    Ok(chosen)
 }
 
 #[tauri::command]
 async fn devify_space_ensure(app: AppHandle) -> Result<Option<String>, String> {
-    let space = ensure_active_space(&app).await;
+    let space = ensure_active_space_for(&app, None, &mut None).await?;
     if space.is_some() {
         summary_config::refresh_in_background(&app);
     }
@@ -884,22 +986,19 @@ fn devify_error_text(payload: &serde_json::Value, fallback: &str) -> String {
     devify_error_message(payload).unwrap_or_else(|| fallback.to_string())
 }
 
-/// The server rejected the stored credentials (expired, revoked or the account
-/// no longer exists). Drop them and tell the UI to reopen the login gate
-/// instead of retrying the same request until every page looks broken.
 fn request_generation(data: &Path, base_url: &str, token: &str) -> Result<u64, String> {
     let (credentials, generation) = desktop_credentials::load_with_generation(data, base_url)?;
     if credentials.access != token { return Err("服务端登录状态已改变，请重新操作。".into()); }
     Ok(generation)
 }
 
-fn forget_devify_session(app: &AppHandle, payload: &serde_json::Value, base_url: &str, token: &str, generation: u64) -> String {
+fn forget_devify_session(app: &AppHandle, base_url: &str, token: &str, generation: u64) -> String {
     if request_generation(&app_data(app), base_url, token).ok() != Some(generation) {
         return "服务端登录状态已改变，请重新操作。".into();
     }
-    let message = devify_error_message(payload).unwrap_or_else(|| "正在检查登录状态。".to_string());
-    let _ = app.emit("devify-auth-expired", serde_json::json!({ "message": message }));
-    "服务端需要重新验证登录，请稍后重试。".to_string()
+    // Recheck after a business 401; it does not prove the refresh session expired.
+    let _ = app.emit("devify-auth-expired", ());
+    AUTH_RECHECK_REQUIRED.into()
 }
 
 fn devify_response_error(
@@ -912,7 +1011,7 @@ fn devify_response_error(
     generation: u64,
 ) -> String {
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return forget_devify_session(app, payload, base_url, token, generation);
+        return forget_devify_session(app, base_url, token, generation);
     }
     devify_friendly_error(status, &devify_error_text(payload, fallback))
 }
@@ -952,6 +1051,9 @@ async fn devify_json_request(
         .await
         .map_err(|e| devify_network_message("访问服务端失败", &e))?;
     let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(forget_devify_session(app, &settings.devify.base_url, &token, generation));
+    }
     let mut bytes=Vec::new();
     while let Some(chunk)=response.chunk().await.map_err(|e|format!("读取服务端响应失败：{e}"))? {
         if bytes.len().saturating_add(chunk.len())>2*1024*1024 {return Err("服务端响应过大，请缩小查询范围。".into());}
@@ -3585,9 +3687,7 @@ fn devify_auth_cancel(state: State<'_, DevifyAuthState>) -> Result<(), String> {
 #[derive(Serialize)]
 struct DevifyAuthStatus {
     authenticated: bool,
-    /// The server could not be reached (timeout, refused connection or 5xx).
-    /// The UI must say "service unavailable, retry later" instead of showing the
-    /// login gate, and must not drop the stored session.
+    /// The saved sign-in couldn't be verified. This alone does not expire it.
     unavailable: bool,
     error: String,
 }
@@ -3599,7 +3699,7 @@ fn auth_status_after_token_failure(data: &Path, base: &str, before: u64, cleared
                 || !desktop_credentials::absent_at_generation(data, cleared_generation)? {
                 return Err("登录状态已改变，请重新检查。".into());
             }
-            Ok(DevifyAuthStatus { authenticated: false, unavailable: false, error: String::new() })
+            Ok(DevifyAuthStatus { authenticated: false, unavailable: false, error: REFRESH_EXPIRED.into() })
         });
     }
     if desktop_credentials::generation()? != before {
@@ -3689,7 +3789,7 @@ async fn devify_auth_status(app: AppHandle) -> Result<DevifyAuthStatus, String> 
                 return Err("登录状态已改变，请重新检查。".into());
             }
             let mut cleared = None;
-            match devify_access_token_resolve(&data, &settings.devify.base_url, &mut cleared, true).await {
+            match devify_access_token_resolve(&data, &settings.devify.base_url, &mut cleared, Some(generation)).await {
                 Ok(refreshed) => {
                     let refreshed_generation = request_generation(&data, &settings.devify.base_url, &refreshed)?;
                     let response = http_client::api().get(format!("{}/api/v1/spaces", settings.devify.resolved_base_url()?))
@@ -3700,7 +3800,11 @@ async fn devify_auth_status(app: AppHandle) -> Result<DevifyAuthStatus, String> 
                     match response {
                         Ok(value) if value.status().is_success() => Ok(DevifyAuthStatus { authenticated: true, unavailable: false, error: String::new() }),
                         Ok(value) => Ok(DevifyAuthStatus { authenticated: false, unavailable: true, error: format!("登录验证失败（HTTP {}），请稍后重试。", value.status().as_u16()) }),
-                        Err(error) => Ok(DevifyAuthStatus { authenticated: false, unavailable: true, error: devify_network_message("检查登录状态失败", &error) }),
+                        Err(error) => Ok(DevifyAuthStatus {
+                            authenticated: false,
+                            unavailable: true,
+                            error: saved_sign_in_request_error(&error),
+                        }),
                     }
                 }
                 Err(DevifyTokenError::Unavailable(error)) => Ok(DevifyAuthStatus { authenticated: false, unavailable: true, error }),
@@ -3727,23 +3831,16 @@ async fn devify_auth_status(app: AppHandle) -> Result<DevifyAuthStatus, String> 
             clear_recovered_refresh_errors(&data, &settings.devify.resolved_base_url()?, &token);
             Ok(DevifyAuthStatus { authenticated: true, unavailable: false, error: String::new() })
         },
-        Err(error) if devify_unreachable(&error) => {
+        // A failed network check must not look like a logout.
+        Err(error) => {
             if request_generation(&data, &settings.devify.base_url, &token)? != generation {
                 return Err("登录状态已改变，请重新检查。".into());
             }
             Ok(DevifyAuthStatus {
                 authenticated: false,
                 unavailable: true,
-                error: devify_network_message("检查登录状态失败", &error),
+                error: saved_sign_in_request_error(&error),
             })
-        }
-        // Unknown failures (TLS, proxy, body) keep the stored session: a local
-        // problem must not look like a logout.
-        Err(error) => {
-            if request_generation(&data, &settings.devify.base_url, &token)? != generation {
-                return Err("登录状态已改变，请重新检查。".into());
-            }
-            Ok(DevifyAuthStatus { authenticated: false, unavailable: true, error: devify_network_message("检查登录状态失败", &error) })
         }
     }
 }
@@ -3779,7 +3876,8 @@ async fn devify_device_register(app: AppHandle) -> Result<DevifyDeviceResult, St
 }
 
 async fn establish_device_session(data: &Path, base: &str, result: &DevifyDeviceResult) -> Result<(desktop_credentials::Credentials, u64), String> {
-    let mut unsupported_session = CREDENTIAL_REFRESH_LOCK.lock().await;
+    let mut refresh_state = CREDENTIAL_REFRESH_LOCK.lock().await;
+    let unsupported_session = &mut refresh_state.unsupported_session;
     let config = settings::load(data)?;
     let (mut credentials, generation) = desktop_credentials::load_with_generation(data, base)?;
     if generation != result.generation || config.devify.resolved_base_url()? != base

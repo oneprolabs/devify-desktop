@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { loginRefreshErrorCode } from '../i18n/errorText';
 
 type Module = 'app' | 'auth' | 'upload' | 'wechat' | 'feedback' | 'ui';
 export type DiagnosticEvent = {
@@ -73,8 +74,12 @@ function commandOutcome(command: string, result: unknown): [Outcome, Reason?] {
   if (command === 'devify_auth_cancel' || command === 'update_cancel_install') return ['cancelled'];
   if (result && typeof result === 'object') {
     if (command === 'devify_auth_status' && 'authenticated' in result && result.authenticated === false) {
-      return 'unavailable' in result && result.unavailable === true
-        ? ['failure', 'service_unavailable'] : ['skipped', 'signed_out'];
+      if (!('unavailable' in result) || result.unavailable !== true) return ['skipped', 'signed_out'];
+      const code = loginRefreshErrorCode('error' in result ? result.error : undefined);
+      if (code === 'AUTH_REFRESH_SERVER') return ['failure', 'service_unavailable'];
+      if (code === 'AUTH_REFRESH_NETWORK' || code === 'AUTH_REFRESH_DNS' ||
+          code === 'AUTH_REFRESH_CONNECT_TIMEOUT' || code === 'AUTH_REFRESH_RESPONSE_TIMEOUT') return ['failure', 'network_unavailable'];
+      return ['failure', 'verification_failed'];
     }
     if (command === 'wechat_sync' && 'backup_read_error' in result && result.backup_read_error) {
       return ['skipped', 'backup_blocked'];

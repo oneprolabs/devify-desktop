@@ -4969,6 +4969,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "url",
  "zip 2.6.1",

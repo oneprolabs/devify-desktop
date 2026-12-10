@@ -135,7 +135,7 @@ export function Feedback({ category = 'other', page = 'app', relatedBatchIds = [
             <input type="checkbox" checked={!!draft.diagnostics} disabled={disabled} onChange={event => void diagnostics(event.target.checked)} />
             <strong>{t("附带诊断日志")}</strong>
           </label>
-          <p>{t("诊断日志包含操作阶段、结果和耗时。网络记录只保留请求方法、脱敏后的接口地址和状态，不采集请求体、聊天内容、数据库、密钥或登录凭据。")}</p>
+          <p>{t("诊断日志包含操作阶段、结果和耗时。网络记录可包含请求方法、脱敏后的地址、连接模式、路由、HTTP 状态和失败类别。不包含请求体、聊天内容、数据库、密钥或登录凭据。")}</p>
           {draft.diagnostics && <>
             <div className="feedback-diagnostic-tools">
               <select aria-label={t("日志范围")} value={hours} disabled={disabled} onChange={event => {

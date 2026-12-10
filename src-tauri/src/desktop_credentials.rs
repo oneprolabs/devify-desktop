@@ -109,20 +109,35 @@ pub(crate) fn save_if_generation_locked(app_data: &Path, generation: u64, creden
     Ok(true)
 }
 
-pub fn save_if_current(app_data: &Path, generation: u64, expected: &Credentials, replacement: &Credentials) -> Result<bool, String> {
-    let _identity = crate::UPLOAD_IDENTITY_LOCK.try_write().map_err(|_| "上传期间无法更改登录状态，请稍后重试。")?;
-    let mut guard = CREDENTIALS_LOCK.lock().map_err(|_| "无法保存服务端凭据。")?;
+#[derive(Debug)]
+pub(crate) enum CredentialChangeError {
+    Busy,
+    Storage(String),
+}
+
+impl From<CredentialChangeError> for String {
+    fn from(error: CredentialChangeError) -> Self {
+        match error {
+            CredentialChangeError::Busy => "上传期间无法更改登录状态，请稍后重试。".into(),
+            CredentialChangeError::Storage(message) => message,
+        }
+    }
+}
+
+pub(crate) fn save_if_current(app_data: &Path, generation: u64, expected: &Credentials, replacement: &Credentials) -> Result<bool, CredentialChangeError> {
+    let _identity = crate::UPLOAD_IDENTITY_LOCK.try_write().map_err(|_| CredentialChangeError::Busy)?;
+    let mut guard = CREDENTIALS_LOCK.lock().map_err(|_| CredentialChangeError::Storage("无法保存服务端凭据。".into()))?;
     if *guard != generation || load_unlocked(app_data, &expected.base_url).ok().as_ref() != Some(expected) { return Ok(false); }
-    save_unlocked(app_data, replacement)?;
+    save_unlocked(app_data, replacement).map_err(CredentialChangeError::Storage)?;
     *guard = guard.wrapping_add(1);
     Ok(true)
 }
 
-pub fn clear_if_current(app_data: &Path, generation: u64, expected: &Credentials) -> Result<bool, String> {
-    let _identity = crate::UPLOAD_IDENTITY_LOCK.try_write().map_err(|_| "上传期间无法更改登录状态，请稍后重试。")?;
-    let mut guard = CREDENTIALS_LOCK.lock().map_err(|_| "无法清除服务端凭据。")?;
+pub(crate) fn clear_if_current(app_data: &Path, generation: u64, expected: &Credentials) -> Result<bool, CredentialChangeError> {
+    let _identity = crate::UPLOAD_IDENTITY_LOCK.try_write().map_err(|_| CredentialChangeError::Busy)?;
+    let mut guard = CREDENTIALS_LOCK.lock().map_err(|_| CredentialChangeError::Storage("无法清除服务端凭据。".into()))?;
     if *guard != generation || load_unlocked(app_data, &expected.base_url).ok().as_ref() != Some(expected) { return Ok(false); }
-    clear_unlocked(app_data)?;
+    clear_unlocked(app_data).map_err(CredentialChangeError::Storage)?;
     *guard = guard.wrapping_add(1);
     Ok(true)
 }

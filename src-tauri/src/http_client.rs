@@ -171,6 +171,7 @@ impl DevifyRequest {
         Ok(PreparedRequest {
             first: RequestBuilder::from_parts(client, request),
             fallback,
+            route: Some((mode, use_direct)),
         })
     }
 }
@@ -178,6 +179,8 @@ impl DevifyRequest {
 pub(crate) struct PreparedRequest {
     pub first: RequestBuilder,
     pub fallback: Option<(RequestBuilder, Url)>,
+    /// Effective mode and whether the first attempt uses the no-proxy client.
+    pub route: Option<(Mode, bool)>,
 }
 
 #[derive(Debug, Eq, PartialEq)]

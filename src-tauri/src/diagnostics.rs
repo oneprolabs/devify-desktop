@@ -90,6 +90,7 @@ pub enum Code {
     UnhandledRejection,
     RustPanic,
     HttpError,
+    NetworkConnectTimeout,
     NetworkTimeout,
     NetworkConnect,
     NetworkRequest,
@@ -103,6 +104,7 @@ impl Code {
             Self::UnhandledRejection => "UNHANDLED_REJECTION",
             Self::RustPanic => "RUST_PANIC",
             Self::HttpError => "HTTP_ERROR",
+            Self::NetworkConnectTimeout => "NETWORK_CONNECT_TIMEOUT",
             Self::NetworkTimeout => "NETWORK_TIMEOUT",
             Self::NetworkConnect => "NETWORK_CONNECT",
             Self::NetworkRequest => "NETWORK_REQUEST",
@@ -269,6 +271,8 @@ pub(crate) fn record_http(
     event: EventInput,
     flow: &crate::devify_http::RequestId,
     attempt: u32,
+    route: Option<(crate::network_connection::Mode, &'static str)>,
+    reason: Option<&'static str>,
 ) -> Result<(), String> {
     let flow = String::from(flow.clone());
     let stream = if matches!(event.operation, Operation::Failure) || attempt > 1 {
@@ -277,7 +281,20 @@ pub(crate) fn record_http(
         EVENT_LOG
     };
     append(root, stream, |at| {
-        format!("{} flow_id={flow} attempt={attempt}", text_line(at, &event))
+        use crate::network_connection::Mode;
+        let mut line = format!("{} flow_id={flow} attempt={attempt}", text_line(at, &event));
+        if let Some((mode, route)) = route {
+            let mode = match mode {
+                Mode::Auto => "auto",
+                Mode::SystemProxy => "system_proxy",
+                Mode::Direct => "direct",
+            };
+            line.push_str(&format!(" mode={mode} route={route}"));
+        }
+        if let Some(reason) = reason {
+            line.push_str(&format!(" reason={reason}"));
+        }
+        line
     })
 }
 

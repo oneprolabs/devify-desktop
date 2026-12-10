@@ -68,6 +68,9 @@ zip = { version = "2", default-features = false, features = ["deflate", "time"] 
 tauri-plugin-updater = "2.14.1"
 tauri-plugin-process = "2.4.0"
 
+[dev-dependencies]
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
