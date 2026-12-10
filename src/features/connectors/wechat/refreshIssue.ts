@@ -1,3 +1,5 @@
+import type { WechatRecoveryReason } from './nativeTypes';
+
 export type RefreshOutcome = { rel: string; status: string; error?: string | null };
 
 export type ClassifiedRefresh = {
@@ -21,18 +23,41 @@ export function databaseKind(rel: string): string {
   return '数据库';
 }
 
-export function classifyWechatRefresh(outcomes: RefreshOutcome[], backupNeedsKeys = false): ClassifiedRefresh | null {
-  const content = outcomes.filter(outcome => isChatContent(outcome.rel));
-  const failures = content.filter(outcome => !isReadable(outcome));
-  if (backupNeedsKeys || failures.some(outcome => outcome.status === 'no-key' || outcome.error === '保存的密钥格式无效。')) {
-    return {
-      wal: false,
-      needsKeys: true,
+export function wechatRecoveryGuidance(reason?: WechatRecoveryReason | null) {
+  switch (reason) {
+    case 'authorization': return {
       title: '微信密钥需要更新',
-      message: '重新获取或导入当前微信账号的密钥，才能读取新消息。',
+      message: '当前密钥无法读取所需的微信数据，请重新获取或导入密钥。',
+      needsKeys: true,
+    };
+    case 'permission': return {
+      title: '微信数据读取受限',
+      message: '无法访问微信数据，请检查读取权限。',
+    };
+    case 'persistent_auth': return {
+      title: '微信数据未通过校验',
+      message: '微信数据库未通过校验，暂未确认是否需要更新密钥。',
+    };
+    case 'concurrent': return {
+      title: '微信数据暂时无法读取',
+      message: '微信备份状态正在变化。',
+    };
+    default: return {
+      title: '微信数据暂时无法读取',
+      message: '微信数据文件暂不可读，请稍后重新检查。',
     };
   }
-  if (!failures.length && content.length) return null;
+}
+
+export function classifyWechatRefresh(outcomes: RefreshOutcome[], reason?: WechatRecoveryReason): ClassifiedRefresh | null {
+  const content = outcomes.filter(outcome => isChatContent(outcome.rel));
+  const failures = content.filter(outcome => !isReadable(outcome));
+  if (reason === 'authorization' || reason === 'permission' || reason === 'persistent_auth') {
+    return { ...wechatRecoveryGuidance(reason), wal: false };
+  }
+  if (!failures.length && content.length) {
+    return reason ? { ...wechatRecoveryGuidance(reason), wal: false } : null;
+  }
   const failure = failures[0];
   const wal = Boolean(failure?.error?.includes('WAL'));
   return {
@@ -42,7 +67,7 @@ export function classifyWechatRefresh(outcomes: RefreshOutcome[], backupNeedsKey
       : content.some(isReadable) ? '部分微信聊天记录未能刷新' : '微信聊天记录未能刷新',
     message: wal
       ? '最新记录暂时读不到，已保留上一份记录。'
-      : '请确认微信已打开并登录，再重试刷新。',
+      : reason ? wechatRecoveryGuidance(reason).message : '请确认微信已打开并登录，再重试刷新。',
     kind: failure ? databaseKind(failure.rel) : undefined,
     error: failure?.error || undefined,
   };

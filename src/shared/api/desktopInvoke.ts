@@ -79,6 +79,9 @@ function commandOutcome(command: string, result: unknown): [Outcome, Reason?] {
     if (command === 'wechat_sync' && 'backup_read_error' in result && result.backup_read_error) {
       return ['skipped', 'backup_blocked'];
     }
+    if (command === 'wechat_sync' && 'chat_read_error' in result && result.chat_read_error) {
+      return ['failure', 'verification_failed'];
+    }
     if (command === 'whatsapp_status' && 'error' in result && result.error) {
       return ['failure', 'connector_unavailable'];
     }

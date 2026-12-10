@@ -5,19 +5,20 @@ import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { useTaskRuntime, refreshTaskRuntime, type RuntimeJob, type RuntimeSource } from './taskRuntime';
 import { WizardActionButton } from '../../shared/ui/WizardActionButton';
 import { BackupRuntimeSwitch } from '../backup/BackupRuntimeSwitch';
+import { wechatRecoveryGuidance } from '../connectors/wechat/refreshIssue';
 
 const emptyBackup = (job: { kind?: string; status: string; message: string }) =>
   job.kind !== 'summary' && job.status === 'completed'
   && (job.message === '本批未新增消息' || /^服务端解析完成，共 0 条消息$/.test(job.message));
 const labels: Record<string, string> = { queued: '等待备份', running: '正在准备', uploading: '正在上传', processing: '服务端处理中', completed: '已完成', failed: '等待重试', cancelled: '已取消' };
-function recoveryCopy(source: RuntimeSource): string {
+function recoveryCopy(source: RuntimeSource, paused: boolean): string {
   switch (source.recovery_phase) {
     case 'submitted': return t('已提交恢复检查，即将重新读取微信数据库。');
     case 'checking': return t('正在检查微信数据库并尝试恢复。');
-    case 'failed': return t('恢复检查未通过，完整备份仍暂停。');
-    case 'recovered': return t('数据库已恢复。');
-    case 'backup_succeeded': return t('完整备份已继续，文字、图片和附件已纳入本次备份。');
-    default: return source.backup_needs_keys ? t('微信备份已暂停，请更新密钥。') : '';
+    case 'failed': return `${t('微信备份已暂停。')} ${t(wechatRecoveryGuidance(source.recovery_reason).message)}`;
+    case 'recovered': return paused ? t('微信数据库已恢复，自动备份仍处于暂停。') : t('微信数据库已恢复，等待续传。');
+    case 'backup_succeeded': return t('微信备份已恢复，服务端已解析本次续传的消息。');
+    default: return '';
   }
 }
 
@@ -121,14 +122,19 @@ export function Tasks({ onContinueSetup, onRecoverWechatKeys }: { onNewUpload: (
     </header>
     {runtime.pending_config > 0 && <p role="status">{t('设置已保存在本地，正在等待同步。同步完成后自动继续备份。')}</p>}
     {[...new Set((runtime.sources ?? []).filter(source => !source.setup_complete).map(source => source.platform))].map(platform => <div key={platform} className="task-setup-notice" role="status"><p>{tf('{0} 配置未完成，备份已暂停。', platform === 'whatsapp' ? 'WhatsApp' : t('微信'))}</p>{onContinueSetup && <button type="button" className="wxv-btn" onClick={() => onContinueSetup(platform)}>{t('继续配置')}</button>}</div>)}
-    {runtime.sources?.filter(source => source.setup_complete && source.backup_enabled && (source.backup_needs_keys || (source.recovery_phase && source.recovery_phase !== 'idle'))).map(source => {
-      const waiting = source.recovery_phase === 'checking' || source.recovery_phase === 'submitted';
-      const failed = source.backup_needs_keys || source.recovery_phase === 'failed';
+    {runtime.sources?.filter(source => source.setup_complete && source.backup_enabled && source.recovery_phase && source.recovery_phase !== 'idle').map(source => {
+      const failed = source.recovery_phase === 'failed';
       return (
       <div key={source.account_id} className="task-setup-notice">
-        <p role={failed ? 'alert' : 'status'}>{recoveryCopy(source)}</p>
-        {failed && <button type="button" className="wxv-btn" disabled={waiting} onClick={() => { void invoke('wechat_backup_retry', { accountId: source.account_id }).then(() => refreshTaskRuntime()).catch(reason => setError(errorText(reason))); }}>{t('立即重试')}</button>}
-        {source.backup_needs_keys && <button type="button" className="wxv-btn" onClick={() => onRecoverWechatKeys(source.account_id)}>{t('更新微信密钥')}</button>}
+        <p role={failed ? 'alert' : 'status'}>{recoveryCopy(source, runtime.paused)}</p>
+        {failed && <WizardActionButton className="wxv-btn" onAction={async () => {
+          setError('');
+          try {
+            await invoke('wechat_backup_retry', { accountId: source.account_id });
+            await refreshTaskRuntime();
+          } catch (reason) { setError(errorText(reason)); }
+        }}>{t('重新检查')}</WizardActionButton>}
+        {failed && source.recovery_reason === 'authorization' && <button type="button" className="wxv-btn" onClick={() => onRecoverWechatKeys(source.account_id)}>{t('更新微信密钥')}</button>}
       </div>
       );
     })}

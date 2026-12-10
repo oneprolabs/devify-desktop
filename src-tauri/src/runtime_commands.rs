@@ -242,7 +242,8 @@ pub(super) fn task_runtime_status(app: AppHandle) -> Result<serde_json::Value, S
                     .is_some_and(|old| config_runtime::same_principal(old, o))
             })
         })
-        .filter(|(account, source)| !task_runtime::wechat_backup_needs_keys(account, source))
+        .filter(|(account, source)| task_runtime::recovery_reason(account, source).is_none()
+            || !source.completed || source.draft || source.backup_enabled == Some(false))
         .filter_map(|(account, source)| {
             let error = source.last_error.as_deref()?;
             // Upgrade old user-facing key errors to a neutral status until a fresh read confirms them.
@@ -310,6 +311,7 @@ fn source_snapshots(s: &settings::AppSettings, owners: &HashMap<String, settings
         "setup_complete": source.completed && !source.draft,
         "backup_enabled": source.backup_enabled != Some(false),
         "backup_needs_keys": task_runtime::wechat_backup_needs_keys(account, source),
+        "recovery_reason": task_runtime::recovery_reason(account, source),
         "recovery_phase": task_runtime::recovery_phase(account, source),
         "wizard_step": if source.completed && !source.draft { None } else { Some(resume_step(source)) },
     })).collect()

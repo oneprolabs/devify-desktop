@@ -1,5 +1,6 @@
 import * as nativeErrors from '../src/shared/i18n/errorText.ts';
 import * as locale from '../src/shared/i18n/locale.tsx';
+import * as wechatRecovery from '../src/features/connectors/wechat/refreshIssue.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import ts from 'typescript';
@@ -16,7 +17,7 @@ let finishCloud;
 let finishNames;
 const calls=[];
 const nameCalls=[];
-const invoke=async (command,args)=>{calls.push(command);if(command==='chat_sessions'){nameCalls.push(args);return new Promise(resolve=>{finishNames=resolve;});}if(command==='app_settings_get')return {devify:{active_space_id:'space'}};if(command==='devify_upload_list')return new Promise(resolve=>{finishCloud=resolve;});throw Error(command);};
+const invoke=async (command,args)=>{calls.push(command);if(command==='chat_sessions'){nameCalls.push(args);return new Promise(resolve=>{finishNames=resolve;});}if(command==='app_settings_get')return {devify:{active_space_id:'space'}};if(command==='devify_upload_list')return new Promise(resolve=>{finishCloud=resolve;});if(command==='wechat_backup_retry'){assert.deepEqual(args,{accountId:'wechat'});return;}throw Error(command);};
 const output=ts.transpileModule(fs.readFileSync(new URL('../src/features/tasks/Tasks.tsx',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2020}}).outputText;
 const module={exports:{}};
 new Function('require','module','exports',output)(id=>{
@@ -28,10 +29,12 @@ new Function('require','module','exports',output)(id=>{
  if(id==='./taskRuntime')return {useTaskRuntime:()=>runtime,refreshTaskRuntime:async()=>{}};
  if(id==='../../shared/ui/WizardActionButton')return {WizardActionButton:()=>null};
  if(id==='../backup/BackupRuntimeSwitch')return {BackupRuntimeSwitch:()=>null};
+ if(id==='../connectors/wechat/refreshIssue')return wechatRecovery;
  throw Error(id);
 },module,module.exports);
 instance={hooks:[]};
-function render(){instance.index=0;instance.effects=[];const tree=module.exports.Tasks({onNewUpload(){}});instance.effects.forEach(fn=>fn());return tree;}
+let updatedAccount;
+function render(){instance.index=0;instance.effects=[];const tree=module.exports.Tasks({onNewUpload(){},onRecoverWechatKeys(id){updatedAccount=id;}});instance.effects.forEach(fn=>fn());return tree;}
 function all(node){return Array.isArray(node)?node.flatMap(all):node&&typeof node==='object'?[node,...all(node.props?.children)]:[];}
 function text(node){return Array.isArray(node)?node.map(text).join(''):node&&typeof node==='object'?text(node.props?.children):String(node??'');}
 const flush=async()=>{for(let i=0;i<8;i++)await Promise.resolve();};
@@ -72,4 +75,20 @@ const rows = all(render()).filter(node => node.type === 'article').map(text);
 assert.equal(rows.length, 4, 'only empty batches for the same account and day collapse');
 assert.equal(rows.filter(row => row.includes('当天 2 次')).length, 1);
 assert.ok(rows.some(row => row.includes('服务端解析完成，共 3 条消息')));
-console.log('Task page uses bounded local names, skips progress rescans and rejects old-identity names/history');
+const source = {account_id:'wechat',platform:'wechat',setup_complete:true,backup_enabled:true,backup_needs_keys:true,recovery_phase:'failed'};
+runtime = {...runtime, paused:true, sources:[{...source, recovery_reason:'permission'}]};
+tree = render();
+assert.match(text(tree), /检查读取权限/);
+assert.ok(!all(tree).some(node => node.props?.children === '更新微信密钥'));
+await all(tree).find(node => node.props?.children === '重新检查').props.onAction();
+assert.equal(calls.at(-1), 'wechat_backup_retry');
+runtime = {...runtime, sources:[{...source, recovery_reason:'authorization'}]};
+all(render()).find(node => node.props?.children === '更新微信密钥').props.onClick();
+assert.equal(updatedAccount, 'wechat');
+runtime = {...runtime, sources:[{...source, recovery_phase:'recovered'}]};
+assert.match(text(render()), /数据库已恢复，自动备份仍处于暂停/);
+runtime = {...runtime, sources:[{...source, recovery_phase:'backup_succeeded'}]};
+tree = render();
+assert.match(text(tree), /服务端已解析本次续传的消息/);
+assert.doesNotMatch(text(tree), /图片和附件已纳入/);
+console.log('Task page preserves identity and distinguishes WeChat recovery, permission, key update and confirmed upload');
