@@ -148,6 +148,61 @@ fn identity_changes_invalidate_pending_auth_even_after_aba() {
 }
 
 #[test]
+fn matching_browser_callback_without_a_code_is_diagnosed_without_consuming_the_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let browser_flow_id = diagnostics::flow::id();
+    let state = DevifyAuthState {
+        pending: Mutex::new(Some(PendingDevifyAuth {
+            state: "fixture-state".into(),
+            verifier: "fixture-verifier".into(),
+            base_url: "https://example.invalid".into(),
+            generation: 0,
+            config: DevifyAuthConfig {
+                client_id: "fixture-client".into(),
+                browser_authorize_path: "/authorize".into(),
+                token_path: "/token".into(),
+                redirect_uri: "http://127.0.0.1:47832/auth/callback".into(),
+            },
+            browser_flow_id: browser_flow_id.clone(),
+        })),
+        ..Default::default()
+    };
+    let callback = "http://127.0.0.1:47832/auth/callback";
+    for query in ["state=fixture-state&error=fixture-private-error", "state=fixture-state&code="] {
+        let result = take_browser_callback(dir.path(), &state, &format!("{callback}?{query}"));
+        assert_eq!(
+            result.err().as_deref(),
+            Some("浏览器未返回完整的登录结果。请重新发起浏览器登录。")
+        );
+        assert!(state.pending.lock().unwrap().is_some());
+    }
+    let stale = take_browser_callback(dir.path(), &state, &format!("{callback}?state=stale&code=fixture-code"));
+    assert_eq!(
+        stale.err().as_deref(),
+        Some("无法确认这次浏览器登录，请重新发起登录。")
+    );
+    assert!(state.pending.lock().unwrap().is_some());
+
+    let snapshot = diagnostics::snapshot(dir.path(), 0);
+    let lines = snapshot["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 2);
+    for line in lines.iter().filter_map(|line| line.as_str()) {
+        assert!(line.contains("flow.auth_callback.failure"));
+        assert!(line.contains(&format!("flow_id={browser_flow_id} reason=missing_code")));
+        for secret in ["fixture-state", "fixture-private-error", "fixture-code", "fixture-verifier", callback] {
+            assert!(!line.contains(secret));
+        }
+    }
+
+    let (pending, code) = take_browser_callback(
+        dir.path(), &state, &format!("{callback}?state=fixture-state&code=fixture-code"),
+    ).unwrap();
+    assert_eq!(code, "fixture-code");
+    assert_eq!(pending.browser_flow_id, browser_flow_id);
+    assert!(state.pending.lock().unwrap().is_none());
+}
+
+#[test]
 fn daily_stale_topic_warns_without_overwriting_old_topic() {
     let dir = tempfile::tempdir().unwrap();
     let base = "https://example.invalid";
@@ -489,7 +544,7 @@ fn desktop_login_config_reports_html_as_service_configuration_error() {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
-    let settings = settings_for(dir.path(), &base);
+    std::fs::write(dir.path().join("network-connection.json"), r#""direct""#).unwrap();
     let server = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         let mut request = [0u8; 4096];
@@ -500,10 +555,18 @@ fn desktop_login_config_reports_html_as_service_configuration_error() {
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
     });
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let error = match runtime.block_on(devify_auth_config(dir.path(), &settings.devify)) {
+    let browser_flow_id = diagnostics::flow::id();
+    let error = match runtime.block_on(devify_auth_config(dir.path(), &base, &browser_flow_id)) {
         Ok(_) => panic!("HTML cannot be a login configuration"),
         Err(error) => error,
     };
     assert!(error.contains("服务端登录配置响应无效"));
+    let snapshot = diagnostics::snapshot(dir.path(), 0);
+    let lines = snapshot["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[2].as_str().unwrap().contains("status=200"));
+    assert!(lines[3].as_str().unwrap().contains("flow.auth_config.failure"));
+    assert!(lines[3].as_str().unwrap().contains("reason=invalid_response"));
+    assert!(lines.iter().all(|line| line.as_str().unwrap().contains(&browser_flow_id)));
     server.join().unwrap();
 }

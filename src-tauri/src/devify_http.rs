@@ -1,7 +1,9 @@
 //! Correlate Devify requests using content-free local diagnostics, and retry the
 //! failures that are safe to repeat.
-use crate::diagnostics::{self, Code, EventInput, Module, Operation};
+use crate::diagnostics::{self, BrowserAuthAttempt, Code, EventInput, Module, Operation};
 use crate::http_client::{self, DevifyRequest, PreparedRequest, REQUEST_TIMEOUT};
+#[cfg(test)]
+use crate::http_client::ProxyUse;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -64,6 +66,9 @@ pub struct RetryPolicy {
     idempotent: bool,
     /// Upper bound for one attempt, so `attempts` cannot stretch the deadline.
     attempt_timeout: Duration,
+    budget: Duration,
+    /// Browser config reads can switch routes even after the request was sent.
+    proxy_fallback_on_timeout: bool,
 }
 
 impl RetryPolicy {
@@ -72,6 +77,8 @@ impl RetryPolicy {
         attempts: 3,
         idempotent: true,
         attempt_timeout: REQUEST_TIMEOUT,
+        budget: RETRY_BUDGET,
+        proxy_fallback_on_timeout: false,
     };
 
     /// Writes: retry only when the connection could not be established at all.
@@ -79,6 +86,17 @@ impl RetryPolicy {
         attempts: 2,
         idempotent: false,
         attempt_timeout: REQUEST_TIMEOUT,
+        budget: RETRY_BUDGET,
+        proxy_fallback_on_timeout: false,
+    };
+
+    /// Leave time for a second connection before giving the login dialog back.
+    pub(crate) const BROWSER_CONFIG: Self = Self {
+        attempts: 2,
+        attempt_timeout: Duration::from_secs(12),
+        budget: Duration::from_secs(25),
+        proxy_fallback_on_timeout: true,
+        ..Self::READ
     };
 
     pub fn for_method(method: &reqwest::Method) -> Self {
@@ -142,6 +160,7 @@ async fn traced_send(
     hint: Option<diagnostics::RequestInfo>,
     flow_id: &RequestId,
     attempt: u32,
+    browser_auth: Option<BrowserAuthAttempt<'_>>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let id = new_request_id();
     let started = std::time::Instant::now();
@@ -157,7 +176,7 @@ async fn traced_send(
         http_status: None,
         request,
     };
-    let _ = diagnostics::record_http(root, event.clone(), flow_id, attempt);
+    let _ = diagnostics::record_http(root, event.clone(), flow_id, attempt, browser_auth);
     let result = builder.header("X-Request-ID", id.0.as_str()).send().await;
     let mut completed = event;
     completed.duration_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
@@ -178,7 +197,9 @@ async fn traced_send(
         }
         Err(error) => {
             completed.operation = Operation::Failure;
-            completed.code = Some(if error.is_timeout() {
+            completed.code = Some(if error.is_connect() && error.is_timeout() {
+                Code::NetworkConnectTimeout
+            } else if error.is_timeout() {
                 Code::NetworkTimeout
             } else if error.is_connect() {
                 Code::NetworkConnect
@@ -187,14 +208,30 @@ async fn traced_send(
             });
         }
     }
-    let _ = diagnostics::record_http(root, completed, flow_id, attempt);
+    let _ = diagnostics::record_http(root, completed, flow_id, attempt, browser_auth);
     result
 }
 
 impl DevifyRequest {
     /// Send a request that previously did not emit diagnostic events.
     pub(crate) async fn send(self, root: &Path) -> Result<reqwest::Response, reqwest::Error> {
-        send_attempts(self.prepare(root)?, root, None, None).await
+        send_attempts(self.prepare(root)?, root, None, None, None).await
+    }
+
+    pub(crate) async fn send_browser_auth(
+        self,
+        root: &Path,
+        policy: RetryPolicy,
+        browser_flow_id: &str,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        send_attempts(
+            self.prepare(root)?,
+            root,
+            Some((Module::Auth, None)),
+            Some(policy),
+            Some(browser_flow_id),
+        )
+        .await
     }
 }
 
@@ -204,7 +241,7 @@ impl RequestTrace for DevifyRequest {
         root: &Path,
         module: Module,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        send_attempts(self.prepare(root)?, root, Some((module, None)), None).await
+        send_attempts(self.prepare(root)?, root, Some((module, None)), None, None).await
     }
 
     async fn send_traced_hinted(
@@ -213,7 +250,7 @@ impl RequestTrace for DevifyRequest {
         module: Module,
         hint: diagnostics::RequestInfo,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        send_attempts(self.prepare(root)?, root, Some((module, Some(hint))), None).await
+        send_attempts(self.prepare(root)?, root, Some((module, Some(hint))), None, None).await
     }
 
     async fn send_traced_retrying(
@@ -227,6 +264,7 @@ impl RequestTrace for DevifyRequest {
             root,
             Some((module, None)),
             Some(policy),
+            None,
         )
         .await
     }
@@ -237,15 +275,20 @@ async fn send_attempts(
     root: &Path,
     trace: Option<(Module, Option<diagnostics::RequestInfo>)>,
     policy: Option<RetryPolicy>,
+    browser_flow_id: Option<&str>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let started = Instant::now();
     let PreparedRequest {
         first: mut pending,
+        first_proxy: mut proxy,
         mut fallback,
+        mode,
+        system_first,
     } = prepared;
     let attempts = policy.map_or(1 + u32::from(fallback.is_some()), |policy| {
         policy.attempts.max(1)
     });
+    let budget = policy.map_or(RETRY_BUDGET, |policy| policy.budget);
     let mut using_fallback = false;
     let flow_id = new_request_id();
 
@@ -255,11 +298,23 @@ async fn send_attempts(
             .filter(|_| attempt < attempts)
             .and_then(|_| pending.try_clone());
         if let Some(policy) = policy {
-            let remaining = RETRY_BUDGET.saturating_sub(started.elapsed());
+            let remaining = budget.saturating_sub(started.elapsed());
             pending = pending.timeout(remaining.min(policy.attempt_timeout));
         }
         let (module, hint) = trace.clone().unwrap_or((Module::Api, None));
-        let result = traced_send(pending, root, module, hint, &flow_id, attempt).await;
+        let browser_auth = browser_flow_id.map(|id| BrowserAuthAttempt {
+            id,
+            mode,
+            proxy,
+            route: if using_fallback {
+                "fallback_system"
+            } else if system_first {
+                "system"
+            } else {
+                "direct"
+            },
+        });
+        let result = traced_send(pending, root, module, hint, &flow_id, attempt, browser_auth).await;
         if using_fallback
             && result.as_ref().is_ok_and(|response| {
                 response.status().is_success()
@@ -272,16 +327,20 @@ async fn send_attempts(
             return result;
         }
         let delay = retry_delay(attempt);
-        if RETRY_BUDGET.saturating_sub(started.elapsed()) <= delay + RETRY_MIN_WINDOW {
+        if budget.saturating_sub(started.elapsed()) <= delay + RETRY_MIN_WINDOW {
             return result;
         }
-        if let Some((builder, _)) = fallback.take_if(|(_, original)| {
-            result
-                .as_ref()
-                .is_err_and(|error| error.is_connect() && error.url() == Some(original))
+        if let Some((builder, _, fallback_proxy)) = fallback.take_if(|(_, original, _)| {
+            result.as_ref().is_err_and(|error| {
+                error.url() == Some(original)
+                    && (error.is_connect()
+                        || (error.is_timeout()
+                            && policy.is_some_and(|policy| policy.proxy_fallback_on_timeout)))
+            })
         }) {
             using_fallback = true;
             pending = builder;
+            proxy = fallback_proxy;
             continue;
         }
         let retryable = policy.is_some_and(|policy| match &result {
@@ -305,7 +364,7 @@ impl RequestTrace for reqwest::RequestBuilder {
         root: &Path,
         module: Module,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        traced_send(self, root, module, None, &new_request_id(), 1).await
+        traced_send(self, root, module, None, &new_request_id(), 1, None).await
     }
 
     async fn send_traced_hinted(
@@ -314,7 +373,7 @@ impl RequestTrace for reqwest::RequestBuilder {
         module: Module,
         hint: diagnostics::RequestInfo,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        traced_send(self, root, module, Some(hint), &new_request_id(), 1).await
+        traced_send(self, root, module, Some(hint), &new_request_id(), 1, None).await
     }
 
     async fn send_traced_retrying(
@@ -325,16 +384,21 @@ impl RequestTrace for reqwest::RequestBuilder {
     ) -> Result<reqwest::Response, reqwest::Error> {
         let prepared = PreparedRequest {
             first: self,
+            first_proxy: ProxyUse::Unknown,
             fallback: None,
+            mode: crate::network_connection::Mode::default(),
+            system_first: false,
         };
-        send_attempts(prepared, root, Some((module, None)), Some(policy)).await
+        send_attempts(prepared, root, Some((module, None)), Some(policy), None).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network_connection::Mode;
     use std::io::{Read, Write};
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn request_ids_correlate_retries_and_http_failures_without_content() {
@@ -541,7 +605,10 @@ mod tests {
             .request(method, url.clone());
         PreparedRequest {
             first,
-            fallback: Some((fallback, url)),
+            first_proxy: ProxyUse::None,
+            fallback: Some((fallback, url, ProxyUse::Http)),
+            mode: Mode::Auto,
+            system_first: false,
         }
     }
 
@@ -556,13 +623,15 @@ mod tests {
             request_with_proxy_fallback(reqwest::Method::GET, url, proxy.local_addr().unwrap());
         let server = serve(proxy, vec![200]);
         let root = tempfile::tempdir().unwrap();
+        let browser_flow = diagnostics::flow::id();
 
         let response = runtime()
             .block_on(send_attempts(
                 request,
                 root.path(),
                 Some((Module::Auth, None)),
-                Some(RetryPolicy::READ),
+                Some(RetryPolicy::BROWSER_CONFIG),
+                Some(&browser_flow),
             ))
             .unwrap();
 
@@ -572,11 +641,89 @@ mod tests {
         let lines = logs["lines"].as_array().unwrap();
         assert_eq!(lines.len(), 4);
         assert!(lines[1].as_str().unwrap().contains("code=NETWORK_CONNECT"));
+        assert!(lines[1].as_str().unwrap().contains("mode=auto route=direct proxy=none"));
+        assert!(lines[3].as_str().unwrap().contains("mode=auto route=fallback_system proxy=http"));
+        for line in lines {
+            assert!(line.as_str().unwrap().contains(&format!("browser_flow_id={browser_flow}")));
+        }
         assert_ne!(
             request_id_of(lines[0].as_str().unwrap()),
             request_id_of(lines[2].as_str().unwrap())
         );
         http_client::forget_proxy_route(root.path());
+    }
+
+    #[test]
+    fn browser_config_auto_falls_back_after_direct_response_timeout() {
+        runtime().block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+            let direct = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = reqwest::Url::parse(&format!(
+                "http://{}/api/v1/auth/desktop/config",
+                direct.local_addr().unwrap()
+            ))
+            .unwrap();
+            let request =
+                request_with_proxy_fallback(reqwest::Method::GET, url, proxy.local_addr().unwrap());
+            let direct_server = tokio::spawn(async move {
+                let (mut stream, _) = direct.accept().await.unwrap();
+                let mut method = [0; 4];
+                stream.read_exact(&mut method).await.unwrap();
+                assert_eq!(&method, b"GET ");
+                std::future::pending::<()>().await;
+            });
+            let proxy_server = tokio::spawn(async move {
+                let (stream, _) = proxy.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET http://"));
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+
+            let root = tempfile::tempdir().unwrap();
+            let browser_flow = diagnostics::flow::id();
+            let result = send_attempts(
+                request,
+                root.path(),
+                Some((Module::Auth, None)),
+                Some(RetryPolicy {
+                    attempt_timeout: Duration::from_millis(400),
+                    ..RetryPolicy::BROWSER_CONFIG
+                }),
+                Some(&browser_flow),
+            )
+            .await;
+            direct_server.abort();
+            let status = result
+                .expect("proxy should answer after direct timeout")
+                .status();
+            assert_eq!(status, reqwest::StatusCode::OK);
+            proxy_server.await.unwrap();
+            http_client::forget_proxy_route(root.path());
+
+            let logs = diagnostics::snapshot(root.path(), 0);
+            let lines = logs["lines"].as_array().unwrap();
+            assert_eq!(lines.len(), 4);
+            assert!(lines[1].as_str().unwrap().contains("code=NETWORK_TIMEOUT"));
+            assert!(lines[3]
+                .as_str()
+                .unwrap()
+                .contains("route=fallback_system proxy=http"));
+        });
     }
 
     #[test]
@@ -597,6 +744,7 @@ mod tests {
                 root.path(),
                 Some((Module::Auth, None)),
                 Some(RetryPolicy::WRITE),
+                None,
             ))
             .unwrap();
         assert_eq!(result.status(), reqwest::StatusCode::BAD_GATEWAY);
@@ -607,29 +755,135 @@ mod tests {
             let url =
                 reqwest::Url::parse(&format!("http://{}/write", listener.local_addr().unwrap()))
                     .unwrap();
-            let mut request = request_with_proxy_fallback(
+            let request = request_with_proxy_fallback(
                 reqwest::Method::POST,
                 url,
                 proxy.local_addr().unwrap(),
             );
-            request.first = request.first.timeout(Duration::from_millis(400));
             let server = tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = [0; 1024];
                 assert!(stream.read(&mut bytes).await.unwrap() > 0);
                 // The server received the request but never replies.
                 std::future::pending::<()>().await;
             });
-            let error = send_attempts(request, root.path(), None, None)
-                .await
-                .unwrap_err();
+            let browser_flow = diagnostics::flow::id();
+            let error = send_attempts(
+                request,
+                root.path(),
+                Some((Module::Auth, None)),
+                Some(RetryPolicy {
+                    attempt_timeout: Duration::from_millis(400),
+                    ..RetryPolicy::WRITE
+                }),
+                Some(&browser_flow),
+            )
+            .await
+            .unwrap_err();
             assert!(error.is_timeout() && !error.is_connect());
             server.abort();
+            let logs = diagnostics::snapshot(root.path(), 0);
+            let browser_lines: Vec<_> = logs["lines"].as_array().unwrap().iter()
+                .filter_map(|line| line.as_str())
+                .filter(|line| line.contains(&format!("browser_flow_id={browser_flow}")))
+                .collect();
+            assert_eq!(browser_lines.len(), 2, "a sent POST is never replayed after a timeout");
+            assert!(browser_lines[1].contains("code=NETWORK_TIMEOUT"));
         });
         assert!(
             matches!(proxy.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
         );
+    }
+
+    #[test]
+    fn browser_config_distinguishes_a_stalled_proxy_tunnel_from_a_stalled_response() {
+        let root = tempfile::tempdir().unwrap();
+        let browser_flow = diagnostics::flow::id();
+        let config_path = "/api/v1/auth/desktop/config";
+        assert_eq!(RetryPolicy::BROWSER_CONFIG.budget, Duration::from_secs(25));
+        runtime().block_on(async {
+            for tunnel in [true, false] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let (builder, url, expected) = if tunnel {
+                    let proxy = reqwest::Proxy::https(format!("http://proxy-user:proxy-secret@{address}")).unwrap();
+                    (
+                        reqwest::Client::builder().proxy(proxy),
+                        format!("https://example.invalid{config_path}?code=private-query"),
+                        "CONNECT example.invalid:443",
+                    )
+                } else {
+                    (
+                        reqwest::Client::builder().no_proxy(),
+                        format!("http://{address}{config_path}?code=private-query"),
+                        "GET /api/v1/auth/desktop/config",
+                    )
+                };
+                let (received, mut mock_saw_request) = tokio::sync::oneshot::channel();
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut bytes = vec![0; expected.len()];
+                    stream.read_exact(&mut bytes).await.unwrap();
+                    assert_eq!(bytes, expected.as_bytes());
+                    received.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                });
+                let prepared = PreparedRequest {
+                    first: builder.connect_timeout(Duration::from_millis(150)).build().unwrap().get(url),
+                    first_proxy: if tunnel { ProxyUse::Http } else { ProxyUse::None },
+                    fallback: None,
+                    mode: if tunnel { Mode::SystemProxy } else { Mode::Direct },
+                    system_first: tunnel,
+                };
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    send_attempts(
+                        prepared,
+                        root.path(),
+                        Some((Module::Auth, None)),
+                        Some(RetryPolicy { budget: Duration::from_millis(500), ..RetryPolicy::BROWSER_CONFIG }),
+                        Some(&browser_flow),
+                    ),
+                ).await;
+                mock_saw_request.try_recv().expect("the mock received the request");
+                server.abort();
+                assert!(server.await.unwrap_err().is_cancelled(), "the mock never responded");
+                let error = result.expect("the request must respect its retry budget").unwrap_err();
+                assert!(error.is_timeout());
+                assert_eq!(error.is_connect(), tunnel);
+                assert_eq!(
+                    crate::saved_sign_in_request_error(&error),
+                    if tunnel {
+                        "验证登录状态时连接超时，请重试。"
+                    } else {
+                        "验证登录状态时未及时收到服务响应，请重试。"
+                    }
+                );
+                assert_eq!(
+                    crate::browser_sign_in_exchange_error(&error),
+                    if tunnel {
+                        "连接登录服务超时，未能完成登录。请重新发起浏览器登录。"
+                    } else {
+                        "未及时收到登录服务的响应。请重新发起浏览器登录。"
+                    }
+                );
+            }
+        });
+        let snapshot = diagnostics::snapshot(root.path(), 0);
+        let lines = snapshot["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 4);
+        let connect = lines[1].as_str().unwrap();
+        let response = lines[3].as_str().unwrap();
+        assert!(connect.contains("code=NETWORK_CONNECT_TIMEOUT"));
+        assert!(connect.contains("mode=system_proxy route=system proxy=http"));
+        assert!(response.contains("code=NETWORK_TIMEOUT"));
+        assert!(response.contains("mode=direct route=direct proxy=none"));
+        for line in lines {
+            assert!(line.as_str().unwrap().contains(config_path));
+        }
+        let text = snapshot.to_string();
+        assert!(!text.contains("private-query"));
+        assert!(!text.contains("proxy-secret"));
     }
 
     #[test]

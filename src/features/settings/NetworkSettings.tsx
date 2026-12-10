@@ -19,7 +19,7 @@ const MODES = {
   direct: {
     icon: Icons.networkDirect,
     label: '直接连接',
-    hint: '客户端连接服务时绕过系统代理。',
+    hint: '客户端不使用系统代理，但仍可能受 TUN 或 VPN 影响。',
   },
 } as const;
 

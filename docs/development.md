@@ -128,4 +128,6 @@ its partition list; recreate it with the import + `set-key-partition-list` steps
 
 每条 HTTP 请求有自己的 `request_id`，同次自动重试共享 `flow_id` 并记录尝试次数。客户端会保留近期事件和一份轮换副本，导出受 400 KiB 和 1000 行上限约束。微信检查和近期故障优先进入反馈。高频健康检查保留状态变化和累计观测次数。服务端返回的请求关联 ID 可用于继续排查，具体服务端处理过程由服务端日志提供。
 
+浏览器登录的配置、端口绑定、打开浏览器、回调和换票共享登录编号（HTTP 行用 `browser_flow_id` 关联）。匹配当前登录的回调缺少授权码时记录 `reason=missing_code`，不消耗此次待处理授权。`NETWORK_CONNECT_TIMEOUT` 表示建连阶段超时，其他 `NETWORK_TIMEOUT` 不等同于服务端处理慢。`route` 是客户端选中的线路；`proxy=http` / `https` 表示本次连接选中了相应的应用层代理，`none` 表示未使用应用层代理，`unknown` 表示没有观测到匹配结果。这些字段不证明代理已收到请求，也不表示绕过了 TUN/VPN。登录流程单独限量保留，从登录入口手动附带日志时默认取最近 24 小时。
+
 只记录固定的阶段、故障类别、计数、耗时、必要状态和关联标识。HTTP 路径的可变片段会被替换，请求体和 URL 查询参数不会导出。反馈预览与提交使用同一份快照。

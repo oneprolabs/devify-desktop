@@ -126,14 +126,42 @@ export async function runLoginUiE2E(task, base = 'http://localhost:1420', pageLa
   await page.evaluate(() => {
     window.__E2E__.authStartError = '读取服务端登录配置失败：服务端暂不可用，请稍后重试。';
   });
+  const beforeConfigFailure = await page.evaluate(() => window.__E2E__.externalUrls.length);
   await click('通过浏览器登录');
   await page.waitForSelector('.auth-connection-recovery select:not(:disabled)');
   assert.ok(await page.evaluate(() =>
     window.__loginDialog === document.querySelector('.auth-login-modal') &&
     !document.querySelector('.auth-connection-form, .auth-connection-link') &&
-    document.querySelector('.auth-connection-recovery').textContent.includes('如果本机开启了代理')
+    document.querySelector('.auth-connection-recovery').textContent.includes('浏览器尚未打开') &&
+    document.querySelector('.auth-connection-advice').textContent.includes('不会绕过 TUN 或 VPN')
   ), 'a connection timeout reveals a single inline recovery control');
+  assert.equal(await page.evaluate(() => window.__E2E__.externalUrls.length), beforeConfigFailure);
   assert.equal(await page.evaluate(() => document.querySelector('.auth-connection-recovery select').value), 'system_proxy');
+
+  const sameModeBeforeRetry = await page.evaluate(() => ({
+    starts: window.__E2E__.calls.filter(call => call.command === 'devify_auth_start').length,
+    saves: window.__E2E__.calls.filter(call => call.command === 'network_connection_set').length,
+  }));
+  await click('重试浏览器登录');
+  await page.waitForFunction(expected =>
+    window.__E2E__.calls.filter(call => call.command === 'devify_auth_start').length === expected &&
+    !!document.querySelector('.auth-connection-retry:not(:disabled)'), sameModeBeforeRetry.starts + 1);
+  assert.deepEqual(await page.evaluate(() => ({
+    mode: window.__E2E__.networkMode,
+    saves: window.__E2E__.calls.filter(call => call.command === 'network_connection_set').length,
+    opened: window.__E2E__.externalUrls.length,
+  })), {mode:'system_proxy', saves:sameModeBeforeRetry.saves, opened:beforeConfigFailure});
+
+  await click('反馈此问题');
+  const includeDiagnostics = '.feedback-dialog[open] .feedback-checkbox input';
+  await page.waitForSelector(includeDiagnostics);
+  assert.equal(await page.evaluate(() => window.__E2E__.calls.filter(call => call.command === 'feedback_diagnostics').length), 0);
+  await page.click(includeDiagnostics);
+  await page.waitForFunction(() => document.querySelector('.feedback-diagnostic-tools select')?.value === '24');
+  assert.deepEqual(await page.evaluate(() => window.__E2E__.calls.filter(call => call.command === 'feedback_diagnostics').map(call => call.args.hours)), [24]);
+  await click('保存并关闭反馈');
+  await page.waitForFunction(() => !document.querySelector('.feedback-dialog'));
+
   await page.selectOption('.auth-connection-recovery select', 'direct');
   await page.waitForFunction(() => window.__E2E__.networkMode === 'direct');
   await page.waitForSelector('.auth-connection-recovery select:not(:disabled)');
@@ -300,6 +328,74 @@ export async function runLoginRecoveryE2E(task, base = 'http://localhost:1420', 
   assert.equal(await page.evaluate(() => window.__E2E__.calls.filter(c => c.command === 'devify_auth_cancel').length), 0, 'successful recovery never cancels the recovered login');
   console.log('PASS login recovery: stable retry view, single in-flight check, stale response ignored, saved-session recovery');
   console.log(await page.snapshot());
+}
+
+export async function runLoginCopyE2E(task, base = 'http://localhost:1420', pageLabel = 'p1') {
+  const page = task.page(pageLabel);
+  const fixture = `${base}/scripts/connectors-e2e.html?`;
+  const text = (selector, expected) => page.waitForFunction(([selector, expected]) =>
+    document.querySelector(selector)?.textContent.trim() === expected, [selector, expected]);
+  const callbacks = [
+    ['浏览器未返回完整的登录结果。请重新发起浏览器登录。', 'AIMyChats didn’t get a complete response from your browser. Start sign-in again from the app.'],
+    ['无法确认这次浏览器登录，请重新发起登录。', 'AIMyChats couldn’t verify this sign-in attempt. Start a new one from the app.'],
+    ['未及时收到登录服务的响应。请重新发起浏览器登录。', 'AIMyChats didn’t get a sign-in response in time. Start browser sign-in again.'],
+  ];
+  await page.cdp('Emulation.setDeviceMetricsOverride', {width:940,height:640,deviceScaleFactor:1,mobile:false});
+  for (const english of [false, true]) {
+    const lang = english ? '&english' : '';
+    await page.goto(`${fixture}auth-unavailable${lang}`);
+    await page.waitForSelector('.auth-gate-primary:not(:disabled)');
+    assert.equal(await page.evaluate(() => document.querySelector('.auth-gate h1').textContent),
+      english ? 'Couldn’t verify your saved sign-in' : '暂时无法验证已保存的登录状态');
+    const statusMessage = '验证登录状态时连接超时，请重试。';
+    await page.evaluate(message => { window.__E2E__.authStatus.error = message; }, statusMessage);
+    await page.click('.auth-gate-primary');
+    await text('.auth-gate-card > p', english ? 'Couldn’t connect in time to check your sign-in. Try again.' : statusMessage);
+    await text('.auth-gate-hint', english ? 'Your saved sign-in won’t be removed.' : '已保存的登录信息会保留。');
+
+    await page.goto(`${fixture}anonymous${lang}`);
+    await page.click('.auth-gate-primary');
+    for (const [zh, en] of callbacks) {
+      await page.evaluate(message => { window.__E2E__.authCallbackError = message; }, zh);
+      await page.click('.auth-alt');
+      await page.waitForSelector('.auth-waiting');
+      await page.evaluate(() => window.__AUTH_CALLBACK_EMIT__());
+      await text('.auth-error [role="alert"]', english ? en : zh);
+      assert.ok(await page.evaluate(() => !!document.querySelector('.auth-browser-option [role="alert"]')),
+        'a browser sign-in failure belongs next to the browser action, not the password form');
+      await page.waitForSelector('.auth-alt:not(:disabled)');
+    }
+    await page.evaluate(() => {
+      const setTimeout = window.setTimeout.bind(window);
+      window.setTimeout = (handler, delay, ...args) => setTimeout(handler, delay === 120_000 ? 0 : delay, ...args);
+    });
+    await page.click('.auth-alt');
+    await text('.auth-error [role="alert"]', english
+      ? 'Browser sign-in timed out. Start again in AIMyChats and follow the steps in your browser.'
+      : '浏览器登录超时。请重新发起登录，并在浏览器中完成授权。');
+    assert.ok(await page.evaluate(() => {
+      const modal = document.querySelector('.auth-login-modal');
+      const box = modal.getBoundingClientRect();
+      return box.top >= 0 && box.bottom <= innerHeight && modal.scrollWidth <= modal.clientWidth
+        && window.__E2E__.calls.some(call => call.command === 'devify_auth_cancel' && call.args.timedOut);
+    }), 'the retry prompt fits the minimum window and reports the original timeout');
+    assert.deepEqual(await page.evaluate(() => window.__E2E__.errors), []);
+
+    await page.goto(`${fixture}device-unavailable${lang}`);
+    await page.click(`loc=role:button[name="${english ? 'Settings' : '设置'}"]`);
+    await page.click(`.prototype-settings-nav button:text-is("${english ? 'Account' : '账户'}")`);
+    await text('.account-login-status', english ? 'Signed in · Connection issue' : '已登录 · 连接异常');
+    await text('.account-auth-notice', english ? 'AIMyChats will try to reconnect automatically.' : '客户端会自动重试连接。');
+    assert.ok(await page.evaluate(() => !document.querySelector('.auth-gate')), 'a failed heartbeat does not sign the user out');
+    await page.evaluate(() => {
+      window.__E2E__.deviceError = '';
+      window.dispatchEvent(new Event('focus'));
+    });
+    await text('.account-login-status', english ? 'Signed in' : '已登录 · 已连接');
+    await page.waitForFunction(() => !document.querySelector('.account-auth-notice'));
+    assert.deepEqual(await page.evaluate(() => window.__E2E__.errors), []);
+  }
+  return 'Login error copy: saved sign-in, callback, browser timeout and heartbeat recovery passed in Chinese and English';
 }
 
 export async function runManualWechatKeySmoke(task, base = 'http://localhost:1420', pageLabel = 'p1') {
