@@ -24,9 +24,16 @@ assert.equal(classifyWechatRefresh([readable, { rel: 'message/message_0.db', sta
 
 const keys = classifyWechatRefresh([
   { rel: 'message/message_0.db', status: 'no-key', error: '没有该数据库的密钥。请先用密钥工具提取并导入。' },
-]);
+], 'authorization');
 assert.equal(keys.needsKeys, true);
 assert.equal(keys.wal, false);
 
 // A required backup database can be missing a key even when the chat view reads normally.
-assert.equal(classifyWechatRefresh([readable], true).needsKeys, true);
+assert.equal(classifyWechatRefresh([readable], 'authorization').needsKeys, true);
+const unverified = { rel: 'message/message_0.db', status: 'no-key', error: '数据库首页校验失败' };
+assert.equal(classifyWechatRefresh([readable, unverified]).needsKeys, undefined);
+assert.equal(classifyWechatRefresh([readable, unverified], 'persistent_auth').needsKeys, undefined);
+const permissions = classifyWechatRefresh([readable, unverified], 'permission');
+assert.equal(permissions.needsKeys, undefined);
+assert.match(permissions.message, /检查读取权限/);
+assert.equal(classifyWechatRefresh([readable, { ...unverified, rel: 'message/message_resource.db' }]), null);

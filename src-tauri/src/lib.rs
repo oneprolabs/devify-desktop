@@ -397,8 +397,11 @@ fn invalidate_unsent_backups(before: &settings::AppSettings, value: &mut setting
         if affected.contains(account) {
             source.scan_remaining = 0;
             source.last_run_at = None;
-            source.retry_after = None;
-            source.failures = 0;
+            // Backup settings don't change the input to a pending database check.
+            if source.wechat_key_failure.is_none() {
+                source.retry_after = None;
+                source.failures = 0;
+            }
         }
     }
 }
@@ -5123,10 +5126,10 @@ async fn reconcile_owned_job(data: &Path, owner: &settings::UploadOwner, token: 
         live.continue_sync = processed.continue_sync;
         live.voice_processed = processed.voice_processed.clone();
         live.voice_pending = processed.voice_pending.clone();
-        if state == "completed" {
+        if state == "completed" && can_apply {
             if let Some(source) = current.runtime.sources.get_mut(&owner.account_id) {
                 if source.owner.as_ref().is_some_and(|old| config_runtime::same_principal(old, owner)) {
-                    task_runtime::note_confirmed_backup(source, &current.backup.attachments, ingested_messages);
+                    task_runtime::note_confirmed_backup(source, &snapshot.id, ingested_messages);
                 }
             }
         }
@@ -5866,11 +5869,12 @@ fn read_new_wechat_data(
     data: &Path,
     account: &discover::Account,
     store: &KeyStore,
+    key_status: keys::LoadStatus,
     apply_wal: bool,
     only_chat: bool,
 ) -> Result<Vec<DecryptOutcome>, String> {
     let passphrase_file = saved_key_path();
-    let outcomes = decrypt::decrypt_account_with_recovery(
+    let mut outcomes = decrypt::decrypt_account_with_recovery(
         data,
         account,
         store,
@@ -5878,6 +5882,19 @@ fn read_new_wechat_data(
         only_chat,
         Some(&passphrase_file),
     );
+    // An inaccessible store yields an empty in-memory store, not evidence of a missing key.
+    for outcome in &mut outcomes {
+        if matches!(outcome.failure, Some(decrypt::ReadFailure::KeyMissing)) {
+            let failure = match key_status {
+                keys::LoadStatus::PermissionDenied => decrypt::ReadFailure::PermissionDenied,
+                keys::LoadStatus::Unreadable => decrypt::ReadFailure::ReadIo,
+                _ => continue,
+            };
+            outcome.failure = Some(failure);
+            outcome.status = "failed".into();
+            outcome.error = Some("无法读取本机保存的微信密钥。".into());
+        }
+    }
     if outcomes
         .iter()
         .any(|outcome| outcome.rel == "head_image/head_image.db" && outcome.status == "ok")
@@ -6208,6 +6225,14 @@ async fn wechat_clear_keys(app: AppHandle, account_id: Option<String>) -> Result
         };
         (removed, removed > 0)
     })?;
+    if removed > 0 {
+        if let Ok(value) = settings::load(&data) {
+            for account in value.runtime.sources.keys().filter(|id| target.is_none_or(|target| target == id.as_str())) {
+                task_runtime::note_recovery_request(account);
+            }
+        }
+        TASK_WAKE.notify_one();
+    }
     // Keys alone do not lock the data back up: the decrypted snapshot sits in the cache and would
     // keep being served. Drop it together with the keys so the next attempt has to prove a key.
     let cached = match target {
@@ -6360,9 +6385,11 @@ fn import_key_text(
             .collect();
         let _ = settings::update(&data, |value| {
             for account in &refreshed {
-                if let Some(source) = value.runtime.sources.get_mut(account) {
-                    if source.wechat_key_failure.is_some() {
-                        source.retry_after = None;
+                task_runtime::note_recovery_request(account);
+                let Ok(owner) = config_runtime::local_owner(&data, value, account) else { continue };
+                if config_runtime::database_check_allowed(value, &owner) {
+                    if let Some(source) = value.runtime.sources.get_mut(account).filter(|source| source.wechat_key_failure.is_some()) {
+                        source.recovery_requested = true;
                     }
                 }
             }
@@ -6627,12 +6654,13 @@ async fn wechat_decrypt(
         .find(|a| a.id == account_id)
         .cloned()
         .ok_or_else(|| format!("找不到账号 {account_id}"))?;
-    let store = keys::load(&keys::store_path(&app_data(&app)));
+    let (store, key_status) = keys::load_with_status(&keys::store_path(&app_data(&app)));
     read_new_wechat_data(
         &app,
         &app_data(&app),
         &account,
         &store,
+        key_status,
         apply_wal,
         only_chat,
     )
@@ -6645,17 +6673,22 @@ struct WechatSyncResult {
     outcomes: Vec<DecryptOutcome>,
     revision: String,
     backup_read_error: Option<task_runtime::WechatBackupReadError>,
+    chat_read_error: Option<task_runtime::WechatBackupReadError>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WechatSyncMode { Automatic, Recovery }
+
 #[tauri::command]
-async fn wechat_sync(app: AppHandle, account_id: String) -> Result<WechatSyncResult, String> {
+async fn wechat_sync(app: AppHandle, account_id: String, mode: Option<WechatSyncMode>) -> Result<WechatSyncResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         allowed_usernames(&app, &account_id)?;
         let data = app_data(&app);
         let mut check = WechatBackupCheck::new(WechatBackupTrigger::Refresh);
         let scan = discover::scan();
         check.capture_discovery(&scan, &account_id);
-        let Some(account) = scan.accounts.into_iter().find(|a| a.id == account_id) else {
+        let Some(mut account) = scan.accounts.into_iter().find(|a| a.id == account_id) else {
             check.failed = true;
             check.record(&data);
             return Err(WECHAT_ACCOUNT_UNAVAILABLE.into());
@@ -6664,10 +6697,11 @@ async fn wechat_sync(app: AppHandle, account_id: String) -> Result<WechatSyncRes
         if !begin_sync(&state, &account_id) {
             return Err("该账号正在同步，请稍后重试。".into());
         }
-        let Some(_recovery) = task_runtime::RecoveryLease::begin(&account_id) else {
+        let Some(recovery) = task_runtime::RecoveryLease::begin(&account_id) else {
             end_sync(&state, &account_id);
             return Err("微信数据库恢复检查正在进行，请稍后重试。".into());
         };
+        let request = task_runtime::recovery_request_token(&account_id);
         let (store, status) = keys::load_with_status(&keys::store_path(&data));
         check.key_store = Some(status);
         let blocked_backup = settings::load(&data).ok().and_then(|value| {
@@ -6677,35 +6711,67 @@ async fn wechat_sync(app: AppHandle, account_id: String) -> Result<WechatSyncRes
                 .owner
                 .as_ref()
                 .is_some_and(|old| config_runtime::same_principal(old, &owner));
-            (same_owner && source.wechat_key_failure.is_some()).then_some(owner)
+            let failure = source.wechat_key_failure.as_ref()?;
+            same_owner.then(|| (owner, failure.clone(), value.user_settings_revision,
+                source.key_recovery_pending, task_runtime::recovery_reason(&account_id, source)))
         });
+        let automatic = matches!(mode, Some(WechatSyncMode::Automatic));
+        let deferred = blocked_backup.as_ref().filter(|_| automatic).map(|(_, failure, _, _, reason)| {
+            account.dbs.retain(|db| db.rel != failure.database);
+            task_runtime::WechatBackupReadError::new(Some(&failure.database),
+                reason.unwrap_or(task_runtime::RecoveryKind::PersistentAuth))
+        });
+        let input = blocked_backup.as_ref().filter(|_| !automatic).map(|(_, failure, _, _, _)| {
+            task_runtime::recovery_input(&account_id, Some(&account), &failure.database,
+                &store, status, &saved_key_path())
+        });
+        let mut publish = false;
         let outcomes =
-            read_new_wechat_data(&app, &data, &account, &store, true, true).and_then(|outcomes| {
-                let backup_read_error = if let Some(owner) = blocked_backup {
+            read_new_wechat_data(&app, &data, &account, &store, status, true, true).and_then(|outcomes| {
+                let backup_read_error = if let Some((owner, failure, revision, pending, _)) = blocked_backup.filter(|_| !automatic) {
                     match task_runtime::resume_wechat_backup(
                         &data,
                         &owner,
                         &outcomes,
                         Some(&mut check),
+                        request,
                     )? {
                         task_runtime::WechatBackupRecovery::Resumed => {
                             TASK_WAKE.notify_one();
-                            emit_task_runtime(&app);
+                            publish = true;
                             None
                         }
-                        task_runtime::WechatBackupRecovery::Blocked(error) => Some(error),
+                        task_runtime::WechatBackupRecovery::Blocked(error) => {
+                            let input = input.filter(|_| error.database.as_deref().unwrap_or_default() == failure.database);
+                            check.input_changed = failure.checked_input.as_ref().zip(input.as_ref())
+                                .map(|(checked, input)| checked != input);
+                            task_runtime::record_source_result(
+                                &data, &owner, revision, pending,
+                                &Err(task_runtime::SourceTickError::WechatCheck { issue: error.clone(), input, request }),
+                                Some(std::mem::take(&mut check)),
+                            )?;
+                            publish = true;
+                            Some(error)
+                        }
                         task_runtime::WechatBackupRecovery::Unchanged => None,
                     }
                 } else {
                     None
                 };
+                let chat_read_error = task_runtime::wechat_chat_read_error(&outcomes)
+                    .or_else(|| deferred.filter(|error| error.database.as_deref().is_some_and(task_runtime::is_chat_database)));
                 Ok(WechatSyncResult {
                     revision: decrypt::snapshot_revision(&outcomes),
                     outcomes,
                     backup_read_error,
+                    chat_read_error,
                 })
             });
         end_sync(&state, &account_id);
+        drop(recovery);
+        if publish {
+            emit_task_runtime(&app);
+        }
         if check.state_before.is_some() || outcomes.is_err() {
             check.failed |= outcomes.is_err();
             check.record(&data);

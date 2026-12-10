@@ -14,6 +14,8 @@ pub struct KeyEntry {
     pub salt: String,
     pub source: String,
     pub verified_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) revision: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -78,6 +80,7 @@ pub(crate) enum LoadStatus {
     Loaded,
     Missing,
     Unreadable,
+    PermissionDenied,
     InvalidFormat,
 }
 
@@ -90,6 +93,7 @@ pub(crate) fn load_with_status(path: &Path) -> (KeyStore, LoadStatus) {
         },
         Err(error) => match error.kind() {
             ErrorKind::NotFound => LoadStatus::Missing,
+            ErrorKind::PermissionDenied => LoadStatus::PermissionDenied,
             ErrorKind::InvalidData => LoadStatus::InvalidFormat,
             _ => LoadStatus::Unreadable,
         },
@@ -138,6 +142,8 @@ fn restrict_permissions(_path: &Path) -> Result<(), String> {
 }
 
 pub fn store_key(store: &mut KeyStore, account: &str, rel: &str, key: &[u8], salt: &[u8], source: &str) {
+    let mut revision = [0; 16];
+    let revision = getrandom::getrandom(&mut revision).ok().map(|_| hex::encode(revision));
     store.keys.insert(
         format!("{account}::{rel}"),
         KeyEntry {
@@ -145,6 +151,7 @@ pub fn store_key(store: &mut KeyStore, account: &str, rel: &str, key: &[u8], sal
             salt: hex::encode(salt),
             source: source.to_string(),
             verified_at: now_iso(),
+            revision,
         },
     );
 }
@@ -435,6 +442,7 @@ mod tests {
             salt: HEX[..32].to_string(),
             source: "test".into(),
             verified_at: "unix:1700000000".into(),
+            revision: None,
         };
         assert_eq!(verified_secs(&entry), Some(1_700_000_000));
     }

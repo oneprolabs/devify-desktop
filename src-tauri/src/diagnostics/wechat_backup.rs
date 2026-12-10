@@ -306,6 +306,8 @@ pub(crate) struct Check {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) key_store: Option<keys::LoadStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) input_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) saved_key_entries: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) read: Option<Read>,

@@ -53,7 +53,7 @@ async fn voice_blobs_with_refresh(
     if ids.iter().all(|id| cached.contains_key(id)) {
         return Ok(cached);
     }
-    wechat_sync(app.clone(), account_id.to_string())
+    wechat_sync(app.clone(), account_id.to_string(), Some(crate::WechatSyncMode::Automatic))
         .await
         .map_err(|error| format!("无法刷新语音数据：{error}"))?;
     voice::read_voice_blobs(&cache, ids)

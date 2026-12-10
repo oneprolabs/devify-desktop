@@ -55,10 +55,14 @@ export type DecryptOutcome = {
   output: string | null;
 };
 
+export type WechatRecoveryReason = 'temporary_file' | 'read' | 'concurrent' | 'persistent_auth' | 'authorization' | 'permission';
+type WechatReadIssue = { kind: 'key' | 'read'; detail: string; reason?: WechatRecoveryReason };
+
 export type WechatSyncResponse = {
   outcomes: DecryptOutcome[];
   revision: string;
-  backup_read_error?: { kind: 'key' | 'read'; detail: string } | null;
+  backup_read_error?: WechatReadIssue | null;
+  chat_read_error?: WechatReadIssue | null;
 };
 
 export type WechatEnv = {
