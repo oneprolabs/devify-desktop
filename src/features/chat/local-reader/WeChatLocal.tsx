@@ -556,9 +556,9 @@ export default function WeChatLocal({
     setSyncIssue(null);
     try {
       if (!id.endsWith('@s.whatsapp.net')) {
-        const { issue } = await syncWechatForRefresh(id);
-        if (!isCurrent()) return;
-        if (issue) { setSyncIssue({ accountId: id, issue }); return; }
+        const result = await syncWechatForRefresh(id);
+        if (!isCurrent() || 'busy' in result) return;
+        if ('issue' in result) { setSyncIssue({ accountId: id, issue: result.issue }); return; }
       }
       if (!focusConversationRef.current) {
         const list = await invoke<SessionItem[]>('chat_sessions', { accountId: id });

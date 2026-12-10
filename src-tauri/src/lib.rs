@@ -6667,6 +6667,8 @@ async fn wechat_decrypt(
 }
 
 const WECHAT_ACCOUNT_UNAVAILABLE: &str = "WECHAT_ACCOUNT_UNAVAILABLE: 暂时无法读取本机微信账号。";
+const WECHAT_SYNC_BUSY: &str = "WECHAT_SYNC_BUSY: 该账号正在同步，请稍后重试。";
+const WECHAT_RECOVERY_BUSY: &str = "WECHAT_RECOVERY_BUSY: 微信数据库恢复检查正在进行，请稍后重试。";
 
 #[derive(Serialize)]
 struct WechatSyncResult {
@@ -6695,11 +6697,11 @@ async fn wechat_sync(app: AppHandle, account_id: String, mode: Option<WechatSync
         };
         let state = app.state::<SyncState>();
         if !begin_sync(&state, &account_id) {
-            return Err("该账号正在同步，请稍后重试。".into());
+            return Err(WECHAT_SYNC_BUSY.into());
         }
         let Some(recovery) = task_runtime::RecoveryLease::begin(&account_id) else {
             end_sync(&state, &account_id);
-            return Err("微信数据库恢复检查正在进行，请稍后重试。".into());
+            return Err(WECHAT_RECOVERY_BUSY.into());
         };
         let request = task_runtime::recovery_request_token(&account_id);
         let (store, status) = keys::load_with_status(&keys::store_path(&data));

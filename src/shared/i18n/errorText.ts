@@ -27,6 +27,8 @@ const nativeErrorCodes = [
   'WECHAT_SESSION_DB_MISSING',
   'WECHAT_ACCOUNT_UNAVAILABLE',
   ...Object.keys(refreshMessages) as RefreshErrorCode[],
+  'WECHAT_SYNC_BUSY',
+  'WECHAT_RECOVERY_BUSY',
 ] as const;
 
 type NativeErrorCode = typeof nativeErrorCodes[number];

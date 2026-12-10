@@ -79,8 +79,13 @@ export function useWeChatDecryption({ account, accountSwitching, clearing, reset
     setDecrypting(true);
     try {
       if (recoveringKeys) {
-        const { issue } = await syncWechatForRefresh(account.id, 'recovery');
-        if (issue) {
+        const result = await syncWechatForRefresh(account.id, 'recovery');
+        if ('busy' in result) {
+          setError(result.busy);
+          return;
+        }
+        if ('issue' in result) {
+          const { issue } = result;
           if (issue.needsKeys) resetKeys();
           setError(issue.detail ? `${issue.message} ${issue.detail}` : issue.message);
           return;

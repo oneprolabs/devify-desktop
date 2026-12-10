@@ -42,7 +42,9 @@ globalThis.window = {
 };
 let invoke;
 mock.module('react', { namedExports: { ...react, useSyncExternalStore: (_, get) => get() } });
-mock.module(new URL('../src/shared/api/desktopInvoke.ts', import.meta.url).href, { namedExports: { desktopInvoke: (...args) => invoke(...args) } });
+mock.module('@tauri-apps/api/core', { namedExports: {
+  invoke: async (command, args) => { if (command !== 'diagnostic_flow') return invoke(command, args); },
+} });
 const { useWeChatConnection } = await import('../src/features/connectors/wechat/useWeChatConnection.ts');
 const A = { id: 'A', dbs: [{ rel: 'session/session.db', encrypted: true }, { rel: 'message/message_0.db', encrypted: true }] };
 const idle = { pending: false, stage: 'idle', platform_supported: true, lldb_available: true, wechat_official: true, user_can_write: true };
@@ -149,6 +151,11 @@ assert.deepEqual(calls.slice(recoveryStart)
     ['wechat_windows_key_scan', 'A', true],
     ['wechat_capture_start', 'A', true],
   ]);
+handlers.wechat_sync = async () => { throw 'WECHAT_RECOVERY_BUSY: 微信数据库恢复检查正在进行，请稍后重试。'; };
+await connection.decryption.decrypt(); connection = render();
+assert.equal(connection.decryption.decrypted, false, 'a busy database cannot complete the key recovery wizard');
+assert.equal(state.error, '微信数据库恢复检查正在进行，请稍后重试。');
+delete handlers.wechat_sync;
 options.recoveringKeys = false; connection = render();
 
 // Structured failures preserve prerequisite guidance and a usable retry state.
