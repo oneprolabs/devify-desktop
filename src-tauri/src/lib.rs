@@ -1377,6 +1377,7 @@ fn manual_batch_plan(selection: &BTreeMap<String, Vec<settings::MessageRef>>, li
     Ok(batches)
 }
 
+#[cfg(test)]
 fn next_manual_batch(value: &settings::AppSettings, owner: &settings::UploadOwner) -> Option<String> {
     value.upload_queue.iter().filter(|job| {
         let Some(group) = job.manual_group.as_ref() else { return false; };
@@ -1410,6 +1411,7 @@ fn plan_sync_batch(messages: &[settings::MessageRef], cursor: Option<settings::S
     Ok(PlannedSyncBatch { messages: selected, has_more: false })
 }
 
+#[cfg(test)]
 fn sync_message_selection(messages: &[settings::MessageRef], cursor: Option<settings::SyncCursor>, pending: &[settings::VoiceRef]) -> Vec<settings::MessageRef> {
     messages.iter().filter(|m| cursor.map_or(true, |c| m.time >= c.time) || pending.iter().any(|v| v.local_id == m.local_id && v.time == m.time && (v.source_shard.is_empty() || v.source_shard == m.source_shard))).cloned().collect()
 }
@@ -2943,14 +2945,6 @@ enum UploadTrigger {
     Unknown,
 }
 
-fn sync_upload_trigger(manual: bool, continuation_only: bool, original_manual: Option<bool>) -> UploadTrigger {
-    match if continuation_only { original_manual } else { Some(manual) } {
-        Some(true) => UploadTrigger::Manual,
-        Some(false) => UploadTrigger::Scheduled,
-        None => UploadTrigger::Unknown,
-    }
-}
-
 fn upload_create_body(
     account_id: &str,
     key: &str,
@@ -4403,7 +4397,6 @@ fn perm_reveal_app() -> Result<String, String> {
 const DAILY_TOPIC_TITLE: &str = "微信工作日报";
 const DAILY_TOPIC_INSTRUCTION: &str =
     "根据已上传的微信聊天记录生成每日工作日报，汇总当天进展、待办和风险。";
-const DAILY_SCHEDULE_RETRY_SECONDS: i64 = 600;
 
 #[derive(Serialize)]
 struct DailyScheduleStatus {
@@ -4492,28 +4485,11 @@ fn daily_schedule_signature(value: &settings::AppSettings, token: &str) -> Strin
     )
 }
 
-fn schedule_attempt_is_recent(value: &settings::AppSettings) -> bool {
-    value
-        .automation
-        .last_schedule_sync_at
-        .as_deref()
-        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-        .is_some_and(|at| {
-            Utc::now()
-                .signed_duration_since(at.with_timezone(&Utc))
-                .num_seconds()
-                < DAILY_SCHEDULE_RETRY_SECONDS
-        })
-}
-
 /// Create or update the server-side TopicSubscription that runs the daily report.
 ///
 /// The schedule lives on Devify so it still runs when the desktop app is closed.
 /// The app only keeps the returned topic id and the last known run status.
-async fn sync_daily_schedule(
-    app: &AppHandle,
-    force: bool,
-) -> Result<DailyScheduleStatus, String> {
+async fn sync_daily_schedule(app: &AppHandle) -> Result<DailyScheduleStatus, String> {
     let _schedule = DAILY_SCHEDULE_LOCK.lock().await;
     let data = app_data(app);
     let initial = settings::load(&data)?;
@@ -4533,7 +4509,6 @@ async fn sync_daily_schedule(
         return Err("日报时间必须使用 HH:MM 格式。".into());
     }
     let timezone = local_timezone();
-    // A cache entry from another login must never suppress the new user's sync.
     let signature = daily_schedule_signature(&value, &credentials.access);
     let current_topic_id = value.automation.daily_topic_id;
     let context = DailyIdentity {
@@ -4551,21 +4526,6 @@ async fn sync_daily_schedule(
         })?;
         return Err(warning.into());
     }
-    if !force
-        && value.automation.last_schedule_signature.as_deref() == Some(signature.as_str())
-        && schedule_attempt_is_recent(&value)
-    {
-        return Ok(DailyScheduleStatus {
-            topic_id: current_topic_id,
-            enabled,
-            time_local,
-            timezone,
-            last_run_at: value.automation.last_daily_run.clone(),
-            last_error: value.automation.last_schedule_error.clone(),
-            message: "日报计划已是服务端最新状态。".into(),
-        });
-    }
-
     let attempt_at = Utc::now().to_rfc3339();
     let result: Result<serde_json::Value, String> = async {
         let topics = daily_request(
@@ -4664,38 +4624,14 @@ async fn sync_daily_schedule(
     }
 }
 
-async fn daily_schedule_tick(app: &AppHandle) {
-    let Ok(value) = settings::load(&app_data(app)) else {
-        return;
-    };
-    if value.devify.base_url.trim().is_empty() || value.devify.active_space_id.is_none() {
-        return;
-    }
-    let enabled = value.automation.enabled && value.automation.daily_summary_enabled;
-    if !enabled && value.automation.daily_topic_id.is_none() {
-        return;
-    }
-    let credentials = desktop_credentials::load(&app_data(app), &value.devify.base_url).ok();
-    if let Some(credentials) = credentials {
-        let signature = daily_schedule_signature(&value, &credentials.access);
-        if daily_stale_topic_warning(&value, value.devify.active_space_id.as_deref().unwrap_or_default()).is_none()
-            && value.automation.last_schedule_signature.as_deref() == Some(signature.as_str())
-            && schedule_attempt_is_recent(&value) {
-            return;
-        }
-    }
-    let _ = sync_daily_schedule(app, false).await;
-}
-
 #[tauri::command]
 async fn devify_daily_schedule_sync(
     app: AppHandle,
 ) -> Result<DailyScheduleStatus, String> {
-    sync_daily_schedule(&app, true).await
+    sync_daily_schedule(&app).await
 }
 
-/// Scheduler tick for the backup plan saved in settings. Uploads only when the plan says a
-/// run is due (interval elapsed, scheduled time reached, and the window allows it).
+#[cfg(test)]
 fn continuation_sessions(value: &settings::AppSettings, account_id: &str) -> Vec<String> {
     let allowed = value.chat.allowed_usernames.get(account_id);
     let mut names: Vec<_> = value.sync.continuation.get(account_id).into_iter().flat_map(|items| items.iter()).filter(|(name, scope)| (scope.manual == Some(true) || value.sync.enabled) && Some(scope.space_id.as_str()) == value.devify.active_space_id.as_deref() && settings::same_service_url(&scope.base_url, &value.devify.base_url) && allowed.is_some_and(|list| list.contains(name))).map(|(name, _)| name.clone()).collect();
@@ -4703,6 +4639,7 @@ fn continuation_sessions(value: &settings::AppSettings, account_id: &str) -> Vec
     names
 }
 
+#[cfg(test)]
 fn initial_progress_matches(chunk: &settings::InitialChunk, space_id: &str, base_url: &str) -> bool {
     chunk.space_id == space_id && settings::same_service_url(&chunk.base_url, base_url)
 }
@@ -6802,18 +6739,6 @@ fn legacy_job_is_inert(job: &settings::UploadJob) -> bool {
         && !upload_job_has_pending_sync(job)
 }
 
-fn legacy_adoption_candidate(job: &settings::UploadJob, owner: &settings::UploadOwner) -> bool {
-    let unowned = job.owner.is_none();
-    // Jobs created before create intent was recorded have `create_started == None`; once
-    // adopted, their terminal failure still needs one server confirmation.
-    let adopted_failure = job.owner.as_ref() == Some(owner) && job.create_started.is_none()
-        && matches!(job.status.as_str(), "failed" | "cancelled") && !job.legacy_failure_confirmed;
-    (unowned || adopted_failure) && !job.id.is_empty() && job.batch_id.is_some_and(|id| id > 0)
-        && job.account_id == owner.account_id && job.space_id == owner.space_id
-        && matches!(job.status.as_str(), "completed" | "failed" | "cancelled")
-        && job.scope.as_ref().is_some_and(|scope| settings::same_service_url(&scope.base_url, &owner.base_url))
-}
-
 fn upload_job_in_sync_scope(job: &settings::UploadJob, owner: &settings::UploadOwner) -> bool {
     match &job.owner {
         Some(saved) => saved == owner,
@@ -6822,6 +6747,7 @@ fn upload_job_in_sync_scope(job: &settings::UploadJob, owner: &settings::UploadO
     }
 }
 
+#[cfg(test)]
 fn recoverable_sync_job(job: &settings::UploadJob, owner: &settings::UploadOwner, username: &str) -> bool {
     job.id.starts_with("sync-")
         && job.status == "failed"
@@ -6834,6 +6760,7 @@ fn recoverable_sync_job(job: &settings::UploadJob, owner: &settings::UploadOwner
         })
 }
 
+#[cfg(test)]
 fn interrupted_sync_job(job: &settings::UploadJob) -> bool {
     job.manual_group.is_none() && job.batch_id.is_none()
         && matches!(job.status.as_str(), "running" | "uploading")
@@ -6842,6 +6769,7 @@ fn interrupted_sync_job(job: &settings::UploadJob) -> bool {
 /// A sync attempt that died before it had a server batch is not an active upload.
 /// Jobs that already recorded a create stay failed without the release flag, so the
 /// existing lookup can still attach the batch or release it.
+#[cfg(test)]
 fn abandon_interrupted_sync_job(job: &mut settings::UploadJob) -> bool {
     if !interrupted_sync_job(job) {
         return false;
@@ -6878,6 +6806,7 @@ fn release_absent_remote_batch(data: &Path, owner: &settings::UploadOwner, token
 
 /// A saved job blocks a conversation only when a not-yet-submitted manual batch names it.
 /// Failed, ambiguous, processing, and empty-scope jobs must not skip later uploads.
+#[cfg(test)]
 fn upload_job_blocks_username(job: &settings::UploadJob, owner: &settings::UploadOwner, username: &str) -> bool {
     if !upload_job_in_sync_scope(job, owner) || job_never_blocks_sync(job) || job.status == "completed" {
         return false;
@@ -6891,93 +6820,6 @@ fn upload_job_blocks_username(job: &settings::UploadJob, owner: &settings::Uploa
 fn job_never_blocks_sync(job: &settings::UploadJob) -> bool {
     legacy_job_is_inert(job)
         || (job.legacy_failure_confirmed && matches!(job.status.as_str(), "failed" | "cancelled"))
-}
-
-/// Legacy cursors belong to `owner` only when every cursor position is covered by a
-/// completed job whose completion was verified for that same owner. Without legacy state
-/// there is nothing to adopt, so a fresh account is never pinned to an owner here.
-fn legacy_cursors_explained(value: &settings::AppSettings, owner: &settings::UploadOwner) -> bool {
-    let account = &owner.account_id;
-    let has_state = value.sync.cursors.get(account).is_some_and(|v| !v.is_empty())
-        || value.sync.pending_voice.get(account).is_some_and(|v| !v.is_empty());
-    if !has_state || value.sync.initial_progress.get(account).is_some_and(|v| !v.is_empty())
-        || value.sync.continuation.get(account).is_some_and(|v| !v.is_empty()) {
-        return false;
-    }
-    let verified: Vec<_> = value.upload_queue.iter()
-        .filter(|job| job.owner.as_ref() == Some(owner) && upload_completion_is_verified(job))
-        .collect();
-    value.sync.cursors.get(account).map_or(true, |cursors| cursors.iter().all(|(username, cursor)| {
-        verified.iter().any(|job| job.covered.get(username)
-            .is_some_and(|position| position.covers((cursor.time, cursor.local_id))))
-    }))
-}
-
-const LEGACY_ADOPT_CONCURRENCY: usize = 8;
-
-
-/// Bind pre-ownership history to the freshly verified owner, one cloud batch at a time.
-/// A job is adopted only when the server confirms the batch's user, space, device, source
-/// account and a terminal status consistent with the local one; anything else stays
-/// unowned and keeps its conversations "unknown". The caller holds the identity lease.
-async fn adopt_legacy_upload_history(data: &Path, owner: &settings::UploadOwner, token: &str,
-    deadline: tokio::time::Instant) -> Result<(), String> {
-    let current = settings::load(data)?;
-    let mut counts = HashMap::new();
-    for job in &current.upload_queue { *counts.entry(job.id.clone()).or_insert(0usize) += 1; }
-    let candidates: Vec<(String, i64, String)> = current.upload_queue.iter()
-        .filter(|job| legacy_adoption_candidate(job, owner) && counts.get(&job.id) == Some(&1))
-        .map(|job| (job.id.clone(), job.batch_id.unwrap_or_default(), job.status.clone()))
-        .collect();
-    let mut confirmed = HashSet::new();
-    for chunk in candidates.chunks(LEGACY_ADOPT_CONCURRENCY) {
-        if tokio::time::Instant::now() >= deadline { break; }
-        let handles: Vec<_> = chunk.iter().map(|(job_id, batch_id, status)| {
-            let (base, token, path) = (owner.base_url.clone(), token.to_string(), format!("/api/v1/chat/uploads/{batch_id}"));
-            let (job_id, batch_id, status) = (job_id.clone(), *batch_id, status.clone());
-            let data = data.to_path_buf();
-            tauri::async_runtime::spawn(async move {
-                let batch = tokio::time::timeout_at(deadline, fixed_identity_get(&data, &base, &token, &path)).await.ok()?.ok()?;
-                Some((job_id, batch_id, status, batch))
-            })
-        }).collect();
-        for handle in handles {
-            let Ok(Some((job_id, batch_id, status, batch))) = handle.await else { continue; };
-            if validate_remote_owner(owner, batch_id, &batch, None).is_err() { continue; }
-            let remote = batch.get("status").and_then(serde_json::Value::as_str).unwrap_or_default();
-            let consistent = if status == "completed" { remote == "completed" }
-                else { matches!(remote, "failed" | "cancelled") };
-            if consistent { confirmed.insert((job_id, batch_id)); }
-        }
-    }
-    if confirmed.is_empty() && (current.sync.owners.contains_key(&owner.account_id)
-        || !legacy_cursors_explained(&current, owner)) {
-        return Ok(());
-    }
-    settings::update(data, |current| {
-        validate_owner_state(current, owner, token)?;
-        if desktop_credentials::load(data, &owner.base_url)?.access != token { return Err("登录状态已改变。".into()); }
-        let mut counts = HashMap::new();
-        for job in &current.upload_queue { *counts.entry(job.id.clone()).or_insert(0usize) += 1; }
-        for job in current.upload_queue.iter_mut() {
-            if !legacy_adoption_candidate(job, owner) || counts.get(&job.id) != Some(&1)
-                || !confirmed.contains(&(job.id.clone(), job.batch_id.unwrap_or_default())) {
-                continue;
-            }
-            job.owner = Some(owner.clone());
-            if job.status == "completed" {
-                job.verified_completion_digest = Some(upload_completion_digest(job).ok_or("无法确认完成快照。")?);
-            } else {
-                job.verified_completion_digest = None;
-                job.legacy_failure_confirmed = true;
-            }
-        }
-        if !current.sync.owners.contains_key(&owner.account_id) && legacy_cursors_explained(current, owner) {
-            current.sync.owners.insert(owner.account_id.clone(), owner.clone());
-        }
-        Ok(())
-    })?;
-    Ok(())
 }
 
 // Legacy history cannot establish ownership or coverage, but it must not be

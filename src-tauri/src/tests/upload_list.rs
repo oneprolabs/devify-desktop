@@ -102,27 +102,7 @@ fn list_http_request_is_paged_authenticated_and_does_not_follow_redirect() {
 }
 
 #[test]
-fn trigger_respects_original_sync_source_and_unknown_history() {
-    assert_eq!(
-        sync_upload_trigger(true, false, None),
-        UploadTrigger::Manual
-    );
-    assert_eq!(
-        sync_upload_trigger(false, false, None),
-        UploadTrigger::Scheduled
-    );
-    assert_eq!(
-        sync_upload_trigger(true, true, Some(true)),
-        UploadTrigger::Manual
-    );
-    assert_eq!(
-        sync_upload_trigger(true, true, Some(false)),
-        UploadTrigger::Scheduled
-    );
-    assert_eq!(
-        sync_upload_trigger(true, true, None),
-        UploadTrigger::Unknown
-    );
+fn upload_request_preserves_the_trigger_and_legacy_defaults() {
     for (trigger, expected) in [
         (UploadTrigger::Manual, "manual"),
         (UploadTrigger::Scheduled, "scheduled"),
