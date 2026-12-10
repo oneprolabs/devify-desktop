@@ -40,6 +40,7 @@ fn load_unlocked(app_data: &Path, base_url: &str) -> Result<Credentials, String>
     Ok(credentials)
 }
 
+#[cfg(test)]
 pub fn clear(app_data: &Path) -> Result<(), String> {
     let _identity = crate::UPLOAD_IDENTITY_LOCK.try_write().map_err(|_| "上传期间无法更改登录状态，请稍后重试。")?;
     clear_with_identity_lock(app_data)
@@ -60,6 +61,7 @@ fn clear_unlocked(app_data: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 pub fn save(app_data: &Path, credentials: &Credentials) -> Result<(), String> {
     let _identity = crate::UPLOAD_IDENTITY_LOCK.try_write().map_err(|_| "上传期间无法更改登录状态，请稍后重试。")?;
     let mut guard = CREDENTIALS_LOCK.lock().map_err(|_| "无法保存服务端凭据。")?;
@@ -138,19 +140,6 @@ pub(crate) fn clear_if_current(app_data: &Path, generation: u64, expected: &Cred
     let mut guard = CREDENTIALS_LOCK.lock().map_err(|_| CredentialChangeError::Storage("无法清除服务端凭据。".into()))?;
     if *guard != generation || load_unlocked(app_data, &expected.base_url).ok().as_ref() != Some(expected) { return Ok(false); }
     clear_unlocked(app_data).map_err(CredentialChangeError::Storage)?;
-    *guard = guard.wrapping_add(1);
-    Ok(true)
-}
-
-pub fn clear_if_access(app_data: &Path, base_url: &str, access: &str, generation: u64) -> Result<bool, String> {
-    let _identity = crate::UPLOAD_IDENTITY_LOCK.try_write().map_err(|_| "上传期间无法更改登录状态，请稍后重试。")?;
-    clear_if_access_locked(app_data, base_url, access, generation)
-}
-
-pub(crate) fn clear_if_access_locked(app_data: &Path, base_url: &str, access: &str, generation: u64) -> Result<bool, String> {
-    let mut guard = CREDENTIALS_LOCK.lock().map_err(|_| "无法清除服务端凭据。")?;
-    if *guard != generation || !load_unlocked(app_data, base_url).ok().is_some_and(|current| current.access == access) { return Ok(false); }
-    clear_unlocked(app_data)?;
     *guard = guard.wrapping_add(1);
     Ok(true)
 }

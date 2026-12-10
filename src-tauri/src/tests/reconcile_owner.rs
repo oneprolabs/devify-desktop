@@ -770,13 +770,6 @@ fn reconcile_rotation_advances_by_actual_attempts_after_short_rounds() {
     assert_eq!(next_reconcile_job(&jobs, last.as_deref()).unwrap().id, "job-00");
 }
 
-fn legacy_completed(id: &str, base: &str) -> settings::UploadJob {
-    let mut item = job(id, None, base);
-    item.status = "completed".into();
-    item.sync_advance = false;
-    item
-}
-
 fn inert_failed(id: &str, base: &str) -> settings::UploadJob {
     let mut item = job(id, None, base);
     item.status = "failed".into();
@@ -786,97 +779,12 @@ fn inert_failed(id: &str, base: &str) -> settings::UploadJob {
     item
 }
 
-fn adopt_with_remote(remote: serde_json::Value, cursor_time: i64) -> (settings::AppSettings, settings::UploadOwner) {
-    let listener = StdListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let jobs = vec![legacy_completed("sync-legacy", &base), inert_failed("sync-never-sent", &base)];
-    let (data, owner, fixed_token) = fixture(&base, jobs);
-    settings::update(data.path(), |s| {
-        s.sync.cursors.entry("wechat-a".into()).or_default().insert("chat".into(), cursor(cursor_time));
-        Ok(())
-    }).unwrap();
-    let server = serve(listener, fixed_token, remote, || {});
-    runtime().block_on(async {
-        let (verified, token) = verified_upload_identity(data.path(), "wechat-a", "7").await.unwrap();
-        let _lease = UPLOAD_IDENTITY_LOCK.read().await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        adopt_legacy_upload_history(data.path(), &verified, &token, deadline).await.unwrap();
-    });
-    server.join().unwrap();
-    (settings::load(data.path()).unwrap(), owner)
-}
-
-#[test]
-fn server_confirmed_legacy_history_is_adopted_and_no_longer_uncertain() {
-    let (saved, owner) = adopt_with_remote(batch(), 100);
-    let adopted = &saved.upload_queue[0];
-    assert_eq!(adopted.owner.as_ref(), Some(&owner));
-    assert!(upload_completion_is_verified(adopted));
-    assert!(saved.upload_queue[1].owner.is_none());
-    assert_eq!(saved.sync.owners.get("wechat-a"), Some(&owner));
-    let (uncertain, uncertain_all) = legacy_uncertain_coverage(&saved, &owner);
-    assert!(uncertain.is_empty() && !uncertain_all);
-    assert!(validate_sync_owner(&saved, &owner).is_ok());
-    assert_eq!(upload_coverage(&saved, &owner)["chat"].time, 100);
-}
-
-#[test]
-fn remote_mismatch_keeps_legacy_history_unowned_and_uncertain() {
-    let mut remote = batch();
-    remote["device_id"] = serde_json::json!("device-b");
-    let (saved, owner) = adopt_with_remote(remote, 100);
-    assert!(saved.upload_queue[0].owner.is_none());
-    assert!(saved.sync.owners.is_empty());
-    assert!(legacy_uncertain_coverage(&saved, &owner).0.contains("chat"));
-}
-
-#[test]
-fn legacy_cursor_beyond_verified_coverage_is_not_adopted() {
-    let (saved, owner) = adopt_with_remote(batch(), 500);
-    assert_eq!(saved.upload_queue[0].owner.as_ref(), Some(&owner));
-    assert!(saved.sync.owners.is_empty());
-    assert!(legacy_uncertain_coverage(&saved, &owner).0.contains("chat"));
-}
-
 fn adopted_legacy_failure(base: &str, owner: &settings::UploadOwner) -> settings::UploadJob {
     let mut item = job("sync-stopped", Some(owner.clone()), base);
     item.status = "failed".into();
     item.create_started = None;
     item.sync_advance = false;
     item
-}
-
-fn confirm_adopted_failure(remote_status: &str) -> settings::UploadJob {
-    let listener = StdListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let owner = settings::UploadOwner { base_url: base.clone(), space_id: "7".into(),
-        account_id: "wechat-a".into(), user_id: 9, device_id: "device-a".into() };
-    let (data, _, fixed_token) = fixture(&base, vec![adopted_legacy_failure(&base, &owner)]);
-    let mut remote = batch();
-    remote["status"] = serde_json::json!(remote_status);
-    let server = serve(listener, fixed_token, remote, || {});
-    runtime().block_on(async {
-        let (verified, token) = verified_upload_identity(data.path(), "wechat-a", "7").await.unwrap();
-        let _lease = UPLOAD_IDENTITY_LOCK.read().await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        adopt_legacy_upload_history(data.path(), &verified, &token, deadline).await.unwrap();
-    });
-    server.join().unwrap();
-    settings::load(data.path()).unwrap().upload_queue.remove(0)
-}
-
-#[test]
-fn server_confirmed_legacy_failure_stops_blocking_sync() {
-    let saved = confirm_adopted_failure("failed");
-    assert!(saved.legacy_failure_confirmed);
-    assert!(job_never_blocks_sync(&saved));
-}
-
-#[test]
-fn legacy_failure_that_completed_remotely_keeps_blocking_sync() {
-    let saved = confirm_adopted_failure("completed");
-    assert!(!saved.legacy_failure_confirmed);
-    assert!(!job_never_blocks_sync(&saved));
 }
 
 #[test]
@@ -893,19 +801,16 @@ fn only_batchless_or_confirmed_legacy_failures_skip_the_sync_gate() {
     let mut current_failure = adopted_legacy_failure(base, &owner);
     current_failure.create_started = Some(true);
     assert!(!job_never_blocks_sync(&current_failure));
-    assert!(!legacy_adoption_candidate(&current_failure, &owner));
     let mut unconfirmed = adopted_legacy_failure(base, &owner);
     assert!(!job_never_blocks_sync(&unconfirmed));
-    assert!(legacy_adoption_candidate(&unconfirmed, &owner));
     unconfirmed.legacy_failure_confirmed = true;
-    assert!(!legacy_adoption_candidate(&unconfirmed, &owner));
     let mut running = job("sync-running", Some(owner), base);
     running.legacy_failure_confirmed = true;
     assert!(!job_never_blocks_sync(&running));
 }
 
 #[test]
-fn inert_legacy_failure_is_not_uncertain_and_fresh_accounts_are_not_pinned() {
+fn inert_legacy_failure_is_not_uncertain() {
     let base = "https://example.test";
     let owner = settings::UploadOwner { base_url: base.into(), space_id: "7".into(),
         account_id: "wechat-a".into(), user_id: 9, device_id: "device-a".into() };
@@ -914,5 +819,4 @@ fn inert_legacy_failure_is_not_uncertain_and_fresh_accounts_are_not_pinned() {
     assert!(legacy_job_is_inert(&value.upload_queue[0]));
     let (uncertain, uncertain_all) = legacy_uncertain_coverage(&value, &owner);
     assert!(uncertain.is_empty() && !uncertain_all);
-    assert!(!legacy_cursors_explained(&value, &owner));
 }

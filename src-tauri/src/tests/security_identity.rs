@@ -50,7 +50,6 @@ fn old_auth_refresh_and_401_responses_cannot_replace_or_clear_new_login() {
     let (_, old_request_generation) = desktop_credentials::load_with_generation(dir.path(), base).unwrap();
     // The same token can be issued again, so byte comparison alone is insufficient.
     desktop_credentials::save(dir.path(), &old).unwrap();
-    assert!(!desktop_credentials::clear_if_access(dir.path(), base, &old.access, old_request_generation).unwrap());
     assert!(!desktop_credentials::clear_if_current(dir.path(), old_request_generation, &old).unwrap());
     assert!(!desktop_credentials::save_if_current(dir.path(), old_request_generation, &old, &credentials(base, "stale-refresh")).unwrap());
     assert!(desktop_credentials::load(dir.path(), base).unwrap() == old);
