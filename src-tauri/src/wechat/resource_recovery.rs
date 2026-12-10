@@ -21,23 +21,6 @@ pub(crate) enum RecoveryReject {
     PageAuthFailed,
 }
 
-impl RecoveryReject {
-    /// These failures stay paused until a new authorization can open the database.
-    pub(crate) fn needs_authorization(self) -> bool {
-        matches!(
-            self,
-            Self::AuthorizationMissing
-                | Self::AuthorizationPermission
-                | Self::AuthorizationOwner
-                | Self::AuthorizationTooLarge
-                | Self::AuthorizationInvalid
-                | Self::AuthorizationMismatch
-                | Self::PageAuthFailed
-                | Self::UnsupportedPlatform
-        )
-    }
-}
-
 #[cfg(unix)]
 fn read_private_passphrase(path: &Path) -> Result<Vec<u8>, RecoveryReject> {
     use std::fs::OpenOptions;
@@ -223,7 +206,7 @@ mod tests {
         assert_eq!(blocked[0].failure, Some(ReadFailure::RecoveryKeyWrite));
         assert!(matches!(
             verify_wechat_backup_read(&account.id, Some(rel), &blocked, None),
-            Err(crate::task_runtime::WechatBackupReadError::Read(_))
+            Err(crate::task_runtime::WechatBackupReadError { reason: crate::task_runtime::RecoveryKind::Read, .. })
         ));
         assert_eq!(
             keys::lookup(&keys::load(&key_store), &account.id, rel),

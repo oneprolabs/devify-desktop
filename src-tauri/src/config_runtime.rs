@@ -40,16 +40,17 @@ pub struct Source {
     /// Databases are readable again. This is not a completed backup.
     #[serde(default)]
     pub recovery_hold: bool,
-    /// The server confirmed a recovered backup that included more than text.
+    /// The server parsed messages in the backup queued after recovery.
     #[serde(default)]
     pub full_backup_resumed: bool,
+    pub recovery_job_id: Option<String>,
     pub scan_index: usize,
     pub scan_remaining: usize,
     pub retry_after: Option<String>,
     pub failures: u32,
     pub last_error: Option<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WechatKeyFailure {
     pub database: String,
     pub confirmed: bool,
@@ -58,6 +59,21 @@ pub struct WechatKeyFailure {
     /// The saved key cannot open this database until authorization is updated.
     #[serde(default)]
     pub authorization_required: bool,
+    #[serde(default)]
+    pub reason: Option<WechatRecoveryReason>,
+    #[serde(default)]
+    pub checked_input: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WechatRecoveryReason {
+    TemporaryFile,
+    Read,
+    Concurrent,
+    PersistentAuth,
+    Authorization,
+    Permission,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -253,20 +269,9 @@ pub fn database_check_allowed(value: &AppSettings, owner: &UploadOwner) -> bool 
 
 pub fn ready(value: &AppSettings, owner: &UploadOwner) -> bool {
     !value.runtime.paused
-        && value
-            .runtime
-            .sources
-            .get(&owner.account_id)
-            .is_some_and(|source| {
-                source.completed
-                    && !source.draft
-                    && source.backup_enabled != Some(false)
-                    && source
-                        .owner
-                        .as_ref()
-                        .is_some_and(|old| same_principal(old, owner))
-                    && source.acknowledged.is_some()
-            })
+        && database_check_allowed(value, owner)
+        && (crate::whatsapp::is_account(&owner.account_id)
+            || value.runtime.sources[&owner.account_id].wechat_key_failure.is_none())
         && !value
             .runtime
             .pending

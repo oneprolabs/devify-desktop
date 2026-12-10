@@ -1,6 +1,15 @@
 use super::*;
 use diagnostics::wechat_backup::{Check, Trigger};
 use task_runtime::WechatBackupRecovery::{Blocked, Resumed, Unchanged};
+use task_runtime::{RecoveryKind, WechatBackupReadError};
+
+fn failed_check(database: &str, reason: RecoveryKind) -> task_runtime::SourceTickError {
+    task_runtime::SourceTickError::WechatCheck {
+        issue: WechatBackupReadError::new(Some(database), reason),
+        input: Some("fixture-input".into()),
+        request: 0,
+    }
+}
 
 #[test]
 fn wechat_diagnostic_identifies_the_gate_blocker_without_exporting_raw_outcomes() {
@@ -29,7 +38,7 @@ fn wechat_diagnostic_identifies_the_gate_blocker_without_exporting_raw_outcomes(
     let mut check = Check::new(Trigger::Background);
     assert!(matches!(
         task_runtime::verify_wechat_backup_read(account, None, &outcomes, Some(&mut check)),
-        Err(task_runtime::WechatBackupReadError::Key(_))
+        Err(WechatBackupReadError { reason: RecoveryKind::Authorization, .. })
     ));
     check.record(temp.path());
 
@@ -41,7 +50,7 @@ fn wechat_diagnostic_identifies_the_gate_blocker_without_exporting_raw_outcomes(
             &outcomes[..2],
             Some(&mut check),
         ),
-        Err(task_runtime::WechatBackupReadError::Read(_))
+        Err(WechatBackupReadError { reason: RecoveryKind::Read | RecoveryKind::TemporaryFile, .. })
     ));
     check.record(temp.path());
 
@@ -53,7 +62,7 @@ fn wechat_diagnostic_identifies_the_gate_blocker_without_exporting_raw_outcomes(
     let mut check = Check::new(Trigger::Background);
     assert!(matches!(
         task_runtime::verify_wechat_backup_read(account, None, &outcomes, Some(&mut check)),
-        Err(task_runtime::WechatBackupReadError::Read(_))
+        Err(WechatBackupReadError { reason: RecoveryKind::Read | RecoveryKind::TemporaryFile, .. })
     ));
     check.record(temp.path());
 
@@ -159,10 +168,11 @@ fn verified_wechat_keys_resume_only_the_affected_backup_from_its_cursor() {
         outcome("message/message_resource.db", "ok"),
         outcome("head_image/head_image.db", "no-key"),
     ];
-    let key_failure = Err(task_runtime::SourceTickError::WechatKey {
-        database: message_db.into(),
-        authorization_required: true,
-        detail: "微信数据库认证失败，需要更新有效授权后才能继续完整备份。".into(),
+    let key_failure = Err(failed_check(message_db, RecoveryKind::Authorization));
+    let first_key_failure = Err(task_runtime::SourceTickError::WechatCheck {
+        issue: WechatBackupReadError::new(Some(message_db), RecoveryKind::Authorization),
+        input: None,
+        request: 0,
     });
     let last_check = || {
         let snapshot = diagnostics::snapshot(data, 0);
@@ -191,7 +201,7 @@ fn verified_wechat_keys_resume_only_the_affected_backup_from_its_cursor() {
         .unwrap();
         settings::load(data).unwrap()
     };
-    let first = record(&key_failure);
+    let first = record(&first_key_failure);
     let source = &first.runtime.sources[&owner.account_id];
     assert_eq!(last_check()["state_after"]["pause"], "observed");
     assert!(!task_runtime::wechat_backup_needs_keys(
@@ -200,12 +210,12 @@ fn verified_wechat_keys_resume_only_the_affected_backup_from_its_cursor() {
     ));
     assert!(source.retry_after.is_some());
     assert!(
-        task_runtime::source_needs_execution(&first, &owner, now, false),
-        "retry without waiting for the regular interval"
+        !task_runtime::source_needs_execution(&first, &owner, now, false),
+        "the backup executor does not retry a blocked database"
     );
     assert!(
         matches!(
-            task_runtime::resume_wechat_backup(data, &owner, &verified, None).unwrap(),
+            task_runtime::resume_wechat_backup(data, &owner, &verified, None, 0).unwrap(),
             Resumed
         ),
         "the next successful read should recover without user action"
@@ -221,15 +231,13 @@ fn verified_wechat_keys_resume_only_the_affected_backup_from_its_cursor() {
     })
     .unwrap();
 
-    record(&key_failure);
-    let read_failure = record(&Err(task_runtime::SourceTickError::Backup(
-        "temporary read error".into(),
-    )));
+    record(&first_key_failure);
+    let read_failure = record(&Err(failed_check(message_db, RecoveryKind::TemporaryFile)));
     assert!(!task_runtime::wechat_backup_needs_keys(
         &owner.account_id,
         &read_failure.runtime.sources[&owner.account_id]
     ));
-    let first_again = record(&key_failure);
+    let first_again = record(&first_key_failure);
     assert!(!task_runtime::wechat_backup_needs_keys(
         &owner.account_id,
         &first_again.runtime.sources[&owner.account_id]
@@ -239,18 +247,16 @@ fn verified_wechat_keys_resume_only_the_affected_backup_from_its_cursor() {
     let log = last_check();
     assert_eq!(log["state_before"]["pause"], "observed");
     assert_eq!(log["state_after"]["pause"], "confirmed");
-    assert!(log["state_after"]["retry_at_ms"].is_i64());
+    assert!(log["state_after"]["retry_at_ms"].is_null());
     assert!(task_runtime::wechat_backup_needs_keys(
         &owner.account_id,
         source
     ));
-    let blocked_after_read_error = record(&Err(task_runtime::SourceTickError::Backup(
-        "temporary read error after confirmation".into(),
-    )));
+    let blocked_after_read_error = record(&Err(failed_check(message_db, RecoveryKind::TemporaryFile)));
     let source = &blocked_after_read_error.runtime.sources[&owner.account_id];
     assert!(
-        task_runtime::wechat_backup_needs_keys(&owner.account_id, source),
-        "a temporary read failure must retain an already-confirmed recovery action"
+        !task_runtime::wechat_backup_needs_keys(&owner.account_id, source),
+        "a later file-read problem must not be advertised as a key failure"
     );
     let retry_after = source.retry_after.clone();
     let later_shard = "message/message_1.db";
@@ -270,7 +276,7 @@ fn verified_wechat_keys_resume_only_the_affected_backup_from_its_cursor() {
         ],
     ] {
         assert!(matches!(
-            task_runtime::resume_wechat_backup(data, &owner, &invalid, None).unwrap(),
+            task_runtime::resume_wechat_backup(data, &owner, &invalid, None, 0).unwrap(),
             Blocked(_)
         ));
     }
@@ -281,7 +287,7 @@ fn verified_wechat_keys_resume_only_the_affected_backup_from_its_cursor() {
     ];
     assert!(matches!(
         task_runtime::verify_wechat_backup_read(&owner.account_id, Some(message_db), &mixed, None),
-        Err(task_runtime::WechatBackupReadError::Read(_))
+        Err(WechatBackupReadError { reason: RecoveryKind::PersistentAuth, .. })
     ));
     assert_eq!(
         settings::load(data).unwrap().runtime.sources[&owner.account_id].retry_after,
@@ -296,18 +302,18 @@ fn verified_wechat_keys_resume_only_the_affected_backup_from_its_cursor() {
         ..owner.clone()
     };
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &other, &verified, None).unwrap(),
+        task_runtime::resume_wechat_backup(data, &other, &verified, None, 0).unwrap(),
         Unchanged
     ));
     let mut check = Check::new(Trigger::Refresh);
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &verified, Some(&mut check)).unwrap(),
+        task_runtime::resume_wechat_backup(data, &owner, &verified, Some(&mut check), 0).unwrap(),
         Resumed
     ));
     check.record(data);
     assert_eq!(last_check()["state_after"]["pause"], "none");
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &verified, None).unwrap(),
+        task_runtime::resume_wechat_backup(data, &owner, &verified, None, 0).unwrap(),
         Unchanged
     ));
 
@@ -379,6 +385,7 @@ fn previously_failed_shard_must_reappear_before_backup_can_resume() {
                     confirmed: true,
                     interrupted: false,
                     authorization_required: true,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -404,15 +411,14 @@ fn previously_failed_shard_must_reappear_before_backup_can_resume() {
     // This is the read gate used before the scheduler plans a new batch.
     let result =
         task_runtime::verify_wechat_backup_read(&owner.account_id, Some(missing), &partial, None);
-    let Err(task_runtime::WechatBackupReadError::Read(error)) = result else {
-        panic!("partial discovery must not be accepted as recovered");
-    };
+    let error = result.expect_err("partial discovery must not be accepted as recovered");
+    assert_eq!(error.reason, RecoveryKind::TemporaryFile);
     task_runtime::record_source_result(
         data,
         &owner,
         original.user_settings_revision,
         false,
-        &Err(task_runtime::SourceTickError::Backup(error)),
+        &Err(task_runtime::SourceTickError::WechatCheck { issue: error, input: Some("absent".into()), request: 0 }),
         None,
     )
     .unwrap();
@@ -423,13 +429,13 @@ fn previously_failed_shard_must_reappear_before_backup_can_resume() {
         missing
     );
     assert!(
-        task_runtime::wechat_backup_needs_keys(&owner.account_id, source),
-        "the recovery action stays available while a required shard is missing"
+        !task_runtime::wechat_backup_needs_keys(&owner.account_id, source),
+        "do not tell the user to change keys for a missing shard"
     );
-    let blocked = || task_runtime::resume_wechat_backup(data, &owner, &partial, None).unwrap();
+    let blocked = || task_runtime::resume_wechat_backup(data, &owner, &partial, None, 0).unwrap();
     assert!(matches!(
         blocked(),
-        Blocked(task_runtime::WechatBackupReadError::Read(_))
+        Blocked(WechatBackupReadError { reason: RecoveryKind::Read | RecoveryKind::TemporaryFile, .. })
     ));
     assert!(
         matches!(blocked(), Blocked(_)),
@@ -448,7 +454,7 @@ fn previously_failed_shard_must_reappear_before_backup_can_resume() {
         outcome("message/message_resource.db"),
     ];
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &complete, None).unwrap(),
+        task_runtime::resume_wechat_backup(data, &owner, &complete, None, 0).unwrap(),
         Resumed
     ));
 }
@@ -476,6 +482,7 @@ fn attachment_index_stays_required_and_a_long_pause_can_still_resume() {
                     confirmed: true,
                     interrupted: false,
                     authorization_required: true,
+                    ..Default::default()
                 }),
                 failures: 62,
                 last_error: Some("paused".into()),
@@ -499,7 +506,7 @@ fn attachment_index_stays_required_and_a_long_pause_can_still_resume() {
         error: None,
         wal: None,
         output: None,
-        failure: None,
+        failure: (status == "no-key").then_some(decrypt::ReadFailure::KeyMissing),
     };
     let blocked = [
         outcome("session/session.db", "ok"),
@@ -508,21 +515,18 @@ fn attachment_index_stays_required_and_a_long_pause_can_still_resume() {
     ];
     assert!(matches!(
         task_runtime::verify_wechat_backup_read(&owner.account_id, Some(resource), &blocked, None),
-        Err(task_runtime::WechatBackupReadError::Key(_))
+        Err(WechatBackupReadError { reason: RecoveryKind::Authorization, .. })
     ));
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &blocked, None).unwrap(),
+        task_runtime::resume_wechat_backup(data, &owner, &blocked, None, 0).unwrap(),
         Blocked(_)
     ));
     let paused = settings::load(data).unwrap();
     let source = &paused.runtime.sources[&owner.account_id];
-    assert!(task_runtime::wechat_backup_needs_keys(&owner.account_id, source));
+    assert!(!task_runtime::wechat_backup_needs_keys(&owner.account_id, source));
     assert_eq!(source.failures, 62);
     assert!(task_runtime::legacy_review_due(&owner.account_id, source));
     assert_eq!(paused.sync.cursors[&owner.account_id]["chat"].time, cursor.time);
-    assert_eq!(task_runtime::retry_delay_seconds(62, true), 1800);
-    assert_eq!(task_runtime::retry_delay_seconds(0, false), 5);
-    assert_eq!(task_runtime::retry_delay_seconds(8, false), 300);
 
     let readable = [
         outcome("session/session.db", "ok"),
@@ -530,7 +534,7 @@ fn attachment_index_stays_required_and_a_long_pause_can_still_resume() {
         outcome(resource, "ok"),
     ];
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &readable, None).unwrap(),
+        task_runtime::resume_wechat_backup(data, &owner, &readable, None, 0).unwrap(),
         Resumed
     ));
     let resumed = settings::load(data).unwrap();
@@ -542,61 +546,29 @@ fn attachment_index_stays_required_and_a_long_pause_can_still_resume() {
 }
 
 #[test]
-fn recovery_policy_matches_the_six_failure_classes() {
+fn recovery_classifies_permissions_and_uncertain_auth_separately() {
     use crate::wechat::decrypt::ReadFailure;
     use crate::wechat::resource_recovery::RecoveryReject;
-    let temporary = [
-        ReadFailure::FileMissing,
-        ReadFailure::ShortRead,
-        ReadFailure::ReadIo,
-        ReadFailure::SourceChanged,
-        ReadFailure::SnapshotIo,
-        ReadFailure::Wal,
-        ReadFailure::RecoveryKeyWrite,
-    ];
-    for failure in temporary {
-        assert!(!task_runtime::retry_needs_authorization(Some(failure)));
-        assert!(task_runtime::retry_delay_seconds(1, false) <= 300);
+    let classify = task_runtime::classify_recovery;
+    let page_auth = |recovery| Some(ReadFailure::PageOneAuth { salt_changed: Some(true), recovery });
+    for (reason, expected) in [
+        (RecoveryReject::AuthorizationMissing, RecoveryKind::Authorization),
+        (RecoveryReject::AuthorizationMismatch, RecoveryKind::Authorization),
+        (RecoveryReject::PageAuthFailed, RecoveryKind::Authorization),
+        (RecoveryReject::AuthorizationUnreadable, RecoveryKind::Read),
+        (RecoveryReject::AuthorizationPermission, RecoveryKind::Permission),
+        (RecoveryReject::AuthorizationOwner, RecoveryKind::Permission),
+    ] {
+        assert_eq!(classify(page_auth(Some(reason))), expected);
     }
-    let invalid = [
-        RecoveryReject::AuthorizationMissing,
-        RecoveryReject::AuthorizationPermission,
-        RecoveryReject::AuthorizationOwner,
-        RecoveryReject::AuthorizationInvalid,
-        RecoveryReject::AuthorizationMismatch,
-        RecoveryReject::PageAuthFailed,
-    ];
-    for reason in invalid {
-        let failure = ReadFailure::PageOneAuth {
-            salt_changed: Some(true),
-            recovery: Some(reason),
-        };
-        assert!(task_runtime::retry_needs_authorization(Some(failure)));
-        assert_eq!(task_runtime::retry_delay_seconds(62, true), 1800);
-    }
-    let unreadable = ReadFailure::PageOneAuth {
-        salt_changed: Some(true),
-        recovery: Some(RecoveryReject::AuthorizationUnreadable),
-    };
-    assert!(!task_runtime::retry_needs_authorization(Some(unreadable)));
-    assert_eq!(
-        task_runtime::classify_recovery(Some(ReadFailure::PageOneAuth {
-            salt_changed: Some(true),
-            recovery: None,
-        })),
-        task_runtime::RecoveryKind::PersistentAuth
-    );
-    assert_eq!(
-        task_runtime::classify_recovery(Some(ReadFailure::RecoveryKeyChanged)),
-        task_runtime::RecoveryKind::Concurrent
-    );
-    assert_eq!(
-        task_runtime::classify_recovery(Some(ReadFailure::PermissionDenied)),
-        task_runtime::RecoveryKind::Read
-    );
-    assert!(task_runtime::retry_needs_authorization(Some(
-        ReadFailure::KeyMissing
-    )));
+    assert_eq!(classify(page_auth(None)), RecoveryKind::PersistentAuth);
+    assert_eq!(classify(Some(ReadFailure::KeyMissing)), RecoveryKind::Authorization);
+    assert_eq!(classify(Some(ReadFailure::PermissionDenied)), RecoveryKind::Permission);
+    assert_eq!(classify(Some(ReadFailure::SourceChanged)), RecoveryKind::TemporaryFile);
+    assert_eq!(classify(Some(ReadFailure::Wal)), RecoveryKind::Read);
+    assert_eq!(classify(Some(ReadFailure::RecoveryKeyChanged)), RecoveryKind::Concurrent);
+    assert_eq!((0..5).map(task_runtime::retry_delay_seconds).collect::<Vec<_>>(),
+        [Some(5), Some(15), Some(60), None, None]);
 }
 
 #[test]
@@ -634,6 +606,7 @@ fn immediate_retry_checks_the_database_while_upload_is_deferred() {
             confirmed: true,
             interrupted: false,
             authorization_required: true,
+            ..Default::default()
         }),
         failures: 62,
         recovery_requested: true,
@@ -684,6 +657,7 @@ fn scheduler_follows_the_saved_retry_instead_of_waiting_thirty_seconds() {
             confirmed: true,
             interrupted: false,
             authorization_required: false,
+            ..Default::default()
         }),
         recovery_review: task_runtime::RECOVERY_REVIEW,
         ..Default::default()
@@ -705,38 +679,17 @@ fn scheduler_follows_the_saved_retry_instead_of_waiting_thirty_seconds() {
 }
 
 #[test]
-fn database_replacement_wakes_once_until_the_debounce_window_passes() {
+fn replacement_is_compared_with_the_saved_check_and_must_settle() {
     use std::time::{Duration, Instant};
+    let compare = task_runtime::changed_input_due;
     let account = "wxid_replacement_fixture";
     let start = Instant::now();
-    let current = |inode, salt: &str| {
-        vec![("message/message_resource.db".into(), inode, salt.into())]
-    };
-    assert!(!task_runtime::note_database_replacement(
-        account,
-        &current(1, "salt-a"),
-        start
-    ));
-    assert!(!task_runtime::note_database_replacement(
-        account,
-        &current(1, "salt-a"),
-        start + Duration::from_secs(1)
-    ));
-    assert!(task_runtime::note_database_replacement(
-        account,
-        &current(2, "salt-b"),
-        start + Duration::from_secs(1)
-    ));
-    assert!(!task_runtime::note_database_replacement(
-        account,
-        &current(3, "salt-c"),
-        start + Duration::from_secs(2)
-    ));
-    assert!(task_runtime::note_database_replacement(
-        account,
-        &current(3, "salt-c"),
-        start + Duration::from_secs(17)
-    ));
+    assert!(!compare(account, "a", "a", start));
+    assert!(!compare(account, "a", "b", start));
+    assert!(!compare(account, "a", "c", start + Duration::from_secs(14)));
+    assert!(!compare(account, "a", "c", start + Duration::from_secs(15)));
+    assert!(compare(account, "a", "c", start + Duration::from_secs(29)));
+    assert!(!compare(account, "c", "c", start + Duration::from_secs(44)));
 }
 
 #[test]
@@ -761,6 +714,7 @@ fn missing_attachment_index_keeps_the_pause_and_the_cursor() {
                     confirmed: true,
                     interrupted: false,
                     authorization_required: false,
+                    ..Default::default()
                 }),
                 failures: 62,
                 ..Default::default()
@@ -788,17 +742,26 @@ fn missing_attachment_index_keeps_the_pause_and_the_cursor() {
         outcome("session/session.db"),
         outcome("message/message_0.db"),
     ];
+    let mut mixed = without_index.to_vec();
+    mixed[1].status = "failed".into();
+    let mut index_failure = outcome("message/message_resource.db");
+    index_failure.status = "no-key".into();
+    index_failure.failure = Some(decrypt::ReadFailure::KeyMissing);
+    mixed.push(index_failure);
+    let expected = Some("message/message_resource.db");
+    let issue = task_runtime::verify_wechat_backup_read(&owner.account_id, expected, &mixed, None).unwrap_err();
+    assert_eq!(issue.database.as_deref(), expected);
     assert!(matches!(
         task_runtime::verify_wechat_backup_read(
             &owner.account_id,
-            Some("message/message_resource.db"),
+            expected,
             &without_index,
             None
         ),
-        Err(task_runtime::WechatBackupReadError::Read(_))
+        Err(WechatBackupReadError { reason: RecoveryKind::Read | RecoveryKind::TemporaryFile, .. })
     ));
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &without_index, None).unwrap(),
+        task_runtime::resume_wechat_backup(data, &owner, &without_index, None, 0).unwrap(),
         Blocked(_)
     ));
     let paused = settings::load(data).unwrap();
@@ -809,7 +772,7 @@ fn missing_attachment_index_keeps_the_pause_and_the_cursor() {
     let mut indexed = without_index.to_vec();
     indexed.push(outcome("message/message_resource.db"));
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &indexed, None).unwrap(),
+        task_runtime::resume_wechat_backup(data, &owner, &indexed, None, 0).unwrap(),
         Resumed
     ));
     let resumed = settings::load(data).unwrap();
@@ -832,7 +795,7 @@ fn undiscovered_attachment_index_does_not_block_readable_chats() {
         error: None,
         wal: None,
         output: None,
-        failure: None,
+        failure: (status == "no-key").then_some(decrypt::ReadFailure::KeyMissing),
     };
     let chats = [
         outcome("session/session.db", "ok"),
@@ -843,69 +806,56 @@ fn undiscovered_attachment_index_does_not_block_readable_chats() {
     missing_key.push(outcome("message/message_resource.db", "no-key"));
     assert!(matches!(
         task_runtime::verify_wechat_backup_read(account, None, &missing_key, None),
-        Err(task_runtime::WechatBackupReadError::Key(_))
+        Err(WechatBackupReadError { reason: RecoveryKind::Authorization, .. })
     ));
     let mut unreadable = chats.to_vec();
     unreadable.push(outcome("message/message_resource.db", "failed"));
     assert!(matches!(
         task_runtime::verify_wechat_backup_read(account, None, &unreadable, None),
-        Err(task_runtime::WechatBackupReadError::Read(_))
+        Err(WechatBackupReadError { reason: RecoveryKind::Read | RecoveryKind::TemporaryFile, .. })
     ));
 }
 
 #[test]
-fn recovered_database_is_not_a_completed_backup_until_the_server_stores_it() {
+fn only_the_linked_nonempty_batch_confirms_recovered_backup() {
     let mut source = config_runtime::Source {
+        key_recovery_pending: true,
         recovery_hold: true,
+        recovery_job_id: Some("new".into()),
         ..Default::default()
     };
     assert_eq!(task_runtime::recovery_phase("wx", &source), "recovered");
-    task_runtime::note_confirmed_backup(&mut source, "text", 3);
+    task_runtime::note_confirmed_backup(&mut source, "old", 3);
+    task_runtime::note_confirmed_backup(&mut source, "new", 0);
+    assert!(source.recovery_hold);
     assert!(!source.full_backup_resumed);
-    assert_eq!(task_runtime::recovery_phase("wx", &source), "idle");
-    source.recovery_hold = true;
-    task_runtime::note_confirmed_backup(&mut source, "images", 0);
-    assert!(!source.full_backup_resumed);
-    source.recovery_hold = true;
-    task_runtime::note_confirmed_backup(&mut source, "images", 4);
+    task_runtime::note_confirmed_backup(&mut source, "new", 4);
     assert!(source.full_backup_resumed);
+    assert!(source.key_recovery_pending, "one parsed batch must not stop the scan");
     assert_eq!(task_runtime::recovery_phase("wx", &source), "backup_succeeded");
-    source.full_backup_resumed = false;
-    task_runtime::note_confirmed_backup(&mut source, "all", 9);
-    assert!(!source.full_backup_resumed);
+    source.recovery_job_id = None;
+    assert_eq!(task_runtime::recovery_phase("wx", &source), "recovered", "no receipt for a legacy success flag");
 }
 
 #[test]
-fn paused_backup_can_still_request_a_database_check() {
-    let owner = settings::UploadOwner {
-        account_id: "wxid_paused".into(),
-        user_id: 1,
-        device_id: "device".into(),
-        space_id: "space".into(),
-        base_url: "https://example.invalid".into(),
-    };
-    let mut value = settings::AppSettings::default();
-    value.runtime.paused = true;
-    value.runtime.pending.push(config_runtime::Mutation {
-        owner: owner.clone(),
-        body: serde_json::json!({}),
-    });
-    value.runtime.sources.insert(
-        owner.account_id.clone(),
-        config_runtime::Source {
-            owner: Some(owner.clone()),
-            completed: true,
-            acknowledged: Some(serde_json::json!({})),
-            wechat_key_failure: Some(config_runtime::WechatKeyFailure {
-                database: "message/message_resource.db".into(),
-                confirmed: true,
-                interrupted: false,
-                authorization_required: true,
-            }),
+fn paused_backup_saves_the_retry_deadline_without_reopening_upload() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    let owner = identity(data, 1);
+    let database = "message/message_resource.db";
+    let value = settings::update(data, |value| {
+        config_runtime::set_backup_enabled(value, false);
+        value.runtime.pending.push(config_runtime::Mutation {
+            owner: owner.clone(), body: serde_json::json!({}),
+        });
+        value.runtime.sources.insert(owner.account_id.clone(), config_runtime::Source {
+            owner: Some(owner.clone()), completed: true, acknowledged: Some(serde_json::json!({})),
+            wechat_key_failure: Some(config_runtime::WechatKeyFailure { database: database.into(), ..Default::default() }),
             recovery_requested: true,
             ..Default::default()
-        },
-    );
+        });
+        Ok(())
+    }).unwrap();
     assert!(config_runtime::database_check_allowed(&value, &owner));
     assert!(!config_runtime::ready(&value, &owner));
     let source = &value.runtime.sources[&owner.account_id];
@@ -914,13 +864,29 @@ fn paused_backup_can_still_request_a_database_check() {
         source,
         chrono::Utc::now()
     ));
+    let error = Err(failed_check(database, RecoveryKind::TemporaryFile));
+    task_runtime::record_source_result(data, &owner, value.user_settings_revision, false, &error, None).unwrap();
+    let after = settings::load(data).unwrap();
+    let source = &after.runtime.sources[&owner.account_id];
+    assert!(!source.recovery_requested);
+    assert!(source.retry_after.is_some());
+    assert!(!task_runtime::recovery_check_due(&owner.account_id, source, Utc::now()));
+    assert!(after.runtime.paused);
+    assert!(!config_runtime::ready(&after, &owner));
+    assert!(after.upload_queue.is_empty());
+
+    let mut edited = after.clone();
+    edited.chat.sync_interval_seconds += 300;
+    invalidate_unsent_backups(&after, &mut edited);
+    let edited_source = &edited.runtime.sources[&owner.account_id];
+    assert_eq!(edited_source.retry_after, source.retry_after);
+    assert_eq!(edited_source.failures, source.failures);
 }
 
 #[test]
 fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
     use crate::wechat::decrypt::ReadFailure;
     use crate::wechat::resource_recovery::RecoveryReject;
-    use std::time::{Duration, Instant};
     let salt_auth = ReadFailure::PageOneAuth {
         salt_changed: Some(true),
         recovery: Some(RecoveryReject::PageAuthFailed),
@@ -936,7 +902,7 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
     let file_change = task_runtime::recovery_detail(task_runtime::classify_recovery(Some(
         ReadFailure::SourceChanged,
     )));
-    assert_eq!(file_change, "微信数据库文件正在变化，将自动重试。");
+    assert_eq!(file_change, "微信数据文件暂不可读，请稍后重新检查。");
     assert_ne!(
         file_change,
         task_runtime::recovery_detail(task_runtime::RecoveryKind::Authorization)
@@ -949,7 +915,7 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
         account_id: "wxid_neighbor".into(),
         ..owner.clone()
     };
-    let whatsapp = "123@s.whatsapp.net";
+    let whatsapp = "12025550123@s.whatsapp.net";
     let resource = "message/message_resource.db";
     let cursor = settings::SyncCursor {
         time: 100,
@@ -971,6 +937,7 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
                     confirmed: true,
                     interrupted: false,
                     authorization_required: true,
+                    ..Default::default()
                 }),
                 failures: 62,
                 last_error: Some("paused".into()),
@@ -991,6 +958,7 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
         value.runtime.sources.insert(
             whatsapp.into(),
             config_runtime::Source {
+                recovery_requested: true,
                 last_error: Some("independent source error".into()),
                 ..Default::default()
             },
@@ -1015,7 +983,7 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
         error: None,
         wal: None,
         output: None,
-        failure: None,
+        failure: (status == "no-key").then_some(decrypt::ReadFailure::KeyMissing),
     };
     let blocked = [
         outcome("session/session.db", "ok"),
@@ -1031,7 +999,7 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
         chrono::Utc::now()
     ));
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &blocked, None).unwrap(),
+        task_runtime::resume_wechat_backup(data, &owner, &blocked, None, 0).unwrap(),
         Blocked(_)
     ));
     let still = settings::load(data).unwrap();
@@ -1039,17 +1007,9 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
     assert_eq!(still.sync.cursors[&owner.account_id]["chat"].local_id, 2);
 
     let revision = still.user_settings_revision;
-    let auth = task_runtime::SourceTickError::WechatKey {
-        database: resource.into(),
-        authorization_required: true,
-        detail: task_runtime::recovery_detail(task_runtime::RecoveryKind::Authorization).into(),
-    };
+    let auth = failed_check(resource, RecoveryKind::Authorization);
     task_runtime::record_source_result(data, &owner, revision, false, &Err(auth), None).unwrap();
-    let changed = task_runtime::SourceTickError::WechatKey {
-        database: resource.into(),
-        authorization_required: false,
-        detail: file_change.into(),
-    };
+    let changed = failed_check(resource, RecoveryKind::TemporaryFile);
     let revision = settings::load(data).unwrap().user_settings_revision;
     task_runtime::record_source_result(data, &owner, revision, false, &Err(changed), None).unwrap();
     let recorded = settings::load(data).unwrap();
@@ -1064,6 +1024,11 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
         recorded.runtime.sources[whatsapp].last_error.as_deref(),
         Some("independent source error")
     );
+    assert!(!task_runtime::recovery_check_due(
+        whatsapp,
+        &recorded.runtime.sources[whatsapp],
+        Utc::now()
+    ));
     assert!(recorded.runtime.sources[&neighbor.account_id]
         .wechat_key_failure
         .is_none());
@@ -1071,41 +1036,10 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
         &recorded, &neighbor, now, false
     ));
 
-    let watch = "wxid_accept_replace";
-    let start = Instant::now();
-    let files = |inode, salt: &str| vec![(resource.to_string(), inode, salt.to_string())];
-    assert!(!task_runtime::note_database_replacement(
-        watch,
-        &files(7, "salt-old"),
-        start
-    ));
-    assert!(task_runtime::note_database_replacement(
-        watch,
-        &files(8, "salt-new"),
-        start + Duration::from_secs(1)
-    ));
-    settings::update(data, |value| {
-        let source = value.runtime.sources.get_mut(&owner.account_id).unwrap();
-        task_runtime::request_replacement_recheck(source);
-        Ok(())
-    })
-    .unwrap();
-    let replaced = settings::load(data).unwrap();
-    let source = &replaced.runtime.sources[&owner.account_id];
-    assert!(source.recovery_requested);
-    assert!(source.retry_after.is_none());
-    assert!(source.wechat_key_failure.is_some());
-    assert!(task_runtime::recovery_check_due(
-        &owner.account_id,
-        source,
-        chrono::Utc::now()
-    ));
-
     settings::update(data, |value| {
         let source = value.runtime.sources.get_mut(&owner.account_id).unwrap();
         source.retry_after = Some("2099-01-01T00:00:00Z".into());
         source.recovery_requested = false;
-        source.full_backup_resumed = true;
         task_runtime::request_user_retry(source)?;
         assert!(task_runtime::request_user_retry(
             value.runtime.sources.get_mut(&neighbor.account_id).unwrap()
@@ -1119,7 +1053,7 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
     assert_eq!(task_runtime::recovery_phase(&owner.account_id, source), "submitted");
     assert!(source.wechat_key_failure.is_some());
     assert!(!source.full_backup_resumed);
-    assert!(source.retry_after.is_none());
+    assert_eq!(source.retry_after.as_deref(), Some("2099-01-01T00:00:00Z"));
     assert!(task_runtime::recovery_check_due(
         &owner.account_id,
         source,
@@ -1137,16 +1071,9 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
         outcome(resource, "ok"),
     ];
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &readable, None).unwrap(),
+        task_runtime::resume_wechat_backup(data, &owner, &readable, None, 0).unwrap(),
         Resumed
     ));
-    settings::update(data, |value| {
-        task_runtime::finish_recovery_request(
-            value.runtime.sources.get_mut(&owner.account_id).unwrap(),
-        );
-        Ok(())
-    })
-    .unwrap();
     let resumed = settings::load(data).unwrap();
     let source = &resumed.runtime.sources[&owner.account_id];
     assert!(source.wechat_key_failure.is_none());
@@ -1181,7 +1108,8 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
         vec![3, 4, 5]
     );
     let mut succeeded = source.clone();
-    task_runtime::note_confirmed_backup(&mut succeeded, &resumed.backup.attachments, 3);
+    succeeded.recovery_job_id = Some(job.id.clone());
+    task_runtime::note_confirmed_backup(&mut succeeded, &job.id, 3);
     assert!(succeeded.full_backup_resumed);
     assert_eq!(
         task_runtime::recovery_phase(&owner.account_id, &succeeded),

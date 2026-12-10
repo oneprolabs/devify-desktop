@@ -137,6 +137,45 @@ fn same_batch_on_another_server_and_ownerless_jobs_are_never_completed() {
 }
 
 #[test]
+fn only_nonempty_completion_of_the_new_recovery_job_updates_the_source() {
+    for (id, status, count, confirmed) in [
+        ("older", "completed", 4, false),
+        ("after-recovery", "completed", 0, false),
+        ("after-recovery", "failed", 4, false),
+        ("after-recovery", "completed", 4, true),
+    ] {
+        let listener = StdListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (data, owner, access) = fixture(&base, Vec::new());
+        let snapshot = job(id, Some(owner.clone()), &base);
+        settings::update(data.path(), |value| {
+            value.upload_queue.push(snapshot.clone());
+            value.runtime.sources.insert(owner.account_id.clone(), config_runtime::Source {
+                owner: Some(owner.clone()),
+                recovery_hold: true,
+                recovery_job_id: Some("after-recovery".into()),
+                ..Default::default()
+            });
+            Ok(())
+        }).unwrap();
+        let mut response = batch();
+        response["status"] = status.into();
+        response["message_count"] = count.into();
+        let server = serve(listener, access, response, || {});
+        runtime().block_on(async {
+            let (verified, token) = verified_upload_identity(data.path(), "wechat-a", "7").await.unwrap();
+            let _lease = UPLOAD_IDENTITY_LOCK.read().await;
+            reconcile_owned_job(data.path(), &verified, &token, &snapshot).await.unwrap();
+        });
+        server.join().unwrap();
+        let saved = settings::load(data.path()).unwrap();
+        let source = &saved.runtime.sources[&owner.account_id];
+        assert_eq!(source.full_backup_resumed, confirmed, "{id} {status} {count}");
+        assert_eq!(source.recovery_hold, !confirmed);
+    }
+}
+
+#[test]
 fn remote_identity_and_concurrent_cursor_changes_fail_closed() {
     // Validate every required remote attribute, including same-space different user/device.
     let owner = settings::UploadOwner { base_url: "https://example.test".into(), space_id: "7".into(),

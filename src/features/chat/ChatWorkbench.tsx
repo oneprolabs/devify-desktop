@@ -288,6 +288,12 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   const refreshAccountId = refreshAccount?.id;
   const refreshIsWechat = Boolean(refreshAccount && (refreshAccount.source ?? 'wechat') === 'wechat');
   const refreshIssue = refreshError?.accountId === refreshAccountId ? refreshError?.issue : undefined;
+  const recoveryPhase = runtime.sources?.find(source => source.account_id === refreshAccountId)?.recovery_phase;
+  useEffect(() => {
+    if (recoveryPhase === 'recovered' || recoveryPhase === 'backup_succeeded') {
+      setRefreshError(current => current && current.accountId === refreshAccountId && current.issue.needsKeys ? null : current);
+    }
+  }, [recoveryPhase, refreshAccountId]);
   const [avatarRevisions, setAvatarRevisions] = useState<Partial<Record<string, number>>>({});
   useEffect(() => {
     if (!isTauri()) return;
@@ -322,7 +328,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
     try {
       let revision: string | undefined;
       if (refreshIsWechat) {
-        const result = await syncWechatForRefresh(id);
+        const result = await syncWechatForRefresh(id, mode === 'automatic' ? 'automatic' : 'manual');
         if (!isCurrent() || generation !== loadGeneration.current) return;
         const { issue } = result;
         if (issue) { setRefreshError({ accountId: id, issue }); return; }
@@ -346,12 +352,12 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
     }
   }, [visible, refreshScope, loading, refreshAccountId, refreshIsWechat, refreshIssue, load]);
   useEffect(() => {
-    if (!isTauri() || !visible || !refreshIsWechat || refreshIssue?.needsKeys) return;
+    if (!isTauri() || !visible || !refreshIsWechat || (refreshIssue?.needsKeys && recoveryPhase !== 'failed')) return;
     const timer = window.setInterval(() => {
       if (!document.hidden) void refreshSessions('automatic');
     }, 30_000);
     return () => window.clearInterval(timer);
-  }, [visible, refreshIsWechat, refreshIssue?.needsKeys, refreshSessions]);
+  }, [visible, refreshIsWechat, refreshIssue?.needsKeys, recoveryPhase, refreshSessions]);
 
   const retryLoad = () => {
     if (loading || refreshing) return;

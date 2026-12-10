@@ -518,10 +518,15 @@ export async function runConnectorE2E(task, base = 'http://localhost:1420', page
   assert.ok(await page.evaluate(() => Boolean(document.querySelector('.wizard-shared-plan-summary'))), 'wizard initially confirms the current shared schedule');
   await click('修改统一设置');
   await page.evaluate(() => { window.__E2E__.saveDelay = 500; });
-  await page.click('loc=role:switch[name="所有平台自动备份"]');
+  const sharedBackup = 'loc=role:switch[name="所有平台自动备份"]';
+  await page.click(sharedBackup);
   assert.equal(await page.evaluate(() => document.querySelector('.wizard-backup-page .primary').disabled), true, 'pending saves block Next');
   await ready('下一步');
+  assert.equal(await page.evaluate(() => [...document.querySelectorAll('.wizard-backup-page button')]
+    .find(button => button.textContent.trim() === '5 分钟').matches(':disabled')), true, 'a paused backup keeps its schedule controls read-only');
   await page.evaluate(() => { window.__E2E__.saveDelay = 0; });
+  await page.click(sharedBackup);
+  await ready('5 分钟');
   await click('5 分钟'); await ready('下一步');
   await page.click('loc=role:switch[name="限制上传时间"]'); await ready('下一步');
   await click('只在此时段上传'); await ready('下一步');
@@ -988,14 +993,38 @@ export async function runWechatBackupKeyRecoveryUiE2E(task, base, pageLabel = 'p
   await click('任务');
   await page.waitForSelector('.task-runtime-page');
   assert.equal(await page.evaluate(() => document.querySelector('.task-setup-notice [role="alert"]')), null);
-  await page.evaluate(() => {
-    const state = window.__E2E__;
-    state.runtime.sources.find(source => source.platform === 'wechat').backup_needs_keys = true;
-    state.runtime.revision += 1;
-    window.__TASK_EMIT__();
-  });
-  await page.waitForFunction(() => document.querySelector('.task-setup-notice [role="alert"]')
-    ?.textContent.includes('微信备份已暂停，请更新密钥'));
+  const phase = async (recovery_phase, recovery_reason, text, paused = false) => {
+    await page.evaluate(({ recovery_phase, recovery_reason, paused }) => {
+      const state = window.__E2E__;
+      Object.assign(state.runtime.sources.find(source => source.platform === 'wechat'),
+        { backup_needs_keys:recovery_reason==='authorization', recovery_phase, recovery_reason });
+      state.runtime.paused = paused;
+      state.runtime.revision += 1;
+      window.__TASK_EMIT__();
+    }, { recovery_phase, recovery_reason, paused });
+    await page.waitForFunction(text => document.querySelector('.task-setup-notice p')?.textContent.includes(text), text);
+  };
+  const canUpdateKey = () => page.evaluate(() => [...document.querySelectorAll('.task-setup-notice button')]
+    .some(button => button.textContent.trim() === '更新微信密钥'));
+  for (const [reason, copy] of [
+    ['temporary_file', '数据文件暂不可读'],
+    ['permission', '检查读取权限'],
+    ['persistent_auth', '暂未确认是否需要更新密钥'],
+  ]) {
+    await phase('failed', reason, copy, true);
+    assert.equal(await canUpdateKey(), false, reason);
+  }
+  await click('重新检查');
+  await page.waitForFunction(() => document.querySelector('.task-setup-notice p')?.textContent.includes('已提交恢复检查'));
+  assert.deepEqual(await page.evaluate(() => window.__E2E__.calls.filter(call => call.command === 'wechat_backup_retry').map(call => call.args)),
+    [{ accountId:'e2e-wechat' }]);
+  await phase('checking', 'temporary_file', '正在检查微信数据库', true);
+  await phase('recovered', null, '自动备份仍处于暂停', true);
+  await phase('recovered', null, '等待续传');
+  await phase('backup_succeeded', null, '服务端已解析本次续传的消息');
+  assert.equal(await page.evaluate(() => document.querySelector('.task-setup-notice p').textContent.includes('图片和附件')), false);
+  await phase('failed', 'authorization', '当前密钥无法读取所需的微信数据');
+  assert.equal(await canUpdateKey(), true);
   await click('更新微信密钥');
   await page.waitForSelector('.wechat-wizard #wizard-method');
   await page.click('loc=role:button[name*="导入密钥"]');
@@ -1023,7 +1052,8 @@ export async function runWechatBackupKeyRecoveryUiE2E(task, base, pageLabel = 'p
     const state = window.__E2E__;
     state.wechatSyncOutcomes = null;
     state.wechatBackupReadError = null;
-    state.runtime.sources.find(source => source.platform === 'wechat').backup_needs_keys = false;
+    Object.assign(state.runtime.sources.find(source => source.platform === 'wechat'),
+      {backup_needs_keys:false, recovery_phase:'recovered', recovery_reason:null});
     state.runtime.revision += 1;
     window.__TASK_EMIT__();
   });
@@ -1060,6 +1090,7 @@ export async function runChatRefreshUiE2E(task, base = 'http://127.0.0.1:1437', 
       {rel:'session/session.db',status:'ok',error:null},
       {rel:'message/message_0.db',status:'no-key',error:'旧 salt sensitive-test-salt：数据库已重新加密，需重新提取密钥。'},
     ];
+    window.__E2E__.wechatChatReadError = {kind:'key',reason:'authorization',detail:'微信密钥需要更新'};
     return window.__E2E__.calls.length;
   });
   await page.click(refresh, {label:'刷新当前微信会话'});
@@ -1093,7 +1124,10 @@ export async function runChatRefreshUiE2E(task, base = 'http://127.0.0.1:1437', 
   await page.waitForSelector('.wx-setup-file');
   await click('手动输入密钥');
   await page.fill('#wx-manual-key', 'ab'.repeat(32));
-  await page.evaluate(() => { window.__E2E__.wechatSyncOutcomes = null; });
+  await page.evaluate(() => {
+    window.__E2E__.wechatSyncOutcomes = null;
+    window.__E2E__.wechatChatReadError = null;
+  });
   await click('导入并校验');
   await ready('返回聊天');
   await click('返回聊天');

@@ -23,12 +23,14 @@ export function localRefreshError(reason: unknown): WechatRefreshIssue {
   };
 }
 
-export async function syncWechatForRefresh(accountId: string, recoveringKeys = false): Promise<WechatRefreshResult> {
+export async function syncWechatForRefresh(accountId: string, mode: 'manual' | 'automatic' | 'recovery' = 'manual'): Promise<WechatRefreshResult> {
   try {
-    const { outcomes, revision, backup_read_error } = await invoke<WechatSyncResponse>('wechat_sync', { accountId });
-    const backupIssue = recoveringKeys ? backup_read_error : null;
-    const classified = classifyWechatRefresh(outcomes, backupIssue?.kind === 'key');
-    if (backupIssue?.kind === 'read' && (!classified?.wal || classified.error !== backupIssue.detail)) {
+    const { outcomes, revision, backup_read_error, chat_read_error } = await invoke<WechatSyncResponse>('wechat_sync', {
+      accountId, ...(mode !== 'manual' && { mode }),
+    });
+    const backupIssue = mode === 'recovery' ? backup_read_error : null;
+    const classified = classifyWechatRefresh(outcomes, backupIssue?.reason ?? chat_read_error?.reason);
+    if (backupIssue && !backupIssue.reason && (!classified?.wal || classified.error !== backupIssue.detail)) {
       return { issue: localRefreshError(backupIssue.detail) };
     }
     if (!classified) return { revision };
@@ -36,7 +38,8 @@ export async function syncWechatForRefresh(accountId: string, recoveringKeys = f
       needsKeys: classified.needsKeys,
       title: t(classified.title),
       message: t(classified.message),
-      detail: classified.error ? `${t(classified.kind || '数据库')}：${errorText(classified.error)}` : undefined,
+      detail: classified.error ? `${t(classified.kind || '数据库')}：${errorText(classified.error)}`
+        : backupIssue?.detail ? errorText(backupIssue.detail) : undefined,
     } };
   } catch (reason) {
     if (nativeErrorCode(reason) === 'WECHAT_ACCOUNT_UNAVAILABLE') {

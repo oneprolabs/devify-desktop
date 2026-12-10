@@ -174,7 +174,7 @@ fn pipeline_decrypts_and_reads_sessions_and_messages() {
     let again = decrypt::decrypt_account(&work.join("app-data"), &account, &store, false, false);
     assert!(again.iter().all(|o| o.status == "cached"));
 
-    // A wrong key must fail on page 1 and must not leave a partial file behind.
+    // A wrong key is rejected before decryption and must not leave a partial file behind.
     let mut wrong = KeyStore::default();
     for db in &account.dbs {
         let salt = hex::decode(db.salt.as_ref().unwrap()).unwrap();
@@ -189,8 +189,15 @@ fn pipeline_decrypts_and_reads_sessions_and_messages() {
     }
     let bad_dir = work.join("bad-data");
     let bad = decrypt::decrypt_account(&bad_dir, &account, &wrong, false, false);
-    assert!(bad.iter().all(|o| o.status == "failed"));
-    assert!(bad.iter().all(|o| o.failed_page == Some(1)));
+    let bad_cache = decrypt::cache_dir(&bad_dir, &account.id);
+    assert_eq!(bad.len(), account.dbs.len());
+    for outcome in bad {
+        assert_eq!(outcome.status, "no-key", "{}", outcome.rel);
+        assert_eq!(outcome.error.as_deref(), Some("已保存的密钥未通过数据库首页校验。"));
+        assert_eq!(outcome.pages, 0);
+        assert!(outcome.output.is_none());
+        assert!(!bad_cache.join(&outcome.rel).exists());
+    }
 
     let _ = fs::remove_dir_all(&work);
 }
