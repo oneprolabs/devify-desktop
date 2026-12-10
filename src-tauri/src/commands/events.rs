@@ -47,7 +47,7 @@ pub(crate) async fn devify_event_notes(
     }
     let mut notes = Vec::new();
     for id in id_list(event.get("note_ids")) {
-        if let Ok(note) = devify_json_request(
+        match devify_json_request(
             &app,
             reqwest::Method::GET,
             format!("/api/v1/notes/{id}"),
@@ -55,7 +55,10 @@ pub(crate) async fn devify_event_notes(
         )
         .await
         {
-            notes.push(note);
+            Ok(note) => notes.push(note),
+            Err(error) if crate::is_transient_refresh_error(&error) || error == crate::REFRESH_EXPIRED
+                || error == crate::AUTH_RECHECK_REQUIRED => return Err(error),
+            Err(_) => {}
         }
     }
     Ok(serde_json::Value::Array(notes))

@@ -1,6 +1,6 @@
 //! Correlate Devify requests using content-free local diagnostics, and retry the
 //! failures that are safe to repeat.
-use crate::diagnostics::{self, BrowserAuthAttempt, Code, EventInput, Module, Operation};
+use crate::diagnostics::{self, AuthHttpAttempt, Code, EventInput, Module, Operation};
 use crate::http_client::{self, DevifyRequest, PreparedRequest, REQUEST_TIMEOUT};
 #[cfg(test)]
 use crate::http_client::ProxyUse;
@@ -124,6 +124,55 @@ fn retry_delay(attempt: u32) -> Duration {
     RETRY_BASE_DELAY * 2u32.pow(attempt.saturating_sub(1).min(3))
 }
 
+/// Return fixed labels, never the URL or text of an upstream error.
+pub(crate) fn transport_reason(error: &reqwest::Error) -> &'static str {
+    use std::error::Error;
+    use std::io::{Error as IoError, ErrorKind};
+
+    let connecting = error.is_connect();
+    if error.is_timeout() {
+        return if connecting { "connect_timeout" } else { "request_timeout" };
+    }
+    if error.is_decode() {
+        return "invalid_response";
+    }
+    let mut source = error.source();
+    let mut proxy_tunnel = false;
+    while let Some(cause) = source {
+        if connecting {
+            // Reqwest doesn't expose typed DNS, certificate or tunnel causes.
+            // Match only markers from the pinned Hyper/Rustls connector, not server text.
+            let message = cause.to_string();
+            if message == "dns error" {
+                return "dns_resolution";
+            }
+            if message.starts_with("invalid peer certificate: ") {
+                return "tls_certificate";
+            }
+            proxy_tunnel |= message.starts_with("tunnel error: ");
+        }
+        if let Some(io) = cause.downcast_ref::<IoError>() {
+            match io.kind() {
+                ErrorKind::ConnectionRefused => return "connection_refused",
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe => {
+                    return "connection_interrupted";
+                }
+                _ => {}
+            }
+        }
+        source = cause.source();
+    }
+    if proxy_tunnel {
+        "proxy_tunnel"
+    } else if connecting {
+        "connection_failed"
+    } else if error.is_body() {
+        "body_transfer"
+    } else {
+        "request_failed"
+    }
+}
+
 pub trait RequestTrace {
     fn send_traced(
         self,
@@ -160,7 +209,7 @@ async fn traced_send(
     hint: Option<diagnostics::RequestInfo>,
     flow_id: &RequestId,
     attempt: u32,
-    browser_auth: Option<BrowserAuthAttempt<'_>>,
+    auth_attempt: Option<AuthHttpAttempt<'_>>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let id = new_request_id();
     let started = std::time::Instant::now();
@@ -176,12 +225,12 @@ async fn traced_send(
         http_status: None,
         request,
     };
-    let _ = diagnostics::record_http(root, event.clone(), flow_id, attempt, browser_auth);
+    let _ = diagnostics::record_http(root, event.clone(), flow_id, attempt, auth_attempt, None);
     let result = builder.header("X-Request-ID", id.0.as_str()).send().await;
     let mut completed = event;
     completed.duration_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
     completed.operation = Operation::Success;
-    match &result {
+    let reason = match &result {
         Ok(response) => {
             completed.http_status = Some(response.status().as_u16());
             completed.server_request_id = response
@@ -194,6 +243,7 @@ async fn traced_send(
                 completed.operation = Operation::Failure;
                 completed.code = Some(Code::HttpError);
             }
+            matches!(response.status().as_u16(), 502 | 504).then_some("gateway_status")
         }
         Err(error) => {
             completed.operation = Operation::Failure;
@@ -206,9 +256,10 @@ async fn traced_send(
             } else {
                 Code::NetworkRequest
             });
+            Some(transport_reason(error))
         }
-    }
-    let _ = diagnostics::record_http(root, completed, flow_id, attempt, browser_auth);
+    };
+    let _ = diagnostics::record_http(root, completed, flow_id, attempt, auth_attempt, reason);
     result
 }
 
@@ -229,7 +280,22 @@ impl DevifyRequest {
             root,
             Some((Module::Auth, None)),
             Some(policy),
-            Some(browser_flow_id),
+            Some(AuthFlow::Browser(browser_flow_id)),
+        )
+        .await
+    }
+
+    pub(crate) async fn send_auth_refresh(
+        self,
+        root: &Path,
+        flow: &RequestId,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        send_attempts(
+            self.prepare(root)?,
+            root,
+            Some((Module::Auth, None)),
+            Some(RetryPolicy::WRITE),
+            Some(AuthFlow::Refresh(flow)),
         )
         .await
     }
@@ -270,12 +336,18 @@ impl RequestTrace for DevifyRequest {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AuthFlow<'a> {
+    Browser(&'a str),
+    Refresh(&'a RequestId),
+}
+
 async fn send_attempts(
     prepared: PreparedRequest,
     root: &Path,
     trace: Option<(Module, Option<diagnostics::RequestInfo>)>,
     policy: Option<RetryPolicy>,
-    browser_flow_id: Option<&str>,
+    auth_flow: Option<AuthFlow<'_>>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let started = Instant::now();
     let PreparedRequest {
@@ -290,7 +362,11 @@ async fn send_attempts(
     });
     let budget = policy.map_or(RETRY_BUDGET, |policy| policy.budget);
     let mut using_fallback = false;
-    let flow_id = new_request_id();
+    let (flow_id, browser_flow_id) = match auth_flow {
+        Some(AuthFlow::Browser(id)) => (new_request_id(), Some(id)),
+        Some(AuthFlow::Refresh(id)) => (id.clone(), None),
+        None => (new_request_id(), None),
+    };
 
     for attempt in 1..=attempts {
         // A multipart or streamed body cannot be replayed.
@@ -302,8 +378,8 @@ async fn send_attempts(
             pending = pending.timeout(remaining.min(policy.attempt_timeout));
         }
         let (module, hint) = trace.clone().unwrap_or((Module::Api, None));
-        let browser_auth = browser_flow_id.map(|id| BrowserAuthAttempt {
-            id,
+        let auth_attempt = auth_flow.map(|_| AuthHttpAttempt {
+            browser_flow_id,
             mode,
             proxy,
             route: if using_fallback {
@@ -314,7 +390,7 @@ async fn send_attempts(
                 "direct"
             },
         });
-        let result = traced_send(pending, root, module, hint, &flow_id, attempt, browser_auth).await;
+        let result = traced_send(pending, root, module, hint, &flow_id, attempt, auth_attempt).await;
         if using_fallback
             && result.as_ref().is_ok_and(|response| {
                 response.status().is_success()
@@ -507,6 +583,70 @@ mod tests {
         assert_eq!(request_id_of(first), request_id_of(second));
     }
 
+    #[test]
+    fn dns_failure_records_only_the_resolver_category() {
+        struct FailedResolver;
+        impl reqwest::dns::Resolve for FailedResolver {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(async { Err(std::io::Error::other("private-resolver-detail").into()) })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(FailedResolver))
+            .build()
+            .unwrap();
+        assert!(runtime().block_on(client.get("https://fixture.invalid/")
+            .send_traced(root.path(), Module::Auth)).unwrap_err().is_connect());
+        let logs = diagnostics::snapshot(root.path(), 0).to_string();
+        assert!(logs.contains("reason=dns_resolution"), "{logs}");
+        assert!(!logs.contains("private-resolver-detail"));
+        assert!(!logs.contains("status="));
+    }
+
+    #[test]
+    fn untrusted_loopback_certificate_is_a_tls_failure_without_an_http_status() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use tokio_rustls::{rustls, TlsAcceptor};
+
+        // Self-signed 127.0.0.1 certificate and disposable public test fixture key.
+        let cert = STANDARD.decode(concat!(
+            "MIIBajCCARCgAwIBAgIUUqyRJp/d47Ac3ozWzLyxeqwd/hIwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0",
+            "MB4XDTI2MTIxMDA2MzUyOFoXDTM2MTIwNzA2MzUyOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYI",
+            "KoZIzj0DAQcDQgAEYhpb9nZeR4Gm9epuMiiACZeEwLE5AZNOa8W86ylxme3jeIQpgtjqnfadjUlP3vNKXhbSGw7dfS",
+            "O9LcjByvTtq6NAMD4wHQYDVR0OBBYEFCW1HwTA4V3rAr3PquEWFDqxiNpSMA8GA1UdEQQIMAaHBH8AAAEwDAYDVR0T",
+            "AQH/BAIwADAKBggqhkjOPQQDAgNIADBFAiEA/ipMQJrrpxH8iK+pdrZMi6Kt/Rk3uM6bdZLKjYxLKYICIF2IWmoGWh",
+            "wAACvuvew8MpFagRLUgC/DPPkDNmklb8xF",
+        )).unwrap();
+        let key = STANDARD.decode(concat!(
+            "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgUS1nljK/CNeJMX2BZDwAMZEBbR5oKxibgWZzk1HnyFeh",
+            "RANCAARiGlv2dl5Hgab16m4yKIAJl4TAsTkBk05rxbzrKXGZ7eN4hCmC2Oqd9p2NSU/e80peFtIbDt19I70tyMHK9O2r",
+        )).unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+            .with_safe_default_protocol_versions().unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.into()], rustls::pki_types::PrivatePkcs8KeyDer::from(key).into())
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("https://{}/api/v1/auth/token/refresh?fixture=private-tls-query", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                assert!(TlsAcceptor::from(std::sync::Arc::new(tls)).accept(socket).await.is_err());
+            });
+            let error = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap()
+                .post(url).send_traced(root.path(), Module::Auth).await.unwrap_err();
+            tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+            assert!(crate::login_transport_message(transport_reason(&error))
+                .is_some_and(|message| message.starts_with("AUTH_REFRESH_TLS: ")), "{error:?}");
+        });
+        let logs = diagnostics::snapshot(root.path(), 0).to_string();
+        assert!(logs.contains("reason=tls_certificate"), "{logs}");
+        assert!(!logs.contains("status=") && !logs.contains("private-tls-query"), "{logs}");
+    }
+
     /// The request id embedded in one text line, for correlation assertions.
     fn request_id_of(line: &str) -> &str {
         line.split('\t')
@@ -631,7 +771,7 @@ mod tests {
                 root.path(),
                 Some((Module::Auth, None)),
                 Some(RetryPolicy::BROWSER_CONFIG),
-                Some(&browser_flow),
+                Some(AuthFlow::Browser(&browser_flow)),
             ))
             .unwrap();
 
@@ -704,7 +844,7 @@ mod tests {
                     attempt_timeout: Duration::from_millis(400),
                     ..RetryPolicy::BROWSER_CONFIG
                 }),
-                Some(&browser_flow),
+                Some(AuthFlow::Browser(&browser_flow)),
             )
             .await;
             direct_server.abort();
@@ -776,7 +916,7 @@ mod tests {
                     attempt_timeout: Duration::from_millis(400),
                     ..RetryPolicy::WRITE
                 }),
-                Some(&browser_flow),
+                Some(AuthFlow::Browser(&browser_flow)),
             )
             .await
             .unwrap_err();
@@ -790,6 +930,15 @@ mod tests {
             assert_eq!(browser_lines.len(), 2, "a sent POST is never replayed after a timeout");
             assert!(browser_lines[1].contains("code=NETWORK_TIMEOUT"));
         });
+        let logs = diagnostics::snapshot(root.path(), 0);
+        let timeout = logs["lines"].as_array().unwrap().iter()
+            .filter_map(serde_json::Value::as_str)
+            .find(|line| line.contains("code=NETWORK_TIMEOUT")).unwrap();
+        assert!(timeout.contains("reason=request_timeout"), "{timeout}");
+        assert!(crate::login_transport_message("request_timeout")
+            .unwrap()
+            .starts_with("AUTH_REFRESH_RESPONSE_TIMEOUT: "));
+        assert!(!timeout.contains("status="));
         assert!(
             matches!(proxy.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
         );
@@ -842,7 +991,7 @@ mod tests {
                         root.path(),
                         Some((Module::Auth, None)),
                         Some(RetryPolicy { budget: Duration::from_millis(500), ..RetryPolicy::BROWSER_CONFIG }),
-                        Some(&browser_flow),
+                        Some(AuthFlow::Browser(&browser_flow)),
                     ),
                 ).await;
                 mock_saw_request.try_recv().expect("the mock received the request");

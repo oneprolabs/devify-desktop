@@ -74,7 +74,7 @@ const timeLabel = (value?: number | null) => {
   return date.toLocaleDateString(dateLocale(), { month: '2-digit', day: '2-digit' });
 };
 
-export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupStarted, onOpenData, onRecoverWechatKeys, wechatRecovery, onOpenWhitelist, onNewUpload, onOpenTasks, onSchedule, onOpenAccount, onOpenEvent, onAddPlatform }: { visible?: boolean; startFirstBackup?: boolean; onFirstBackupStarted?: () => void; onOpenData: () => void; onRecoverWechatKeys: (accountId: string) => void; wechatRecovery?: { accountId: string } | null; onOpenWhitelist: () => void; onNewUpload: () => void; onOpenTasks: () => void; onSchedule: () => void; onOpenAccount: () => void; onOpenEvent?: (eventId: number) => void; onAddPlatform?: () => void }) {
+export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupStarted, onOpenData, onRecoverWechatKeys, wechatRecovery, onOpenWhitelist, onNewUpload, onOpenTasks, onSchedule, onOpenAccount, onOpenEvent, onAddPlatform, onSignInAgain, authRecheckError }: { visible?: boolean; startFirstBackup?: boolean; onFirstBackupStarted?: () => void; onOpenData: () => void; onRecoverWechatKeys: (accountId: string) => void; wechatRecovery?: { accountId: string } | null; onOpenWhitelist: () => void; onNewUpload: () => void; onOpenTasks: () => void; onSchedule: () => void; onOpenAccount: () => void; onOpenEvent?: (eventId: number) => void; onAddPlatform?: () => void; onSignInAgain?: () => void; authRecheckError?: string }) {
   const runtime = useTaskRuntime();
   const configuredKey = JSON.stringify(runtime.sources?.filter(source => source.setup_complete).map(source => source.account_id).sort() ?? null);
   const [view, setView] = useState<View>('raw');
@@ -423,7 +423,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   }, [eventScope, eventSpaceId, accountId, eventUsername, eventRefresh, visible, showEvents]);
 
   useEffect(() => {
-    if (!eventsError) return;
+    if (!eventsError || nativeErrorCode(eventsError) === 'AUTH_SESSION_EXPIRED') return;
     const retry = () => setEventRefresh(value => value + 1);
     const timer = window.setTimeout(retry, 30000);
     window.addEventListener('online', retry);
@@ -723,12 +723,14 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
         active={showEvents}
         loading={eventsLoading}
         error={currentLoadError?.message || eventsError}
+        authRecheckError={authRecheckError}
         events={scopedEvents}
         sessionCount={sessions.length}
         query={detailQueries.events ?? ''}
         filter={filter}
         onRetry={() => { if (currentLoadError) retryLoad(); else setEventRefresh(value => value + 1); }}
         onSchedule={onSchedule}
+        onSignInAgain={onSignInAgain}
         onOpenEvidence={event => setEvidence({ kind: 'event', id: event.id, title: event.title })}
       />
 

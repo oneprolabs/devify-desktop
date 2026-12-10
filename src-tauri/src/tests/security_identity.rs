@@ -84,7 +84,10 @@ fn refresh_401_returns_logged_out_only_when_its_cas_still_owns_absence() {
     assert!(runtime.block_on(devify_access_token_with_cleanup(dir.path(), &base, &mut cleared_generation)).is_err());
     server.join().unwrap();
     assert_eq!(cleared_generation, Some(before.wrapping_add(1)));
-    assert!(!auth_status_after_token_failure(dir.path(), &base, before, cleared_generation).unwrap().authenticated);
+    let status = auth_status_after_token_failure(dir.path(), &base, before, cleared_generation).unwrap();
+    assert!(!status.authenticated);
+    assert!(!status.unavailable);
+    assert!(status.error.starts_with("AUTH_SESSION_EXPIRED: "));
 
     // A new attempt invalidates the old status result even before it saves a credential.
     desktop_credentials::begin_auth_attempt().unwrap();
@@ -94,6 +97,44 @@ fn refresh_401_returns_logged_out_only_when_its_cas_still_owns_absence() {
     assert_eq!(desktop_credentials::load(dir.path(), &base).unwrap().access, "new-login");
     settings::update(dir.path(), |s| { s.devify.base_url = "https://other.invalid".into(); Ok(()) }).unwrap();
     assert!(auth_status_after_token_failure(dir.path(), &base, before, cleared_generation).is_err());
+}
+
+#[test]
+fn background_refresh_expiry_is_visible_to_later_reads_of_the_same_session() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        settings_for(dir.path(), &base);
+        std::fs::write(dir.path().join("network-connection.json"), "\"direct\"").unwrap();
+        desktop_credentials::save(dir.path(), &credentials(&base, "synthetic-expired")).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+            let mut request = [0u8; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+
+        // The background caller can discard its result before the event list runs.
+        assert!(devify_access_token_async(dir.path(), &base).await.unwrap_err().to_string().starts_with("AUTH_SESSION_EXPIRED: "));
+        server.await.unwrap();
+        let before = desktop_credentials::generation().unwrap();
+        let mut cleared = None;
+        let failure = devify_access_token_with_cleanup(dir.path(), &base, &mut cleared).await.unwrap_err();
+        assert!(failure.to_string().starts_with("AUTH_SESSION_EXPIRED: "), "{failure}");
+        let status = auth_status_after_token_failure(dir.path(), &base, before, cleared).unwrap();
+        assert!(!status.authenticated && !status.unavailable && status.error.starts_with("AUTH_SESSION_EXPIRED: "));
+
+        let other_dir = tempfile::tempdir().unwrap();
+        for (data, service) in [(other_dir.path(), base.as_str()), (dir.path(), "https://other.invalid")] {
+            let error = devify_access_token_async(data, service).await.unwrap_err();
+            assert!(!error.to_string().starts_with("AUTH_SESSION_EXPIRED: "));
+        }
+        desktop_credentials::begin_auth_attempt().unwrap();
+        let error = devify_access_token_async(dir.path(), &base).await.unwrap_err();
+        assert!(!error.to_string().starts_with("AUTH_SESSION_EXPIRED: "));
+    });
 }
 
 #[test]
@@ -277,6 +318,7 @@ fn refresh_server_error_keeps_credentials_and_reports_unavailable() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
     settings_for(dir.path(), &base);
+    std::fs::write(dir.path().join("network-connection.json"), "\"direct\"").unwrap();
     let original = credentials(&base, "synthetic-expired");
     desktop_credentials::save(dir.path(), &original).unwrap();
     let server = thread::spawn(move || {
@@ -288,10 +330,126 @@ fn refresh_server_error_keeps_credentials_and_reports_unavailable() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let mut cleared = None;
     let error = runtime.block_on(devify_access_token_with_cleanup(dir.path(), &base, &mut cleared)).unwrap_err();
+    assert!(error.to_string().starts_with("AUTH_REFRESH_SERVER: "), "{error}");
     assert!(matches!(error, DevifyTokenError::Unavailable(_)));
     assert!(cleared.is_none());
     assert!(desktop_credentials::load(dir.path(), &base).unwrap() == original);
     server.join().unwrap();
+    let snapshot = diagnostics::snapshot(dir.path(), 0);
+    let lines = snapshot["lines"].as_array().unwrap();
+    let http = lines.iter().filter_map(serde_json::Value::as_str)
+        .find(|line| line.contains("status=503")).unwrap();
+    assert!(http.contains("mode=direct route=direct"), "{http}");
+    let flow = http.split_whitespace().find(|part| part.starts_with("flow_id=")).unwrap();
+    assert!(lines.iter().filter_map(serde_json::Value::as_str).any(|line|
+        line.contains("flow.auth_refresh.failure") && line.contains(flow) && line.contains("reason=server_error")));
+    assert!(!snapshot.to_string().contains("synthetic-refresh"));
+}
+
+#[test]
+fn refused_refresh_is_a_network_failure_without_an_http_status() {
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let dir = tempfile::tempdir().unwrap();
+    settings_for(dir.path(), &base);
+    std::fs::write(dir.path().join("network-connection.json"), "\"direct\"").unwrap();
+    let original = credentials(&base, "synthetic-expired");
+    desktop_credentials::save(dir.path(), &original).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let error = runtime.block_on(devify_access_token_async(dir.path(), &base)).unwrap_err();
+    assert!(error.to_string().starts_with("AUTH_REFRESH_NETWORK: "), "{error}");
+    assert!(desktop_credentials::load(dir.path(), &base).unwrap() == original);
+    let log = diagnostics::snapshot(dir.path(), 0).to_string();
+    assert!(log.contains("reason=connection_refused"), "{log}");
+    assert!(!log.contains("status="));
+    assert!(!log.contains("synthetic-refresh"));
+}
+
+#[test]
+fn refresh_keeps_login_for_non_401_responses() {
+    for (status, expected) in [(403, "AUTH_REFRESH_UNKNOWN: "), (404, "AUTH_REFRESH_UNKNOWN: "), (429, "AUTH_REFRESH_RATE_LIMITED: "), (502, "AUTH_REFRESH_SERVER: "), (504, "AUTH_REFRESH_SERVER: ")] {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        settings_for(dir.path(), &base);
+        std::fs::write(dir.path().join("network-connection.json"), "\"direct\"").unwrap();
+        let original = credentials(&base, "synthetic-expired");
+        desktop_credentials::save(dir.path(), &original).unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = [0u8; 4096];
+            assert!(socket.read(&mut request).unwrap() > 0);
+            let body = "private-server-response";
+            write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut cleared = None;
+        let error = runtime.block_on(devify_access_token_with_cleanup(dir.path(), &base, &mut cleared)).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(error, DevifyTokenError::Unavailable(_)));
+        assert!(error.to_string().starts_with(expected), "{status}: {error}");
+        assert!(cleared.is_none());
+        assert!(desktop_credentials::load(dir.path(), &base).unwrap() == original);
+        let logs = diagnostics::snapshot(dir.path(), 0).to_string();
+        assert!(logs.contains(&format!("status={status}")));
+        if matches!(status, 502 | 504) {
+            assert!(logs.contains("reason=gateway_status"), "{logs}");
+        }
+        assert!(!logs.contains("private-server-response"));
+        assert!(!error.to_string().contains("private-server-response"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn refresh_reports_local_save_failure_without_discarding_credentials() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        settings_for(dir.path(), &base);
+        std::fs::write(dir.path().join("network-connection.json"), "\"direct\"").unwrap();
+        let original = credentials(&base, "synthetic-expired");
+        desktop_credentials::save(dir.path(), &original).unwrap();
+        // Check that this filesystem actually enforces the read-only directory.
+        let permissions = |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        permissions(0o500);
+        let blocked = tempfile::NamedTempFile::new_in(dir.path()).is_err();
+        permissions(0o700);
+        if !blocked {
+            eprintln!("Skipping the permission failure fixture: this process can write to a read-only directory");
+            return;
+        }
+        let path = dir.path().to_path_buf();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let body = r#"{"access":"private-new-access","refresh":"private-new-refresh"}"#;
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        });
+        let before = desktop_credentials::generation().unwrap();
+        let mut cleared = None;
+        let result = devify_access_token_with_cleanup(dir.path(), &base, &mut cleared).await;
+        permissions(0o700);
+        server.await.unwrap();
+        let error = result.unwrap_err();
+        assert!(matches!(error, DevifyTokenError::Unavailable(_)));
+        assert!(error.to_string().starts_with("AUTH_REFRESH_STORAGE: "), "{error}");
+        assert!(cleared.is_none());
+        assert_eq!(desktop_credentials::generation().unwrap(), before);
+        assert!(desktop_credentials::load(dir.path(), &base).unwrap() == original);
+        let logs = diagnostics::snapshot(dir.path(), 0).to_string();
+        assert!(logs.contains("flow.auth_store_session.failure") && logs.contains("reason=credential_save_failed"), "{logs}");
+        assert!(!logs.contains("private-new-"));
+    });
 }
 
 #[test]
@@ -318,6 +476,7 @@ fn refresh_blocked_by_upload_preserves_login_and_recovers_after_the_lease_ends()
         let lease = UPLOAD_IDENTITY_LOCK.read().await;
         let mut cleared = None;
         let error = devify_access_token_with_cleanup(dir.path(), &base, &mut cleared).await.unwrap_err();
+        assert!(error.to_string().starts_with("AUTH_REFRESH_BUSY: "), "{error}");
         assert!(matches!(error, DevifyTokenError::Unavailable(_)), "an upload blocks remote token rotation without logging out");
         assert!(cleared.is_none());
         assert_eq!(desktop_credentials::generation().unwrap(), before);
@@ -350,6 +509,7 @@ fn invalid_refresh_response_does_not_log_out_or_discard_credentials() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let mut cleared = None;
         let error = runtime.block_on(devify_access_token_with_cleanup(dir.path(), &base, &mut cleared)).unwrap_err();
+        assert!(error.to_string().starts_with("AUTH_REFRESH_UNKNOWN: "), "{error}");
         assert!(matches!(error, DevifyTokenError::Unavailable(_)));
         assert!(cleared.is_none());
         assert!(desktop_credentials::load(dir.path(), &base).unwrap() == original);
@@ -387,7 +547,7 @@ fn expired_access_uses_persistent_device_session() {
     });
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let mut cleared = None;
-    assert_eq!(runtime.block_on(devify_access_token_resolve(dir.path(), &base, &mut cleared, false)).unwrap(), "new-access");
+    assert_eq!(runtime.block_on(devify_access_token_resolve(dir.path(), &base, &mut cleared, None)).unwrap(), "new-access");
     assert_eq!(desktop_credentials::load(dir.path(), &base).unwrap().device_session, original.device_session);
     server.join().unwrap();
 }
@@ -399,7 +559,7 @@ fn recovered_login_clears_only_refresh_errors_for_the_current_owner() {
     let token = format!("x.{}.x", URL_SAFE_NO_PAD.encode(r#"{"user_id":7}"#));
     settings_for(dir.path(), base);
     desktop_credentials::save(dir.path(), &credentials(base, &token)).unwrap();
-    let refresh_error = "刷新登录状态失败（HTTP 404），请稍后重试。";
+    let refresh_error = "AUTH_REFRESH_NETWORK: 暂时无法连接 AIMyChats，请检查网络或代理后重试。";
     let owner = settings::UploadOwner {
         base_url: base.into(),
         user_id: 7,
@@ -413,7 +573,7 @@ fn recovered_login_clears_only_refresh_errors_for_the_current_owner() {
             "current".into(),
             config_runtime::Source {
                 owner: Some(owner.clone()),
-                last_error: Some(refresh_error.into()),
+                last_error: Some("刷新登录状态失败（HTTP 404），请稍后重试。".into()),
                 retry_after: Some("2099-01-01T00:00:00Z".into()),
                 failures: 2,
                 ..Default::default()
@@ -534,7 +694,12 @@ fn rejected_access_can_force_refresh_before_its_local_expiry() {
     });
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let mut cleared = None;
-    assert_eq!(runtime.block_on(devify_access_token_resolve(dir.path(), &base, &mut cleared, true)).unwrap(), "refreshed-token");
+    let generation = desktop_credentials::generation().unwrap();
+    let stale = runtime.block_on(devify_access_token_resolve(dir.path(), &base, &mut cleared, Some(generation.wrapping_sub(1)))).unwrap_err();
+    assert!(matches!(stale, DevifyTokenError::Unavailable(_)));
+    assert!(cleared.is_none());
+    assert_eq!(desktop_credentials::generation().unwrap(), generation);
+    assert_eq!(runtime.block_on(devify_access_token_resolve(dir.path(), &base, &mut cleared, Some(generation))).unwrap(), "refreshed-token");
     assert_eq!(desktop_credentials::load(dir.path(), &base).unwrap().access, "refreshed-token");
     server.join().unwrap();
 }

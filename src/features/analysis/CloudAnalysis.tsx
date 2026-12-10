@@ -1,10 +1,10 @@
 import { t, tf, ctf, dateLocale, getUiLanguage, sortLocale } from '../../shared/i18n/locale';
-import { errorText } from '../../shared/i18n/errorText';
+import { errorText, loginRefreshErrorCode, nativeErrorCode } from '../../shared/i18n/errorText';
 import { LoadingPage, LoadingSkeleton } from '../../shared/ui/LoadingSkeleton';
 import { SidebarResizeHandle } from '../../shared/ui/SidebarResizeHandle';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
-import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
+import { desktopInvoke as invoke, requestFeedback } from '../../shared/api/desktopInvoke';
 import { EvidenceDrawer, type EvidenceTarget } from '../../shared/ui/EvidenceDrawer';
 import { isViewerEvidence, viewerRelevanceLabel, readRelevanceCounts, type RelevanceCounts, type ViewerEventRelevance } from '../../shared/api/eventRelevance';
 import { reportPeriodDate, reportPresentation, reportSectionTitle, type ReportPresentationInput } from './reportPresentation';
@@ -170,7 +170,7 @@ function reportType(report: ReportItem): string {
 function reportBadge(report: ReportItem): string {
   return { 日报: t("日"), 周报: t("周"), 月报: t("月") }[reportKind(report.title)] ?? t("报");
 }
-export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAnalysisSettings }: { kind: Kind; userId: number | null; focusId?: number | null; onOpenEvent?: (eventId: number) => void; onOpenAnalysisSettings?: () => void }) {
+export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAnalysisSettings, onSignInAgain, authRecheckError }: { kind: Kind; userId: number | null; focusId?: number | null; onOpenEvent?: (eventId: number) => void; onOpenAnalysisSettings?: () => void; onSignInAgain?: () => void; authRecheckError?: string }) {
   const defaultFilter = kind === 'events' && focusId == null ? 'my_todo' : 'all';
   const [spaceId, setSpaceId] = useState<string | null>(null);
   const [resolvedScope, setResolvedScope] = useState<{ page: string; source: string } | null>(null);
@@ -193,6 +193,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
   const [detail, setDetail] = useState<EventDetail | ReportItem | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [eventNotes, setEventNotes] = useState<EventNote[]>([]);
+  const [notesError, setNotesError] = useState('');
   const [openNotes, setOpenNotes] = useState<Record<number, boolean>>({});
   const [reloadKey, setReloadKey] = useState(0);
   const [detailReloadKey, setDetailReloadKey] = useState(0);
@@ -201,6 +202,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
   const [generating, setGenerating] = useState(false);
   const [genError, setGenError] = useState('');
   const [relations, setRelations] = useState<EventRelationRecord[]>([]);
+  const [relationsError, setRelationsError] = useState('');
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editContent, setEditContent] = useState('');
@@ -250,7 +252,8 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
       setRelations([]); setEditing(false); setPickerOpen(false); setActionError(''); setActionBusy(null); setRemovedNotes([]); setAddingProgress(false); setProgressText('');
     };
     if (!keepContent) resetContent(!sameIdentity);
-    setError(''); setListError('');
+    if (kind === 'reports' || !keepContent) setError('');
+    setListError('');
     if (!isTauri()) { setLoading(false); return; }
     setLoading(true);
     void invoke<AppSettings>('app_settings_get')
@@ -374,6 +377,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     if (!isTauri() || !sourceScope || !spaceId || detailId == null) return;
     setOpenNotes({});
     setEventNotes([]);
+    setNotesError('');
     setEventTab('overview');
     setEditing(false);
     setActionError('');
@@ -428,26 +432,39 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     };
   }, [kind, spaceId, detailId, sourceScope, detailReloadKey]);
   useEffect(() => {
-    if (!isTauri() || !sourceScope || kind !== 'events' || !spaceId || detailId == null) { setEventNotes([]); return; }
+    if (!isTauri() || !sourceScope || kind !== 'events' || !spaceId || detailId == null) { setEventNotes([]); setNotesError(''); return; }
     let active = true;
     void invoke<EventNote[]>('devify_event_notes', { spaceId, eventId: detailId })
-      .then(notes => { if (active) setEventNotes(sortNotes(notes ?? [])); })
-      .catch(() => { if (active) setEventNotes([]); });
+      .then(notes => { if (active) { setEventNotes(sortNotes(notes ?? [])); setNotesError(''); } })
+      .catch(reason => { if (active) setNotesError(String(reason)); });
     return () => { active = false; };
   }, [kind, spaceId, detailId, sourceScope, detailReloadKey]);
+  useEffect(() => { setRelationsError(''); }, [kind, spaceId, sourceScope]);
   useEffect(() => {
     if (!isTauri() || !sourceScope || kind !== 'events' || !spaceId) { setRelations([]); return; }
     let active = true;
     void invoke<EventRelationRecord[]>('devify_event_relations', { spaceId })
-      .then(list => { if (active) setRelations(list ?? []); })
-      .catch(() => { if (active) setRelations([]); });
+      .then(list => { if (active) { setRelations(list ?? []); setRelationsError(''); } })
+      .catch(reason => { if (active) setRelationsError(String(reason)); });
     return () => { active = false; };
   }, [kind, spaceId, sourceScope, detailReloadKey]);
 
   const currentDetail = detail?.id === detailId ? detail : null;
   const displayedDetail = currentDetail ?? (!detailLoading && !error ? selected : null);
   const refreshing = loading || (detailLoading && currentDetail !== null);
-  const reload = () => { if (kind === 'events') setEventPage(1); setReloadKey(key => key + 1); };
+  const reload = () => setReloadKey(key => key + 1);
+  // Confirmed expiry wins; otherwise an earlier detail error must not mask the list's recheck.
+  const eventReadErrors = kind === 'events' ? [listError, error, notesError, relationsError] : [];
+  const authFailure = eventReadErrors.find(reason => loginRefreshErrorCode(reason) === 'AUTH_SESSION_EXPIRED')
+    || eventReadErrors.find(reason => loginRefreshErrorCode(reason) || nativeErrorCode(reason) === 'AUTH_RECHECK_REQUIRED');
+  const refreshFailure = nativeErrorCode(authFailure) === 'AUTH_RECHECK_REQUIRED' ? authRecheckError || authFailure : authFailure;
+  const eventListFailure = refreshFailure || listError;
+  const detailFailure = kind === 'events' ? refreshFailure || listError || error || notesError || relationsError : error;
+  const signInAgain = loginRefreshErrorCode(refreshFailure) === 'AUTH_SESSION_EXPIRED' ? onSignInAgain : undefined;
+  const eventErrorActions = (reason: string, feedback = true) => <>
+    <button type="button" className="event-empty-action" disabled={refreshing && !signInAgain} onClick={signInAgain ?? reload}>{t(signInAgain ? "重新登录" : "重试")}</button>
+    {feedback && loginRefreshErrorCode(reason) === 'AUTH_REFRESH_UNKNOWN' && <button type="button" className="event-empty-action" onClick={() => requestFeedback('login', 'events')}>{t("反馈此问题")}</button>}
+  </>;
   const report = kind === 'reports' ? displayedDetail as ReportItem | null : null;
   const event = kind === 'events' ? displayedDetail as EventDetail | null : null;
   const english = getUiLanguage() === 'English';
@@ -720,9 +737,9 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
   if (scopeChanged || (loading && !items.length && (kind !== 'events' || listScope.current?.page !== pageKey))) return <LoadingPage title={pageTitle} />;
   if (kind === 'events' && listError && !items.length && !sourceScope) return <div className="analysis-page">
     <div className="analysis-empty error" role="alert">
-      <h2>{t("同步失败")}</h2>
-      <p>{errorText(listError)}</p>
-      <button type="button" className="event-empty-action" onClick={reload}>{t("重试")}</button>
+      <h2>{t("无法读取待办")}</h2>
+      <p>{errorText(eventListFailure)}</p>
+      {eventErrorActions(eventListFailure)}
     </div>
   </div>;
 
@@ -730,7 +747,12 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     <aside className="analysis-side" aria-label={tf("{0}列表", pageTitle)}>
       <h1>{pageTitle}</h1>
       {kind === 'events' && legacyEvents && <p role="status">{t('当前服务暂不支持个人分类，暂时显示全部待办。')}</p>}
-      {listError && !reportListFailed && <p role="status">{items.length ? t("暂时无法更新，显示上次读取的内容。") : errorText(listError)}<button type="button" onClick={reload}>{t("重试")}</button></p>}
+      {kind === 'events' && eventListFailure && <p className="event-load-error" role="status">
+        <span>{errorText(eventListFailure)}</span>
+        {listError && !!items.length && <small>{t("当前显示的是上次成功读取的待办。")}</small>}
+        {eventErrorActions(eventListFailure, false)}
+      </p>}
+      {kind === 'reports' && listError && !reportListFailed && <p role="status">{items.length ? t("暂时无法更新，显示上次读取的内容。") : errorText(listError)}<button type="button" onClick={reload}>{t("重试")}</button></p>}
       <p className="analysis-side-count">{kind === 'events' ? tf("{0} 个待办 · 跨全部会话", allCount ?? '—') : tf("{0} 份报告", reportListFailed ? '—' : items.length)}</p>
 
       <div className="analysis-search">
@@ -787,7 +809,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
             </span>
             </button>;
         })}
-        {!loading && !filteredItems.length && (kind === 'events' || items.length > 0) && (
+        {!loading && !filteredItems.length && (kind === 'events' ? !eventListFailure : items.length > 0) && (
           kind === 'events' ? <p className="analysis-list-empty">{t("没有符合筛选条件的")}{pageTitle}</p> :
           <div className="analysis-list-empty">
             <p role="status">{t("当前筛选下没有记录。")}</p>
@@ -818,7 +840,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
               onClick={() => void toggleEventStatus()}
             >{actionBusy === 'status' ? t("保存中…") : isDone(event.status) ? t("重新打开") : t("标记完成")}</button>
           </>}
-          <button type="button" className="analysis-refresh" disabled={refreshing} aria-busy={refreshing} onClick={reload}>
+          <button type="button" className="analysis-refresh" disabled={refreshing || Boolean(signInAgain)} aria-busy={refreshing} onClick={reload}>
             {refreshing && <span className="loading-skeleton-spinner" aria-hidden="true"/>}
             {t("刷新")}
           </button>
@@ -863,11 +885,14 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
 
         {!(kind === 'reports' && creating) && <>
         {(detailLoading || (kind === 'events' && loading)) && !currentDetail && <LoadingSkeleton label={t("正在加载详情")} kind="detail" />}
-        {error && <div className={kind === 'reports' ? 'analysis-empty report-empty error' : 'analysis-action-error'} role="alert">
-          <span>{errorText(error)}</span>{' '}
-          <button type="button" className="event-empty-action" onClick={reload}>{t("重试")}</button>
+        {detailFailure && <div className={kind === 'reports' ? 'analysis-empty report-empty error' : 'analysis-action-error event-load-error'} role="alert">
+          <span>{errorText(detailFailure)}</span>
+          {kind === 'events' ? <>
+            {currentDetail && <small>{t("部分详情可能不是最新的。")}</small>}
+            {eventErrorActions(detailFailure)}
+          </> : <button type="button" className="event-empty-action" onClick={reload}>{t("重试")}</button>}
         </div>}
-        {kind === 'events' && detailId == null && !detailLoading && !loading && !listError && <div className="analysis-empty event-empty" role="status">
+        {kind === 'events' && detailId == null && !detailLoading && !loading && !detailFailure && <div className="analysis-empty event-empty" role="status">
           <h2>{anyEvents ? t("当前筛选下没有记录。") : pageEmpty}</h2>
           <p>{anyEvents ? t("可切换筛选查看其他待办。") : t("已备份的聊天大约每小时分析一次，生成的待办会显示在这里。可在「智能分析 → 聊天待办分析」中调整设置。")}</p>
           {query.trim() ? <button type="button" className="event-empty-action" onClick={() => changeQuery('')}>{t('清除搜索')}</button>
@@ -920,7 +945,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
                 <p>{source.content}</p>
               </div>)}
             </div>}
-            {timelineRows.length === 0 && !(eventTab === 'sources' && event.evidence?.length) && <p className="analysis-list-empty">{t("还没有为这个待办记录进展。")}</p>}
+            {timelineRows.length === 0 && !detailFailure && !(eventTab === 'sources' && event.evidence?.length) && <p className="analysis-list-empty">{t("还没有为这个待办记录进展。")}</p>}
             {timelineRows.map((row, index) => {
               const last = index === timelineRows.length - 1;
               if (row.kind === 'link') {

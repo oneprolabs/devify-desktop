@@ -180,6 +180,9 @@ pub(crate) async fn devify_analysis_list(
             .await
             .map_err(|e| devify_network_message(&format!("同步服务端{kind}失败"), &e))?;
         let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(crate::forget_devify_session(&app, &settings.devify.base_url, &token, generation));
+        }
         let payload: serde_json::Value = response
             .json()
             .await
