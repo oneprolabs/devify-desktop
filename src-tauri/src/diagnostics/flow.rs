@@ -28,6 +28,8 @@ pub(crate) enum UiReason {
     NetworkUnavailable,
     UploadInProgress,
     BackupBlocked,
+    SyncInProgress,
+    RecoveryInProgress,
 }
 
 impl UiReason {
@@ -40,6 +42,8 @@ impl UiReason {
             Self::NetworkUnavailable => "network_unavailable",
             Self::UploadInProgress => "upload_in_progress",
             Self::BackupBlocked => "backup_blocked",
+            Self::SyncInProgress => "sync_in_progress",
+            Self::RecoveryInProgress => "recovery_in_progress",
         }
     }
 }

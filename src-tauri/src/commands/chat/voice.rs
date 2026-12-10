@@ -55,7 +55,15 @@ async fn voice_blobs_with_refresh(
     }
     wechat_sync(app.clone(), account_id.to_string(), Some(crate::WechatSyncMode::Automatic))
         .await
-        .map_err(|error| format!("无法刷新语音数据：{error}"))?;
+        .map_err(|error| {
+            let detail = match error.as_str() {
+                crate::WECHAT_SYNC_BUSY | crate::WECHAT_RECOVERY_BUSY => error
+                    .split_once(": ")
+                    .map_or(error.as_str(), |(_, text)| text),
+                detail => detail,
+            };
+            format!("无法刷新语音数据：{detail}")
+        })?;
     voice::read_voice_blobs(&cache, ids)
 }
 

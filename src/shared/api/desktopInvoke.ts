@@ -17,7 +17,8 @@ export function recordDiagnostic(event: DiagnosticEvent) {
 
 type Outcome = 'start' | 'success' | 'empty' | 'failure' | 'skipped' | 'cancelled' | 'waiting';
 type Reason = 'signed_out' | 'service_unavailable' | 'connector_unavailable' |
-  'verification_failed' | 'network_unavailable' | 'upload_in_progress' | 'backup_blocked';
+  'verification_failed' | 'network_unavailable' | 'upload_in_progress' | 'backup_blocked' |
+  'sync_in_progress' | 'recovery_in_progress';
 
 const tracked = new Set([
   'devify_auth_start', 'devify_auth_open', 'devify_auth_callback',
@@ -29,7 +30,7 @@ const tracked = new Set([
   'wechat_capture_preflight', 'wechat_capture_prepare', 'wechat_capture_open',
   'wechat_capture_confirm_launch', 'wechat_capture_start', 'wechat_capture_restore',
   'wechat_capture_accept_official', 'wechat_import_keys', 'wechat_import_saved_key',
-  'wechat_windows_key_scan', 'wechat_decrypt', 'wechat_sync',
+  'wechat_windows_key_scan', 'wechat_decrypt',
   'chat_sessions', 'wechat_session_catalog', 'wechat_messages',
   'wechat_search', 'wechat_digest', 'whatsapp_attachment_action',
   'wechat_message_media', 'wechat_voice_transcribe',
@@ -79,12 +80,6 @@ function commandOutcome(command: string, result: unknown): [Outcome, Reason?] {
       if (code === 'AUTH_REFRESH_SERVER') return ['failure', 'service_unavailable'];
       if (code === 'AUTH_REFRESH_NETWORK' || code === 'AUTH_REFRESH_DNS' ||
           code === 'AUTH_REFRESH_CONNECT_TIMEOUT' || code === 'AUTH_REFRESH_RESPONSE_TIMEOUT') return ['failure', 'network_unavailable'];
-      return ['failure', 'verification_failed'];
-    }
-    if (command === 'wechat_sync' && 'backup_read_error' in result && result.backup_read_error) {
-      return ['skipped', 'backup_blocked'];
-    }
-    if (command === 'wechat_sync' && 'chat_read_error' in result && result.chat_read_error) {
       return ['failure', 'verification_failed'];
     }
     if (command === 'whatsapp_status' && 'error' in result && result.error) {
