@@ -11,7 +11,7 @@ let pending: Promise<unknown> | null = null
  */
 export function registerDevifyDevice() {
   if (!pending) {
-    pending = invoke('devify_device_register').catch(() => null).finally(() => { pending = null })
+    pending = invoke('devify_device_register').finally(() => { pending = null })
   }
   return pending
 }

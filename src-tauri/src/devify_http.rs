@@ -149,6 +149,9 @@ pub(crate) fn transport_reason(error: &reqwest::Error) -> &'static str {
             if message.starts_with("invalid peer certificate: ") {
                 return "tls_certificate";
             }
+            if message == "tunnel error: proxy authorization required" {
+                return "proxy_auth";
+            }
             proxy_tunnel |= message.starts_with("tunnel error: ");
         }
         if let Some(io) = cause.downcast_ref::<IoError>() {
@@ -171,6 +174,36 @@ pub(crate) fn transport_reason(error: &reqwest::Error) -> &'static str {
     } else {
         "request_failed"
     }
+}
+
+/// Only fixed copy crosses into IPC; a reqwest error can contain its request URL.
+pub(crate) fn transport_message(reason: &str) -> &'static str {
+    match reason {
+        "dns_resolution" => "无法解析服务地址，请检查服务地址和网络设置后重试。",
+        "tls_certificate" => "无法验证安全连接，请检查设备的日期和时间；如仍失败，请联系管理员。",
+        "proxy_auth" => "代理需要身份验证，请检查代理设置后重试。",
+        "proxy_tunnel" => "代理连接失败，请检查代理设置后重试。",
+        "connect_timeout" => "连接服务超时，请检查网络或代理后重试。",
+        "request_timeout" => "等待服务响应超时，请重试。",
+        "connection_refused" | "connection_failed" => "无法连接服务，请检查网络或代理后重试。",
+        "connection_interrupted" => "网络连接中断，请重试。",
+        "body_transfer" => "未能完整读取服务响应，请重试。",
+        "invalid_response" => "服务端响应无效，请稍后重试。",
+        _ => "请求未完成，请重试。",
+    }
+}
+
+/// These failures can be identified from the status alone, even for HTML or an empty body.
+pub(crate) fn http_failure(status: reqwest::StatusCode) -> Option<(&'static str, &'static str)> {
+    let unavailable = "服务端暂不可用，请稍后重试。";
+    Some(match status.as_u16() {
+        407 => ("proxy_auth", transport_message("proxy_auth")),
+        408 => ("http_timeout", "服务端等待请求超时，请重试。"),
+        429 => ("rate_limited", "请求过于频繁，请稍后重试。"),
+        502 | 504 => ("gateway_status", unavailable),
+        500..=599 => ("server_error", unavailable),
+        _ => return None,
+    })
 }
 
 pub trait RequestTrace {
@@ -243,7 +276,7 @@ async fn traced_send(
                 completed.operation = Operation::Failure;
                 completed.code = Some(Code::HttpError);
             }
-            matches!(response.status().as_u16(), 502 | 504).then_some("gateway_status")
+            http_failure(response.status()).map(|(reason, _)| reason)
         }
         Err(error) => {
             completed.operation = Operation::Failure;
@@ -597,8 +630,11 @@ mod tests {
             .dns_resolver(std::sync::Arc::new(FailedResolver))
             .build()
             .unwrap();
-        assert!(runtime().block_on(client.get("https://fixture.invalid/")
-            .send_traced(root.path(), Module::Auth)).unwrap_err().is_connect());
+        let error = runtime().block_on(client.get("https://fixture.invalid/")
+            .send_traced(root.path(), Module::Auth)).unwrap_err();
+        assert!(error.is_connect());
+        assert_eq!(crate::devify_network_message("密码登录失败", &error),
+            "密码登录失败：无法解析服务地址，请检查服务地址和网络设置后重试。");
         let logs = diagnostics::snapshot(root.path(), 0).to_string();
         assert!(logs.contains("reason=dns_resolution"), "{logs}");
         assert!(!logs.contains("private-resolver-detail"));
@@ -641,10 +677,43 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
             assert!(crate::login_transport_message(transport_reason(&error))
                 .is_some_and(|message| message.starts_with("AUTH_REFRESH_TLS: ")), "{error:?}");
+            let message = crate::saved_sign_in_request_error(&error);
+            assert!(message.contains("无法验证安全连接") && !message.contains("private-tls-query"));
         });
         let logs = diagnostics::snapshot(root.path(), 0).to_string();
         assert!(logs.contains("reason=tls_certificate"), "{logs}");
         assert!(!logs.contains("status=") && !logs.contains("private-tls-query"), "{logs}");
+    }
+
+    #[test]
+    fn a_rejected_proxy_tunnel_has_a_safe_actionable_message() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let root = tempfile::tempdir().unwrap();
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = reqwest::Proxy::https(format!("http://proxy-user:proxy-secret@{}", listener.local_addr().unwrap())).unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("CONNECT fixture.invalid:443"));
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" { break; }
+                }
+                reader.get_mut().write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            });
+            let error = reqwest::Client::builder().proxy(proxy).timeout(Duration::from_secs(5)).build().unwrap()
+                .get("https://fixture.invalid/").send_traced(root.path(), Module::Auth).await.unwrap_err();
+            tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+            assert_eq!(crate::devify_network_message("密码登录失败", &error),
+                "密码登录失败：代理需要身份验证，请检查代理设置后重试。");
+        });
+        let logs = diagnostics::snapshot(root.path(), 0).to_string();
+        assert!(logs.contains("reason=proxy_auth") && !logs.contains("proxy-secret"), "{logs}");
     }
 
     /// The request id embedded in one text line, for correlation assertions.

@@ -10,7 +10,7 @@ const cases = [
   ['dns', 'AUTH_REFRESH_DNS', '无法解析服务地址，请检查服务地址和网络设置后重试。', 'AIMyChats couldn’t find the server. Check the server address and your network settings.'],
   ['tls', 'AUTH_REFRESH_TLS', '无法验证安全连接，请检查设备的日期和时间；如仍失败，请联系管理员。', 'AIMyChats couldn’t verify the server’s certificate. Check your device’s date and time. If the problem continues, contact your administrator.'],
   ['server', 'AUTH_REFRESH_SERVER', '服务暂时不可用，请稍后重试。', 'The sign-in service is temporarily unavailable. Try again in a few minutes.'],
-  ['rate-limit', 'AUTH_REFRESH_RATE_LIMITED', '请求过于频繁，请稍后重试。', 'Too many requests. Try again shortly.'],
+  ['rate-limit', 'AUTH_REFRESH_RATE_LIMITED', '请求过于频繁，请稍后重试。', 'Too many requests. Wait a moment, then try again.'],
   ['busy', 'AUTH_REFRESH_BUSY', '登录状态暂时被占用。如果备份正在运行，请等待备份结束后重试。', 'Another operation is using your sign-in. If a backup is running, wait for it to finish before trying again.'],
   ['storage', 'AUTH_REFRESH_STORAGE', '无法在本机保存登录状态，请检查磁盘空间或应用数据目录权限后重试。', 'AIMyChats couldn’t save your sign-in on this device. Check available disk space and access to the app’s data folder.'],
   ['unknown', 'AUTH_REFRESH_UNKNOWN', '暂时无法刷新登录状态，请重试。', 'We couldn’t refresh your sign-in. Try again.'],

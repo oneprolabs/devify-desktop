@@ -1,8 +1,8 @@
 //! Event/report browsing and analysis preferences exposed through native IPC.
 use crate::devify_http::{RequestTrace, RetryPolicy};
 use crate::{
-    app_data, capabilities, devify_access_token_async, devify_json_request, devify_network_message,
-    devify_response_error, diagnostics, entitlements, http_client, request_generation, settings,
+    app_data, capabilities, devify_access_token_async, devify_business_payload, devify_json_request,
+    devify_network_message, devify_response_error, diagnostics, entitlements, http_client, request_generation, settings,
     validate_devify_space,
 };
 use tauri::AppHandle;
@@ -136,10 +136,10 @@ pub(crate) async fn devify_analysis_list(
     if settings.devify.active_space_id.as_deref() != Some(space_id.as_str()) {
         return Err("空间已改变，请重新选择后再同步。".into());
     }
-    let resource = if kind == "events" {
-        "events"
+    let (resource, context) = if kind == "events" {
+        ("events", "同步服务端events失败")
     } else {
-        "reports"
+        ("reports", "同步服务端reports失败")
     };
     let first_page = page.unwrap_or(1).max(1);
     analysis_list_query(
@@ -178,15 +178,12 @@ pub(crate) async fn devify_analysis_list(
             .bearer_auth(&token)
             .send_traced_retrying(&app_data(&app), diagnostics::Module::App, RetryPolicy::READ)
             .await
-            .map_err(|e| devify_network_message(&format!("同步服务端{kind}失败"), &e))?;
+            .map_err(|e| devify_network_message(context, &e))?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(crate::forget_devify_session(&app, &settings.devify.base_url, &token, generation));
         }
-        let payload: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| format!("读取服务端{kind}响应失败：{e}"))?;
+        let payload = devify_business_payload(response, context).await?;
         if !status.is_success() {
             let detail = devify_response_error(
                 &app,
@@ -197,7 +194,7 @@ pub(crate) async fn devify_analysis_list(
                 &token,
                 generation,
             );
-            return Err(format!("同步服务端{kind}失败：{detail}"));
+            return Err(format!("{context}：{detail}"));
         }
         let data = payload.get("data").cloned().unwrap_or(payload);
         // Explicit paging is used by the personal event browser. Preserve the

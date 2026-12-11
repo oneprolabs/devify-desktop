@@ -431,7 +431,10 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
                   <button type="button" className="auth-connection-feedback" disabled={connectionSaving}
                     aria-label={t("反馈此问题")} onClick={() => requestFeedback('login', 'login')}>{t("问题反馈")}</button>
                 </div>
-                <p className="auth-connection-advice">{t("可重试或切换连接方式。直接连接不会绕过 TUN 或 VPN。")}</p>
+                <div className="auth-connection-advice">
+                  <p role="status">{errorText(error)}</p>
+                  <p>{t("可重试或切换连接方式。直接连接不会绕过 TUN 或 VPN。")}</p>
+                </div>
                 <NetworkConnectionControl compact onSavingChange={setConnectionSaving} />
               </>}
               <button type="button" className={configConnectionFailed ? 'auth-connection-retry' : 'auth-alt'}
@@ -442,6 +445,7 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
                   : configConnectionFailed ? t("重试") : t("通过浏览器登录")}
               </button>
               {!browserFailed && <p className="auth-alt-help">{t("在浏览器完成登录后，将自动返回客户端。")}</p>}
+              {configFailed && !configConnectionFailed && <p className="auth-alt-help">{t("未能读取登录配置，浏览器尚未打开。")}</p>}
               {browserFailed && signInError}
             </div>
             <div className="auth-divider"><span>{t("或")}</span></div>

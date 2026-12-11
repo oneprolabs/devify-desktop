@@ -90,6 +90,8 @@ export function errorText(reason: unknown, fallback?: string): string {
 
   const translated = t(message);
   if (translated !== message || !/\p{Script=Han}/u.test(message)) return translated;
+  const status = message.match(/^服务端返回 HTTP (\d{3})，请重试。$/)?.[1];
+  if (status) return tf("服务端返回 HTTP {0}，请重试。", status);
 
   // Translate the leading context of native errors that carry a variable detail.
   const separator = message.indexOf('：');

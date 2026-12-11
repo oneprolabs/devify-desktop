@@ -68,7 +68,7 @@ export function ReportScheduleRow({ spaceId, plans, definition, onOpenTopics }: 
         onConfirm={() => { if (draft !== plan?.time_local?.slice(0, 5)) void change({ timeLocal: draft }); }}
         onCancel={() => setDraft(plan?.time_local?.slice(0, 5) || '08:30')} disabled={busy || blocked}/>
     </div>}
-    {(error || saved.error) && <p role="alert" className="analysis-report-error">{t('未能确认设置，当前显示上次读取的结果。')} {error || saved.error} <button type="button" disabled={busy} onClick={() => void reload()}>{t('重新读取')}</button> <button type="button" onClick={onOpenTopics}>{t('管理主题')}</button></p>}
+    {(error || saved.error) && <p role="alert" className="analysis-report-error">{t('未能确认设置，当前显示上次读取的结果。')} {errorText(error || saved.error)} <button type="button" disabled={busy} onClick={() => void reload()}>{t('重新读取')}</button> <button type="button" onClick={onOpenTopics}>{t('管理主题')}</button></p>}
     {plan?.last_error && <p className="analysis-report-note">{plan.last_error === 'No matching events or notes.' ? t('上次未生成报告：该时段暂无可用的笔记或待办。') : t('上次报告未能完成，请到报告页面查看。')}</p>}
     {saved.others > 0 && <p className="analysis-report-note">{tf('另有 {0} 个已开启的同周期报告，请在主题中核对。', saved.others)} <button type="button" onClick={onOpenTopics}>{t('管理主题')}</button></p>}
     <span role="status" aria-live="polite" className="analysis-report-saved">{busy ? action === 'read' ? t('正在读取…') : t('正在保存…') : notice}</span>
