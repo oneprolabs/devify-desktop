@@ -1003,6 +1003,34 @@ assert.equal(statusRequests.at(-1).completionStatus, undefined);
 assert.match(text(byClass(statusTree, 'analysis-items')), /已完成的我的待办/);
 console.log('Completion status switches independently from personal ownership, including complete and reopen');
 
+{
+  const realInvoke = invoke;
+  let finishList;
+  invoke = async (command, args) => {
+    const result = await realInvoke(command, args);
+    if (command === 'devify_analysis_list' && !args.completionStatus) {
+      return new Promise(resolve => { finishList = () => resolve(result); });
+    }
+    return result;
+  };
+  const reopened = { hooks: [] };
+  const paint = () => renderPage(reopened, () => CloudAnalysisPage({ kind: 'events', userId: 42 }));
+  const assertFilters = (tree, disabled) => {
+    for (const label of ['未完成', '已完成', '全部状态']) {
+      assert.equal(statusButton(tree, label).props.disabled, disabled);
+    }
+  };
+  assertFilters(paint().props.sidebarControls, true);
+  await flush();
+  const cachedFrame = paint();
+  assert.match(text(byClass(cachedFrame, 'analysis-items')), /进行中的我的待办.*已完成的我的待办/);
+  assertFilters(cachedFrame, true);
+  finishList();
+  for (let i = 0; i < 8; i++) { paint(); await flush(); }
+  assertFilters(paint(), false);
+  invoke = realInvoke;
+}
+
 holdCompletedRequest = true;
 statusButton(statusTree, '已完成').props.onClick();
 statusTree = await settleStatus();

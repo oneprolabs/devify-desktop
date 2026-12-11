@@ -207,7 +207,8 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
   const [filter, setFilter] = useState(defaultFilter);
   const [eventPage, setEventPage] = useState(1);
   const [completionFilter, setCompletionFilter] = useState<CompletionFilter>('all');
-  const [completionSupported, setCompletionSupported] = useState(false);
+  const [completionSupported, setCompletionSupported] = useState<boolean | null>(null);
+  const canFilterCompletion = completionSupported === true;
   const [hasNextPage, setHasNextPage] = useState(false);
   const [relevanceCounts, setRelevanceCounts] = useState<RelevanceCounts | null>(null);
   const [legacyEvents, setLegacyEvents] = useState(false);
@@ -309,7 +310,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
       if (resetFilters) {
         setQuery(''); search.reset(); setActionBusy(null);
         setFilter(defaultFilter); setEventPage(1); setRelevanceCounts(null); setLegacyEvents(false);
-        setCompletionFilter('all'); setCompletionSupported(false);
+        setCompletionFilter('all'); setCompletionSupported(null);
       }
     };
     if (!keepContent) resetContent(!sameIdentity);
@@ -371,7 +372,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
             resetContent(false); setLegacyEvents(false);
             setFilter(defaultFilter); setEventPage(1); rerouting = true; return;
           }
-          if (supported && !completionSupported && focusId == null) {
+          if (supported && !canFilterCompletion && focusId == null) {
             resetContent(false); setCompletionSupported(true); setCompletionFilter('unfinished');
             setRelevanceCounts(null); setEventPage(1); rerouting = true; return;
           }
@@ -393,7 +394,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
       .catch(reason => { if (isCurrent()) setListError(String(reason)); })
       .finally(() => { if (isCurrent() && !rerouting) setLoading(false); });
     return () => { listRequest.current += 1; };
-  }, [kind, userId, focusId, pageKey, reloadKey, eventFilter, requestPage, defaultFilter, search.keyword, search.waiting, search.tooLong, completion, completionSupported, snapshotScope]);
+  }, [kind, userId, focusId, pageKey, reloadKey, eventFilter, requestPage, defaultFilter, search.keyword, search.waiting, search.tooLong, completion, canFilterCompletion, snapshotScope]);
 
   // The linking dialog keeps its original space-wide candidates. Main-list
   // paging and personal categories must not restrict which events can be linked.
@@ -801,7 +802,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     setFilter(value);
   };
   const changeCompletion = (value: CompletionFilter) => {
-    if (value === completionFilter || !scopeStillCurrent()) return;
+    if (!canFilterCompletion || value === completionFilter || !scopeStillCurrent()) return;
     setRelevanceCounts(null);
     changePage(1);
     if (sourceScope?.generation === pageSnapshotGeneration() && !search.waiting && !search.tooLong) {
@@ -834,11 +835,28 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     });
   const visibleCount = !hasListResult ? '—'
     : !search.supported && query.trim() ? filteredItems.length : total;
+  const completionControls = (pending: boolean) => (
+    <div className="event-list-toolbar">
+      <span className="event-result-count">{!pending && visibleCount === 1 ? t('1 个待办') : tf('{0} 个待办', pending ? '—' : visibleCount)}</span>
+      <div className="analysis-pills event-completion-filters" role="group" aria-label={t('完成状态')}>
+        {COMPLETION_FILTERS.map(([value, label, translation]) => <button
+          key={value}
+          type="button"
+          className={!pending && completion === value ? 'on' : ''}
+          aria-pressed={!pending && completion === value}
+          disabled={pending || !canFilterCompletion}
+          onClick={() => changeCompletion(value)}
+        >{english ? translation : label}</button>)}
+      </div>
+    </div>
+  );
 
   const pageTitle = t(copy.title);
   const pageEmpty = t(copy.empty);
   if (!isTauri()) return <div className="analysis-page"><div className="analysis-empty"><h2>{t("请在桌面应用中查看")}</h2><p>{t("待办和报告在上传处理后生成，桌面端负责同步并展示。")}</p></div></div>;
-  if (snapshotScope.changing || scopeChanged || (listLoading && !items.length && (kind !== 'events' || listScope.current?.page !== pageKey))) return <LoadingPage title={pageTitle} />;
+  if (snapshotScope.changing || scopeChanged || (listLoading && !items.length && (kind !== 'events' || listScope.current?.page !== pageKey))) {
+    return <LoadingPage title={pageTitle} sidebarControls={kind === 'events' ? completionControls(true) : undefined} />;
+  }
   if (kind === 'events' && listError && !items.length && !sourceScope) return <div className="analysis-page">
     <div className="analysis-empty error" role="alert">
       <h2>{t("无法读取待办")}</h2>
@@ -876,20 +894,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
         >{label}<small>{count ?? '—'}</small></button>)}
       </div>
 
-      {kind === 'events' && completionSupported && !legacyEvents && (
-        <div className="event-list-toolbar">
-          <span className="event-result-count">{visibleCount === 1 ? t('1 个待办') : tf('{0} 个待办', visibleCount)}</span>
-          <div className="analysis-pills event-completion-filters" role="group" aria-label={t('完成状态')}>
-            {COMPLETION_FILTERS.map(([value, label, translation]) => <button
-              key={value}
-              type="button"
-              className={completion === value ? 'on' : ''}
-              aria-pressed={completion === value}
-              onClick={() => changeCompletion(value)}
-            >{english ? translation : label}</button>)}
-          </div>
-        </div>
-      )}
+      {kind === 'events' && completionSupported !== false && !legacyEvents && completionControls(false)}
 
       <div className="analysis-items">
         {kind === 'events' && listLoading && <p className="analysis-list-empty" role="status">{t('正在加载待办')}</p>}
