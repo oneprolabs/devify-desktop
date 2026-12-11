@@ -6,6 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { registerDevifyDevice } from '../../shared/api/devifyDevice';
 import { sameServiceUrl, storedBaseUrl } from '../../shared/api/serviceUrl.ts';
+import { withPageSnapshotScopeChange } from '../../shared/state/pageSnapshots';
 import type { UploadOwner } from '../tasks/taskCloud';
 import { defaultSettings, mergeSettings, mergeSavedSettings, requireSettingsRevision, settingsSaveError, type AppSettings } from './settingsModel';
 import { AccountPicker } from '../connectors/AccountPicker';
@@ -550,7 +551,7 @@ export function DevifySettings({ initialUser = '', initialAuthenticated = false,
     if (initialAuthenticated) void (async () => {
       await registerDevifyDevice();
       if (!active) return;
-      await invoke<string | null>('devify_space_ensure').catch(() => null);
+      await withPageSnapshotScopeChange(() => invoke<string | null>('devify_space_ensure')).catch(() => null);
       if (!active) return;
       acceptLoadedSettings(await invoke<AppSettings>('app_settings_get'));
       if (active) await loadSpaces();
@@ -564,10 +565,13 @@ export function DevifySettings({ initialUser = '', initialAuthenticated = false,
     let cleanLoopback: (() => void) | undefined;
     const finishLogin = async (url: string) => {
       try {
-        const result = await invoke<{ device_id: string }>('devify_auth_callback', { callbackUrl: url });
+        await withPageSnapshotScopeChange(async () => {
+          await invoke('devify_auth_callback', { callbackUrl: url });
+          if (!active) return;
+          setAuthenticated(true);
+          await invoke<string | null>('devify_space_ensure').catch(() => null);
+        });
         if (!active) return;
-        setAuthenticated(true);
-        await invoke<string | null>('devify_space_ensure').catch(() => null);
         acceptLoadedSettings(await invoke<AppSettings>('app_settings_get'));
         setAuthStatus(t("服务端已登录。"));
         setSpacesStatus(t("正在读取可用空间…"));
@@ -618,7 +622,7 @@ export function DevifySettings({ initialUser = '', initialAuthenticated = false,
   const logoutDevify = async () => {
     if (!queueFailed.current) setError('');
     try {
-      await invoke('devify_logout');
+      await withPageSnapshotScopeChange(() => invoke('devify_logout'));
       setAuthenticated(false);
       if (draftDirty.current || pendingSaves.current) { queueFailed.current = true; setSaveError(t("登录状态已变化，地址草稿未保存。请重新打开页面并确认账号和空间。")); }
       setSpaces([]);
@@ -643,9 +647,9 @@ export function DevifySettings({ initialUser = '', initialAuthenticated = false,
 
   /** Queue blur saves against our own last confirmed revision, never a fresh external context. */
   const persist = (next: AppSettings) => {
-    if (!confirmed.current || queueFailed.current) return;
+    if (!draftDirty.current || !confirmed.current || queueFailed.current) return;
     pendingSaves.current += 1;
-    saveQueue.current = saveQueue.current.then(async () => {
+    saveQueue.current = withPageSnapshotScopeChange(() => saveQueue.current.then(async () => {
       if (queueFailed.current || !confirmed.current) return;
       const base = confirmed.current;
       const submitted = { ...base, devify: { ...base.devify, base_url: storedBaseUrl(next.devify.base_url) } };
@@ -660,7 +664,7 @@ export function DevifySettings({ initialUser = '', initialAuthenticated = false,
         queueFailed.current = true;
         setSaveError(tf("{0} 地址草稿已保留；请重新打开页面确认后保存。", settingsSaveError(reason)));
       }
-    }).finally(() => { pendingSaves.current -= 1; });
+    }).finally(() => { pendingSaves.current -= 1; }));
   };
 
   if (!loaded) return <div className="settings-page settings-refreshed account-settings">{error ? <div className="error">{tf("设置加载失败：{0} 请重新打开页面。", errorText(error))}</div> : <p>{t("正在加载设置…")}</p>}</div>;

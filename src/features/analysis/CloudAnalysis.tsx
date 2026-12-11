@@ -2,7 +2,7 @@ import { t, tf, ctf, dateLocale, getUiLanguage, sortLocale } from '../../shared/
 import { errorText, loginRefreshErrorCode, nativeErrorCode } from '../../shared/i18n/errorText';
 import { LoadingPage, LoadingSkeleton } from '../../shared/ui/LoadingSkeleton';
 import { SidebarResizeHandle } from '../../shared/ui/SidebarResizeHandle';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { desktopInvoke as invoke, requestFeedback } from '../../shared/api/desktopInvoke';
 import { EvidenceDrawer, type EvidenceTarget } from '../../shared/ui/EvidenceDrawer';
@@ -10,7 +10,7 @@ import { isViewerEvidence, viewerRelevanceLabel, readRelevanceCounts, type Relev
 import { reportPeriodDate, reportPresentation, reportSectionTitle, type ReportPresentationInput } from './reportPresentation';
 import { useEventSearch } from './useEventSearch';
 import { renderAgentMarkdown } from '../../shared/content/summary';
-import { readPageSnapshot, savePageSnapshot, clearPageSnapshots, pageSnapshotGeneration } from '../../shared/state/pageSnapshots';
+import { readPageSnapshot, savePageSnapshot, clearPageSnapshots, pageSnapshotGeneration, getPageSnapshotScope, subscribePageSnapshotScope } from '../../shared/state/pageSnapshots';
 
 type Kind = 'events' | 'reports';
 type EventItem = ViewerEventRelevance & { id: number; title: string; content: string; status?: string | null; tags?: Array<{ label?: string }>; last_activity_at?: string | null; opened_at?: string | null; updated_at?: string | null };
@@ -47,6 +47,28 @@ const COMPLETION_FILTERS = [
   ['all', '全部状态', 'All'],
 ] as const;
 type CompletionFilter = typeof COMPLETION_FILTERS[number][0];
+type ListScope = { page: string; source: string; generation: number; filter: string; number: number; keyword: string; completion: CompletionFilter };
+type ListSnapshot = { list: Array<EventItem | ReportItem>; total: number; relevanceCounts: RelevanceCounts | null; hasNextPage: boolean };
+type EventSnapshot = { detail?: EventDetail; notes?: EventNote[] };
+const NO_NOTES: EventNote[] = [];
+
+function listSnapshotKey(kind: Kind, userId: number | null, scope: ListScope) {
+  return userId === null ? null : JSON.stringify(kind === 'events'
+    ? [scope.source, userId, kind, scope.filter, scope.number, scope.keyword, scope.completion]
+    : [scope.source, userId, kind]);
+}
+
+function eventSnapshotKey(scope: ListScope, userId: number | null, id: number) {
+  return JSON.stringify([scope.source, userId, 'event-detail', scope.keyword, id]);
+}
+
+function saveEventSnapshot(key: string, part: EventSnapshot, generation: number) {
+  savePageSnapshot(key, { ...readPageSnapshot<EventSnapshot>(key, 'detail'), ...part }, generation, 'detail');
+}
+
+function matchesLocalQuery(item: EventItem | ReportItem, kind: Kind, needle: string) {
+  return !needle || `${item.title} ${kind === 'events' ? (item as EventItem).content : ''}`.toLowerCase().includes(needle);
+}
 
 function date(value?: string | null): string {
   if (!value) return t("时间未知");
@@ -173,14 +195,14 @@ function reportBadge(report: ReportItem): string {
 export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAnalysisSettings, onSignInAgain, authRecheckError }: { kind: Kind; userId: number | null; focusId?: number | null; onOpenEvent?: (eventId: number) => void; onOpenAnalysisSettings?: () => void; onSignInAgain?: () => void; authRecheckError?: string }) {
   const defaultFilter = kind === 'events' && focusId == null ? 'my_todo' : 'all';
   const [spaceId, setSpaceId] = useState<string | null>(null);
-  const [resolvedScope, setResolvedScope] = useState<{ page: string; source: string } | null>(null);
+  const [resolvedScope, setResolvedScope] = useState<ListScope | null>(null);
   const [items, setItems] = useState<Array<EventItem | ReportItem>>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [relatedDetailId, setRelatedDetailId] = useState<number | null>(null);
   const [loading, setLoading] = useState(isTauri());
   const [error, setError] = useState('');
   const [listError, setListError] = useState('');
-  const [total, setTotal] = useState(0);
+  const [total, setTotal] = useState<number | null>(null);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState(defaultFilter);
   const [eventPage, setEventPage] = useState(1);
@@ -191,8 +213,8 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
   const [legacyEvents, setLegacyEvents] = useState(false);
   const [eventTab, setEventTab] = useState<'overview' | 'sources'>('overview');
   const [detail, setDetail] = useState<EventDetail | ReportItem | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [eventNotes, setEventNotes] = useState<EventNote[]>([]);
+  const [detailPending, setDetailPending] = useState(false);
+  const [loadedNotes, setEventNotes] = useState<EventNote[]>(NO_NOTES);
   const [notesError, setNotesError] = useState('');
   const [openNotes, setOpenNotes] = useState<Record<number, boolean>>({});
   const [reloadKey, setReloadKey] = useState(0);
@@ -217,39 +239,78 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
   const [addingProgress, setAddingProgress] = useState(false);
   const [progressText, setProgressText] = useState('');
   const pendingSelect = useRef<number | null>(null);
-  const listScope = useRef<{ page: string; source: string; generation: number; filter: string; number: number; keyword: string; completion: CompletionFilter } | null>(null);
+  const listScope = useRef<ListScope | null>(null);
+  const listRequest = useRef(0);
+  const notesOwner = useRef<string | null>(null);
   const copy = labels[kind];
-  const pageKey = JSON.stringify([kind, userId, focusId]);
+  const snapshotScope = useSyncExternalStore(subscribePageSnapshotScope, getPageSnapshotScope);
+  const scopeStillCurrent = () => getPageSnapshotScope() === snapshotScope;
+  const pageKey = JSON.stringify([kind, userId, focusId, snapshotScope.revision]);
   const search = useEventSearch(pageKey, query, kind === 'events');
+  const localNeedle = search.supported ? '' : query.trim().toLowerCase();
   const ownsFilter = listScope.current?.page === pageKey;
   const eventFilter = kind === 'events' && ownsFilter ? filter : defaultFilter;
   const requestPage = kind === 'events' && ownsFilter ? eventPage : 1;
   const completion = kind === 'events' && ownsFilter ? completionFilter : 'all';
   const scopeChanged = resolvedScope !== null && resolvedScope.page !== pageKey;
-  const sourceScope = scopeChanged ? null : resolvedScope;
+  const sourceScope = snapshotScope.changing || scopeChanged ? null : resolvedScope;
+  const matchesList = (scope: ListScope | null) => scope?.page === pageKey && scope.filter === eventFilter
+    && scope.number === requestPage && scope.keyword === search.keyword && scope.completion === completion;
+  const detailScope = kind === 'events' && (!matchesList(sourceScope) || search.waiting || search.tooLong) ? null : sourceScope;
   const isDone = (status?: string | null) => status === 'done';
+  const hasListResult = total !== null && !search.waiting && !search.tooLong;
+  const listLoading = loading && (kind !== 'events' || !hasListResult);
+
+  const resetDetailUi = () => {
+    setOpenNotes({}); setEventTab('overview'); setEditing(false); setActionError('');
+    setRemovedNotes([]); setAddingProgress(false); setProgressText('');
+  };
+  const clearList = () => {
+    setItems([]); setTotal(null); setHasNextPage(false); setSelectedId(null); setRelatedDetailId(null);
+    setDetail(null); setDetailPending(false); setError(''); setListError(''); setEventNotes(NO_NOTES); setNotesError('');
+    setEvidence(null); setPickerOpen(false);
+    notesOwner.current = null;
+    resetDetailUi();
+  };
+  const showList = (snapshot: ListSnapshot) => {
+    setItems(snapshot.list); setTotal(snapshot.total); setHasNextPage(snapshot.hasNextPage);
+    if (snapshot.relevanceCounts) setRelevanceCounts(snapshot.relevanceCounts);
+  };
+  const restoreList = (snapshot: ListSnapshot, scope: ListScope, id: number | null) => {
+    showList(snapshot);
+    setSelectedId(id);
+    if (kind === 'events' && id !== null) {
+      const key = eventSnapshotKey(scope, userId, id);
+      const cached = userId !== null ? readPageSnapshot<EventSnapshot>(key, 'detail') : undefined;
+      setDetail(cached?.detail ?? null);
+      setDetailPending(!cached?.detail);
+      notesOwner.current = key;
+      setEventNotes(cached?.notes ?? NO_NOTES);
+    }
+  };
 
   useEffect(() => {
-    let active = true;
+    if (snapshotScope.changing || !scopeStillCurrent()) return;
     let rerouting = false;
-    let cacheKey = '';
     if (search.waiting || search.tooLong) { setLoading(!search.tooLong); setListError(search.tooLong ? t('搜索内容最多输入 200 个字符。') : ''); return; }
+    const request = ++listRequest.current;
+    const isCurrent = () => request === listRequest.current && scopeStillCurrent();
+    let cacheKey: string | null = null;
     const generation = pageSnapshotGeneration();
     const focus = kind === 'events' && (eventFilter !== 'all' || requestPage !== 1 || !!search.keyword || completion !== 'all') ? null : focusId;
     const initialSelection = (list: Array<EventItem | ReportItem>) => focus ?? list[0]?.id ?? null;
     const sameIdentity = listScope.current?.page === pageKey;
-    const samePage = sameIdentity && listScope.current?.generation === generation;
-    let keepContent = samePage && listScope.current?.filter === eventFilter && listScope.current?.number === requestPage && listScope.current?.keyword === search.keyword && listScope.current?.completion === completion;
+    let keepContent = total !== null && matchesList(listScope.current) && listScope.current?.generation === generation;
+    const refreshDetails = keepContent && matchesList(sourceScope);
     const resetContent = (resetFilters = true) => {
+      clearList();
+      setRelations([]); setRelationsError('');
       if (resetFilters) { listScope.current = null; setSpaceId(null); setResolvedScope(null); }
-      setItems([]); setTotal(0); setSelectedId(null); setRelatedDetailId(null); setDetail(null); setEventNotes([]);
-      setEvidence(null); if (resetFilters) { setQuery(''); search.reset(); }
       if (resetFilters) {
+        setQuery(''); search.reset(); setActionBusy(null);
         setFilter(defaultFilter); setEventPage(1); setRelevanceCounts(null); setLegacyEvents(false);
         setCompletionFilter('all'); setCompletionSupported(false);
       }
-      setHasNextPage(false);
-      setRelations([]); setEditing(false); setPickerOpen(false); setActionError(''); setActionBusy(null); setRemovedNotes([]); setAddingProgress(false); setProgressText('');
     };
     if (!keepContent) resetContent(!sameIdentity);
     if (kind === 'reports' || !keepContent) setError('');
@@ -258,30 +319,27 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     setLoading(true);
     void invoke<AppSettings>('app_settings_get')
       .then(async settings => {
-        if (!active) return;
-        const id = settings.devify?.active_space_id ?? await invoke<string | null>('devify_space_ensure');
-        if (!active) return;
-        const source = JSON.stringify([settings.devify?.base_url, id]);
-        if (listScope.current && listScope.current.source !== source) {
+        if (!isCurrent()) return;
+        const base = settings.devify?.base_url;
+        const storedSpace = settings.devify?.active_space_id ?? null;
+        if (listScope.current && listScope.current.source !== JSON.stringify([base, storedSpace])) {
           resetContent();
           if (kind === 'events') { setReloadKey(key => key + 1); rerouting = true; return; }
           keepContent = false;
         }
+        const id = storedSpace ?? await invoke<string | null>('devify_space_ensure');
+        if (!isCurrent()) return;
         setSpaceId(id);
         if (!id) throw new Error(t("暂时无法读取空间，请检查账户连接后重试。"));
-        if (!keepContent) {
-          const scope = { page: pageKey, source, generation, filter: eventFilter, number: requestPage, keyword: search.keyword, completion };
-          listScope.current = scope;
-          setResolvedScope(scope);
-        }
-        cacheKey = userId === null ? '' : JSON.stringify(kind === 'events' ? [settings.devify?.base_url, userId, id, kind, eventFilter, requestPage, search.keyword, completion] : [settings.devify?.base_url, userId, id, kind]);
-        const cached = cacheKey ? readPageSnapshot<{ list: Array<EventItem | ReportItem>; total: number; relevanceCounts?: RelevanceCounts | null; hasNextPage?: boolean }>(cacheKey) : undefined;
-        if (cached && !keepContent) {
-          setItems(cached.list);
-          setTotal(cached.total);
-          if (kind === 'events') { if (cached.relevanceCounts) setRelevanceCounts(cached.relevanceCounts); setHasNextPage(cached.hasNextPage ?? false); }
-          setSelectedId(initialSelection(cached.list));
-        }
+        const source = JSON.stringify([base, id]);
+        const scope = { page: pageKey, source, generation, filter: eventFilter, number: requestPage, keyword: search.keyword, completion };
+        listScope.current = scope;
+        // A cold retry cleared the relations, so restart their read even for the same scope.
+        setResolvedScope(current => keepContent && current?.source === source
+          && current.generation === generation && matchesList(current) ? current : scope);
+        cacheKey = listSnapshotKey(kind, userId, scope);
+        const cached = !keepContent && cacheKey ? readPageSnapshot<ListSnapshot>(cacheKey) : undefined;
+        if (cached) restoreList(cached, scope, initialSelection(cached.list));
         return invoke<Page<EventItem> | Page<ReportItem>>('devify_analysis_list', { kind, spaceId: id, page: requestPage,
           ...(kind === 'events' ? { pageSize: 50, viewerRelevance: eventFilter === 'all' ? null : eventFilter, includeRelevanceCounts: eventFilter === 'all' } : {}),
           ...(search.keyword ? { searchQuery: search.keyword } : {}),
@@ -289,7 +347,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
         });
       })
       .then(result => {
-        if (!active || !result) return;
+        if (!isCurrent() || !result) return;
         const list = result.list ?? [];
         const counts = readRelevanceCounts(result.relevance_counts);
         if (kind === 'events') {
@@ -321,12 +379,10 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
           if (counts) setLegacyEvents(false);
           else if (requestPage === 1) { setLegacyEvents(true); setRelevanceCounts(null); }
         }
-        if (cacheKey) savePageSnapshot(cacheKey, { list, total: result.pagination?.total ?? list.length, relevanceCounts: counts, hasNextPage: Boolean(result.pagination?.next) }, generation);
-        setItems(list);
-        setTotal(result.pagination?.total ?? list.length);
-        setHasNextPage(Boolean(result.pagination?.next));
-        if (counts) setRelevanceCounts(counts);
-        if (keepContent) setDetailReloadKey(reloadKey);
+        const snapshot = { list, total: result.pagination?.total ?? list.length, relevanceCounts: counts, hasNextPage: Boolean(result.pagination?.next) };
+        if (cacheKey) savePageSnapshot(cacheKey, snapshot, generation);
+        showList(snapshot);
+        if (keepContent && refreshDetails) setDetailReloadKey(key => key + 1);
         const pending = pendingSelect.current;
         pendingSelect.current = null;
         setSelectedId(current => pending && list.some(item => item.id === pending)
@@ -334,10 +390,10 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
           : focus && (kind === 'events' || list.some(item => item.id === focus)) ? focus
           : current && list.some(item => item.id === current) ? current : initialSelection(list));
       })
-      .catch(reason => { if (active) setListError(String(reason)); })
-      .finally(() => { if (active && !rerouting) setLoading(false); });
-    return () => { active = false; };
-  }, [kind, userId, focusId, pageKey, reloadKey, eventFilter, requestPage, defaultFilter, search.keyword, search.waiting, search.tooLong, completion, completionSupported]);
+      .catch(reason => { if (isCurrent()) setListError(String(reason)); })
+      .finally(() => { if (isCurrent() && !rerouting) setLoading(false); });
+    return () => { listRequest.current += 1; };
+  }, [kind, userId, focusId, pageKey, reloadKey, eventFilter, requestPage, defaultFilter, search.keyword, search.waiting, search.tooLong, completion, completionSupported, snapshotScope]);
 
   // The linking dialog keeps its original space-wide candidates. Main-list
   // paging and personal categories must not restrict which events can be linked.
@@ -346,19 +402,18 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     let active = true;
     setLinkList({ items: [], loading: true, error: '' });
     void invoke<Page<EventItem>>('devify_analysis_list', { kind: 'events', spaceId, page: 1 })
-      .then(result => { if (active) setLinkList({ items: result.list ?? [], loading: false, error: '' }); })
-      .catch(reason => { if (active) setLinkList({ items: [], loading: false, error: String(reason) }); });
+      .then(result => { if (active && scopeStillCurrent()) setLinkList({ items: result.list ?? [], loading: false, error: '' }); })
+      .catch(reason => { if (active && scopeStillCurrent()) setLinkList({ items: [], loading: false, error: String(reason) }); });
     return () => { active = false; };
   }, [pickerOpen, kind, sourceScope, spaceId, pickerReload]);
 
   const filteredItems = useMemo(() => items.filter(item => {
-    const text = `${item.title} ${kind === 'events' ? (item as EventItem).content : ''}`.toLowerCase();
     if (search.waiting || search.tooLong) return false;
-    if (!search.supported && query.trim() && !text.includes(query.trim().toLowerCase())) return false;
+    if (!matchesLocalQuery(item, kind, localNeedle)) return false;
     if (kind === 'events') return true;
     if (filter !== 'all') return reportKind(item.title) === filter;
     return true;
-  }), [items, kind, query, filter, search.supported, search.waiting, search.tooLong]);
+  }), [items, kind, filter, localNeedle, search.waiting, search.tooLong]);
   useEffect(() => {
     const focused = !search.keyword && focusId != null && selectedId === focusId;
     if (kind === 'events' && items.length && !focused && !filteredItems.some(item => item.id === selectedId)) {
@@ -366,6 +421,10 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     }
   }, [filteredItems, selectedId, kind, items.length, focusId, search.keyword]);
   const detailId = relatedDetailId ?? selectedId;
+  const viewScope = listScope.current;
+  const viewEventKey = kind === 'events' && viewScope?.page === pageKey && detailId !== null ? eventSnapshotKey(viewScope, userId, detailId) : null;
+  const eventNotes = viewEventKey !== null && notesOwner.current === viewEventKey ? loadedNotes : NO_NOTES;
+  const eventKey = kind === 'events' && detailScope && detailId !== null ? eventSnapshotKey(detailScope, userId, detailId) : null;
   const selected = useMemo(() => items.find(item => item.id === detailId) ?? null, [items, detailId]);
 
   const selectedReportPending = useRef(false);
@@ -374,25 +433,26 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
   }, [kind, selected?.status]);
 
   useEffect(() => {
-    if (!isTauri() || !sourceScope || !spaceId || detailId == null) return;
-    setOpenNotes({});
-    setEventNotes([]);
+    if (!eventKey || !isTauri() || notesOwner.current === eventKey) return;
+    notesOwner.current = eventKey;
+    const cached = userId !== null ? readPageSnapshot<EventSnapshot>(eventKey, 'detail') : undefined;
+    setEventNotes(cached?.notes ?? NO_NOTES);
     setNotesError('');
-    setEventTab('overview');
-    setEditing(false);
-    setActionError('');
-    setRemovedNotes([]);
-    setAddingProgress(false);
-    setProgressText('');
-  }, [kind, spaceId, detailId, sourceScope]);
+    resetDetailUi();
+  }, [eventKey]);
   useEffect(() => {
-    if (!isTauri() || !sourceScope || !spaceId || detailId == null) { setDetail(null); setEventNotes([]); setDetailLoading(false); setError(''); return; }
+    // A cached selection is visible while settings confirm the source for the new request.
+    if (kind === 'events' && detailId !== null && !detailScope) return;
+    if (!isTauri() || !detailScope || !spaceId || detailId == null) { setDetail(null); setDetailPending(false); setError(''); return; }
     let active = true;
+    const generation = pageSnapshotGeneration();
+    const scoped = () => active && scopeStillCurrent();
+    const isCurrent = () => scoped() && (!eventKey || (notesOwner.current === eventKey && pageSnapshotGeneration() === generation));
     let timer: ReturnType<typeof setTimeout> | undefined;
     let hasPendingDetail = false;
     const scheduleReportCheck = () => {
       timer = setTimeout(() => {
-        if (!active) return;
+        if (!scoped()) return;
         if (globalThis.document?.hidden) scheduleReportCheck();
         else void loadDetail(true);
       }, 5000);
@@ -400,8 +460,9 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     const loadDetail = async (background = false) => {
       try {
         const value = await invoke<EventDetail | ReportItem>('devify_analysis_detail', { kind, spaceId, itemId: detailId });
-        if (!active) return;
+        if (!isCurrent()) return;
         setDetail(value);
+        if (eventKey && userId !== null && value?.id === detailId) saveEventSnapshot(eventKey, { detail: value as EventDetail }, generation);
         if (kind === 'reports') {
           const { status, generated_at } = value as ReportItem;
           if (background) {
@@ -412,7 +473,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
           if (hasPendingDetail) scheduleReportCheck();
         }
       } catch (reason) {
-        if (!active) return;
+        if (!isCurrent()) return;
         if (hasPendingDetail) {
           scheduleReportCheck();
         } else {
@@ -420,39 +481,52 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
           if (!background && selectedReportPending.current) scheduleReportCheck();
         }
       } finally {
-        if (active && !background) setDetailLoading(false);
+        if (scoped() && !background) setDetailPending(false);
       }
     };
-    setDetailLoading(true);
+    const cached = eventKey && userId !== null ? readPageSnapshot<EventSnapshot>(eventKey, 'detail')?.detail : undefined;
+    if (cached) setDetail(current => current?.id === detailId ? current : cached);
+    setDetailPending(true);
     setError('');
     void loadDetail();
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [kind, spaceId, detailId, sourceScope, detailReloadKey]);
+  }, [kind, spaceId, detailId, detailScope, eventKey, detailReloadKey, userId]);
   useEffect(() => {
-    if (!isTauri() || !sourceScope || kind !== 'events' || !spaceId || detailId == null) { setEventNotes([]); setNotesError(''); return; }
+    if (detailId == null) { notesOwner.current = null; setEventNotes(NO_NOTES); setNotesError(''); }
+    if (!isTauri() || !eventKey || !spaceId || detailId == null) return;
     let active = true;
+    const generation = pageSnapshotGeneration();
+    const isCurrent = () => active && notesOwner.current === eventKey && pageSnapshotGeneration() === generation;
+    setNotesError('');
     void invoke<EventNote[]>('devify_event_notes', { spaceId, eventId: detailId })
-      .then(notes => { if (active) { setEventNotes(sortNotes(notes ?? [])); setNotesError(''); } })
-      .catch(reason => { if (active) setNotesError(String(reason)); });
+      .then(notes => {
+        if (!isCurrent()) return;
+        const sorted = sortNotes(notes ?? []);
+        setEventNotes(sorted);
+        if (userId !== null) saveEventSnapshot(eventKey, { notes: sorted }, generation);
+      })
+      .catch(reason => { if (isCurrent()) setNotesError(String(reason)); });
     return () => { active = false; };
-  }, [kind, spaceId, detailId, sourceScope, detailReloadKey]);
+  }, [spaceId, detailId, detailScope, eventKey, detailReloadKey, userId]);
   useEffect(() => { setRelationsError(''); }, [kind, spaceId, sourceScope]);
   useEffect(() => {
     if (!isTauri() || !sourceScope || kind !== 'events' || !spaceId) { setRelations([]); return; }
     let active = true;
     void invoke<EventRelationRecord[]>('devify_event_relations', { spaceId })
-      .then(list => { if (active) { setRelations(list ?? []); setRelationsError(''); } })
-      .catch(reason => { if (active) setRelationsError(String(reason)); });
+      .then(list => { if (active && scopeStillCurrent()) { setRelations(list ?? []); setRelationsError(''); } })
+      .catch(reason => { if (active && scopeStillCurrent()) setRelationsError(String(reason)); });
     return () => { active = false; };
   }, [kind, spaceId, sourceScope, detailReloadKey]);
 
   const currentDetail = detail?.id === detailId ? detail : null;
+  // A queued detail read cannot start if the settings request ended without confirming its scope.
+  const detailLoading = detailPending && (kind === 'reports' || detailScope !== null || loading);
   const displayedDetail = currentDetail ?? (!detailLoading && !error ? selected : null);
   const refreshing = loading || (detailLoading && currentDetail !== null);
-  const reload = () => setReloadKey(key => key + 1);
+  const reload = () => { listRequest.current += 1; setReloadKey(key => key + 1); };
   // Confirmed expiry wins; otherwise an earlier detail error must not mask the list's recheck.
   const eventReadErrors = kind === 'events' ? [listError, error, notesError, relationsError] : [];
   const authFailure = eventReadErrors.find(reason => loginRefreshErrorCode(reason) === 'AUTH_SESSION_EXPIRED')
@@ -462,11 +536,12 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
   const detailFailure = kind === 'events' ? refreshFailure || listError || error || notesError || relationsError : error;
   const signInAgain = loginRefreshErrorCode(refreshFailure) === 'AUTH_SESSION_EXPIRED' ? onSignInAgain : undefined;
   const eventErrorActions = (reason: string, feedback = true) => <>
-    <button type="button" className="event-empty-action" disabled={refreshing && !signInAgain} onClick={signInAgain ?? reload}>{t(signInAgain ? "重新登录" : "重试")}</button>
+    <button type="button" className="event-empty-action" disabled={loading && !signInAgain} onClick={signInAgain ?? reload}>{t(signInAgain ? "重新登录" : "重试")}</button>
     {feedback && loginRefreshErrorCode(reason) === 'AUTH_REFRESH_UNKNOWN' && <button type="button" className="event-empty-action" onClick={() => requestFeedback('login', 'events')}>{t("反馈此问题")}</button>}
   </>;
   const report = kind === 'reports' ? displayedDetail as ReportItem | null : null;
   const event = kind === 'events' ? displayedDetail as EventDetail | null : null;
+  const eventActionsBlocked = !detailScope || actionBusy !== null;
   const english = getUiLanguage() === 'English';
   const eventStatusLabel = (status?: string | null) => status === 'open' ? t('待跟进')
     : status === 'done' && english ? 'Completed' : statusLabel(status);
@@ -525,13 +600,14 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
   const periodStart = reportPeriodDate(report?.period_start);
   const periodEnd = reportPeriodDate(report?.period_end);
   const applyEventUpdate = (updated: EventItem) => {
+    if (!scopeStillCurrent()) return;
     clearPageSnapshots();
     setDetail(current => (current && 'content' in current && (current as EventItem).id === updated.id
       ? { ...(current as EventDetail), ...updated }
       : current));
     setItems(current => current.map(item => (item.id === updated.id ? { ...item, ...updated } : item)));
     setEventPage(1);
-    setReloadKey(key => key + 1);
+    reload();
   };
   const startEdit = () => {
     if (!event) return;
@@ -557,19 +633,21 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     }
   };
   const toggleEventStatus = async () => {
-    if (!event || !spaceId || actionBusy) return;
+    if (!event || !spaceId || eventActionsBlocked || !scopeStillCurrent()) return;
     const scope = listScope.current;
-    const sameSource = () => scope?.page === listScope.current?.page && scope?.source === listScope.current?.source;
+    const sameSource = () => scopeStillCurrent() && scope?.page === listScope.current?.page && scope?.source === listScope.current?.source;
     setActionBusy('status');
     setActionError('');
     try {
       const updated = await invoke<EventItem>('devify_event_update', {
         spaceId, eventId: event.id, status: isDone(event.status) ? 'open' : 'done',
       });
-      if (!updated?.id || !sameSource()) return;
+      if (!updated?.id) return;
       clearPageSnapshots();
-      setEventPage(1);
-      setReloadKey(key => key + 1);
+      if (!sameSource()) return;
+      setRelevanceCounts(null);
+      changePage(1);
+      reload();
     } catch (reason) {
       if (sameSource()) setActionError(String(reason));
     } finally {
@@ -577,12 +655,11 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     }
   };
   const refreshRelations = async () => {
-    if (!spaceId) return;
+    if (!spaceId || !scopeStillCurrent()) return;
     const list = await invoke<EventRelationRecord[]>('devify_event_relations', { spaceId });
-    setRelations(list ?? []);
+    if (scopeStillCurrent()) setRelations(list ?? []);
   };
   const linkEvent = async (targetId: number) => {
-    clearPageSnapshots();
     if (!event || !spaceId || actionBusy) return;
     setActionBusy('link');
     setActionError('');
@@ -590,6 +667,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
       await invoke<EventRelationRecord>('devify_event_relation_create', {
         spaceId, leftEventId: event.id, rightEventId: targetId, relationKind: 'related', decision: 'accepted',
       });
+      clearPageSnapshots();
       setPickerOpen(false);
       await refreshRelations();
     } catch (reason) {
@@ -600,12 +678,16 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
   };
   const removeNote = async (note: EventNote) => {
     if (!spaceId || !event || actionBusy) return;
+    const owner = notesOwner.current;
     setActionBusy('unlink');
     setActionError('');
     try {
       await invoke('devify_event_note_remove', { spaceId, eventId: event.id, noteId: note.id });
-      setEventNotes(current => current.filter(item => item.id !== note.id));
-      setRemovedNotes(current => [...current, note]);
+      clearPageSnapshots();
+      if (notesOwner.current === owner) {
+        setEventNotes(current => current.filter(item => item.id !== note.id));
+        setRemovedNotes(current => [...current, note]);
+      }
     } catch (reason) {
       setActionError(String(reason));
     } finally {
@@ -614,6 +696,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
   };
   const undoRemoveNotes = async () => {
     if (!spaceId || !event || !removedNotes.length || actionBusy) return;
+    const owner = notesOwner.current;
     setActionBusy('unlink');
     setActionError('');
     try {
@@ -621,9 +704,11 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
       for (const note of notes) {
         await invoke('devify_event_note_assign', { spaceId, eventId: event.id, noteId: note.id });
       }
+      clearPageSnapshots();
+      if (notesOwner.current !== owner) return;
       setRemovedNotes([]);
       const restored = await invoke<EventNote[]>('devify_event_notes', { spaceId, eventId: event.id });
-      setEventNotes(sortNotes(restored ?? []));
+      if (notesOwner.current === owner) setEventNotes(sortNotes(restored ?? []));
     } catch (reason) {
       setActionError(String(reason));
     } finally {
@@ -636,6 +721,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
       setActionError(t("请先填写进展内容。"));
       return;
     }
+    const owner = notesOwner.current;
     setActionBusy('save');
     setActionError('');
     try {
@@ -645,10 +731,12 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
         text: progressText,
         startAt: new Date().toISOString(),
       });
+      clearPageSnapshots();
+      if (notesOwner.current !== owner) return;
       setProgressText('');
       setAddingProgress(false);
       const notes = await invoke<EventNote[]>('devify_event_notes', { spaceId, eventId: event.id });
-      setEventNotes(sortNotes(notes ?? []));
+      if (notesOwner.current === owner) setEventNotes(sortNotes(notes ?? []));
     } catch (reason) {
       setActionError(String(reason));
     } finally {
@@ -656,12 +744,12 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     }
   };
   const unlinkEvent = async (relationId: number) => {
-    clearPageSnapshots();
     if (!spaceId || actionBusy) return;
     setActionBusy('unlink');
     setActionError('');
     try {
       await invoke('devify_event_relation_delete', { spaceId, relationId });
+      clearPageSnapshots();
       await refreshRelations();
     } catch (reason) {
       setActionError(String(reason));
@@ -703,19 +791,35 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     }
   };
 
+  const changePage = (value: number) => {
+    listRequest.current += 1;
+    clearList(); setLoading(true); setEventPage(value);
+  };
   const changeFilter = (value: string) => {
     if (value === filter) return;
-    if (kind === 'events') { setEventPage(1); setItems([]); setSelectedId(null); setRelatedDetailId(null); setDetail(null); setLoading(true); setHasNextPage(false); }
+    if (kind === 'events') changePage(1);
     setFilter(value);
   };
   const changeCompletion = (value: CompletionFilter) => {
-    if (value === completionFilter) return;
+    if (value === completionFilter || !scopeStillCurrent()) return;
     setRelevanceCounts(null);
     changePage(1);
+    if (sourceScope?.generation === pageSnapshotGeneration() && !search.waiting && !search.tooLong) {
+      const target = { ...sourceScope, filter: eventFilter, number: 1, keyword: search.keyword, completion: value };
+      const key = listSnapshotKey(kind, userId, target);
+      const cached = key ? readPageSnapshot<ListSnapshot>(key) : undefined;
+      if (cached) {
+        listScope.current = target;
+        const focus = eventFilter === 'all' && value === 'all' && !search.keyword ? focusId : null;
+        restoreList(cached, target, focus ?? cached.list.find(item => matchesLocalQuery(item, kind, localNeedle))?.id ?? null);
+      }
+    }
     setCompletionFilter(value);
   };
-  const changeQuery = (value: string) => { setQuery(value); if (search.supported) { setEventPage(1); setItems([]); setSelectedId(null); setRelatedDetailId(null); setDetail(null); } };
-  const changePage = (value: number) => { setItems([]); setSelectedId(null); setRelatedDetailId(null); setDetail(null); setLoading(true); setEventPage(value); };
+  const changeQuery = (value: string) => {
+    setQuery(value);
+    if (search.supported && value.trim() !== query.trim()) changePage(1);
+  };
   const allCount = relevanceCounts ? relevanceCounts.my_todo + relevanceCounts.related + relevanceCounts.other : filter === 'all' ? total : null;
   const anyEvents = completion !== 'all' || (allCount ?? 0) > 0 || (relevanceCounts === null && kind === 'events' && filter !== 'all');
   const filterLabel = kind === 'events'
@@ -728,13 +832,13 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
       const count = value === 'all' ? items.length : items.filter(item => reportKind(item.title) === value).length;
       return [value, t(label), reportListFailed ? null : count];
     });
-  const visibleCount = loading || listError ? '—'
+  const visibleCount = !hasListResult ? '—'
     : !search.supported && query.trim() ? filteredItems.length : total;
 
   const pageTitle = t(copy.title);
   const pageEmpty = t(copy.empty);
   if (!isTauri()) return <div className="analysis-page"><div className="analysis-empty"><h2>{t("请在桌面应用中查看")}</h2><p>{t("待办和报告在上传处理后生成，桌面端负责同步并展示。")}</p></div></div>;
-  if (scopeChanged || (loading && !items.length && (kind !== 'events' || listScope.current?.page !== pageKey))) return <LoadingPage title={pageTitle} />;
+  if (snapshotScope.changing || scopeChanged || (listLoading && !items.length && (kind !== 'events' || listScope.current?.page !== pageKey))) return <LoadingPage title={pageTitle} />;
   if (kind === 'events' && listError && !items.length && !sourceScope) return <div className="analysis-page">
     <div className="analysis-empty error" role="alert">
       <h2>{t("无法读取待办")}</h2>
@@ -749,7 +853,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
       {kind === 'events' && legacyEvents && <p role="status">{t('当前服务暂不支持个人分类，暂时显示全部待办。')}</p>}
       {kind === 'events' && eventListFailure && <p className="event-load-error" role="status">
         <span>{errorText(eventListFailure)}</span>
-        {listError && !!items.length && <small>{t("当前显示的是上次成功读取的待办。")}</small>}
+        {listError && hasListResult && <small>{t("当前显示的是上次成功读取的待办。")}</small>}
         {eventErrorActions(eventListFailure, false)}
       </p>}
       {kind === 'reports' && listError && !reportListFailed && <p role="status">{items.length ? t("暂时无法更新，显示上次读取的内容。") : errorText(listError)}<button type="button" onClick={reload}>{t("重试")}</button></p>}
@@ -788,7 +892,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
       )}
 
       <div className="analysis-items">
-        {kind === 'events' && loading && <p className="analysis-list-empty" role="status">{t('正在加载待办')}</p>}
+        {kind === 'events' && listLoading && <p className="analysis-list-empty" role="status">{t('正在加载待办')}</p>}
         {filteredItems.map(item => {
           const status = kind === 'events' ? (item as EventItem).status : (item as ReportItem).status;
           const relevance = kind === 'events' ? viewerRelevanceLabel(item as EventItem) : '';
@@ -809,7 +913,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
             </span>
             </button>;
         })}
-        {!loading && !filteredItems.length && (kind === 'events' ? !eventListFailure : items.length > 0) && (
+        {!listLoading && !filteredItems.length && (kind === 'events' ? hasListResult || !eventListFailure : items.length > 0) && (
           kind === 'events' ? <p className="analysis-list-empty">{t("没有符合筛选条件的")}{pageTitle}</p> :
           <div className="analysis-list-empty">
             <p role="status">{t("当前筛选下没有记录。")}</p>
@@ -818,9 +922,9 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
         )}
       </div>
       {kind === 'events' && (eventPage > 1 || hasNextPage) && <nav className="event-pagination" aria-label={t('待办分页')}>
-        <button type="button" disabled={loading || eventPage === 1} onClick={() => changePage(eventPage - 1)}>{t('上一页')}</button>
-        <span>{tf('第 {0} / {1} 页', eventPage, Math.max(1, Math.ceil(total / 50)))}</span>
-        <button type="button" disabled={loading || !hasNextPage} onClick={() => changePage(eventPage + 1)}>{t('下一页')}</button>
+        <button type="button" disabled={listLoading || eventPage === 1} onClick={() => changePage(eventPage - 1)}>{t('上一页')}</button>
+        <span>{tf('第 {0} / {1} 页', eventPage, Math.max(1, Math.ceil((total ?? 0) / 50)))}</span>
+        <button type="button" disabled={listLoading || !hasNextPage} onClick={() => changePage(eventPage + 1)}>{t('下一页')}</button>
       </nav>}
       <SidebarResizeHandle/>
     </aside>
@@ -830,13 +934,13 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
         <div className="analysis-crumbs"><span className="analysis-crumb-root">{pageTitle}</span><span className="analysis-crumb-sep">/</span><span className="analysis-crumb-current">{filterLabel}</span></div>
         <div className="analysis-top-actions">
           {kind === 'events' && event && <>
-            <button type="button" disabled={!!actionBusy} onClick={startEdit}>{t("编辑")}</button>
-            <button type="button" disabled={!!actionBusy} onClick={() => { setActionError(''); setPickerQuery(''); setPickerOpen(true); }}>{t("关联待办")}</button>
+            <button type="button" disabled={eventActionsBlocked} onClick={startEdit}>{t("编辑")}</button>
+            <button type="button" disabled={eventActionsBlocked} onClick={() => { setActionError(''); setPickerQuery(''); setPickerOpen(true); }}>{t("关联待办")}</button>
             {((event.evidence?.length ?? 0) > 0 || eventNotes.length > 0) && <button type="button" onClick={() => setEventTab('sources')}>{t("查看全部原文")}</button>}
             <button
               type="button"
               className={isDone(event.status) ? '' : 'primary'}
-              disabled={actionBusy === 'status'}
+              disabled={eventActionsBlocked}
               onClick={() => void toggleEventStatus()}
             >{actionBusy === 'status' ? t("保存中…") : isDone(event.status) ? t("重新打开") : t("标记完成")}</button>
           </>}
@@ -884,7 +988,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
         </div>}
 
         {!(kind === 'reports' && creating) && <>
-        {(detailLoading || (kind === 'events' && loading)) && !currentDetail && <LoadingSkeleton label={t("正在加载详情")} kind="detail" />}
+        {(detailLoading || (kind === 'events' && listLoading)) && !currentDetail && <LoadingSkeleton label={t("正在加载详情")} kind="detail" />}
         {detailFailure && <div className={kind === 'reports' ? 'analysis-empty report-empty error' : 'analysis-action-error event-load-error'} role="alert">
           <span>{errorText(detailFailure)}</span>
           {kind === 'events' ? <>
@@ -892,7 +996,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
             {eventErrorActions(detailFailure)}
           </> : <button type="button" className="event-empty-action" onClick={reload}>{t("重试")}</button>}
         </div>}
-        {kind === 'events' && detailId == null && !detailLoading && !loading && !detailFailure && <div className="analysis-empty event-empty" role="status">
+        {kind === 'events' && detailId == null && !detailLoading && !listLoading && (hasListResult || !detailFailure) && <div className="analysis-empty event-empty" role="status">
           <h2>{anyEvents ? t("当前筛选下没有记录。") : pageEmpty}</h2>
           <p>{anyEvents ? t("可切换筛选查看其他待办。") : t("已备份的聊天大约每小时分析一次，生成的待办会显示在这里。可在「智能分析 → 聊天待办分析」中调整设置。")}</p>
           {query.trim() ? <button type="button" className="event-empty-action" onClick={() => changeQuery('')}>{t('清除搜索')}</button>
@@ -918,7 +1022,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
             <div className="analysis-edit-foot">
               <span>{t("保存后以你的版本为准，云端不会覆盖")}</span>
               <button type="button" disabled={actionBusy === 'save'} onClick={() => { setEditing(false); setActionError(''); }}>{t("取消")}</button>
-              <button type="button" className="primary" disabled={actionBusy === 'save'} onClick={() => void saveEventEdit()}>{actionBusy === 'save' ? t("保存中…") : t("保存")}</button>
+              <button type="button" className="primary" disabled={eventActionsBlocked} onClick={() => void saveEventEdit()}>{actionBusy === 'save' ? t("保存中…") : t("保存")}</button>
             </div>
           </div> : <header className="analysis-head">
             <div className="event-heading"><span className="event-heading-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></svg></span><div><h1>{event.title}</h1>
@@ -957,7 +1061,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
                     <div className="analysis-step-tags">
                       <span className="analysis-tag">{t("关联待办")}</span>
                       <span className="analysis-conv">{[relation.relation_type || relation.type || relation.label, relation.status ? statusLabel(relation.status) : ''].filter(Boolean).join(' · ')}</span>
-                      {relation.relation_id && <button type="button" className="analysis-step-act" disabled={actionBusy === 'unlink'} onClick={() => void unlinkEvent(relation.relation_id!)}>{t("取消关联")}</button>}
+                      {relation.relation_id && <button type="button" className="analysis-step-act" disabled={eventActionsBlocked} onClick={() => void unlinkEvent(relation.relation_id!)}>{t("取消关联")}</button>}
                     </div>
                     <button type="button" className="analysis-step-preview link" onClick={() => openRelatedEvent(relation.id)}>↗ {relation.title || tf("待办 #{0}", relation.id)}</button>
                   </div>
@@ -973,7 +1077,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
                   <div className="analysis-step-tags">
                     {parts.tag && <span className="analysis-tag">{parts.tag}</span>}
                     <span className="analysis-conv">{parts.conversation}</span>
-                    <button type="button" className="analysis-step-act" disabled={!!actionBusy} onClick={() => void removeNote(note)}>{t("移出此待办")}</button>
+                    <button type="button" className="analysis-step-act" disabled={eventActionsBlocked} onClick={() => void removeNote(note)}>{t("移出此待办")}</button>
                   </div>
                   {note.origin === 'manual' && <p className="analysis-step-preview">{note.content}</p>}
                   {parts.messages.length > 0 && note.origin !== 'manual' && <button
@@ -995,13 +1099,13 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
             {removedNotes.length > 0 && <div className="analysis-removed">
               <span/>
               <span/>
-              <div>{t("已移出")} {removedNotes.length} {t("条进展（已反馈给云端）")}<button type="button" disabled={!!actionBusy} onClick={() => void undoRemoveNotes()}>{t("撤销")}</button></div>
+              <div>{t("已移出")} {removedNotes.length} {t("条进展（已反馈给云端）")}<button type="button" disabled={eventActionsBlocked} onClick={() => void undoRemoveNotes()}>{t("撤销")}</button></div>
             </div>}
             <div className="analysis-add">
               <span/>
               <span/>
               <div>
-                {!addingProgress && <button type="button" className="analysis-add-open" disabled={!!actionBusy} onClick={() => { setActionError(''); setAddingProgress(true); }}>{t("＋ 补充进展（电话、会议等聊天之外的信息）")}</button>}
+                {!addingProgress && <button type="button" className="analysis-add-open" disabled={eventActionsBlocked} onClick={() => { setActionError(''); setAddingProgress(true); }}>{t("＋ 补充进展（电话、会议等聊天之外的信息）")}</button>}
                 {addingProgress && <div className="analysis-add-card">
                   <textarea
                     autoFocus
@@ -1013,7 +1117,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
                   />
                   <div className="analysis-add-foot">
                     <button type="button" disabled={actionBusy === 'save'} onClick={() => { setAddingProgress(false); setProgressText(''); setActionError(''); }}>{t("取消")}</button>
-                    <button type="button" className="primary" disabled={actionBusy === 'save'} onClick={() => void addProgress()}>{actionBusy === 'save' ? t("保存中…") : t("添加到时间线")}</button>
+                    <button type="button" className="primary" disabled={eventActionsBlocked} onClick={() => void addProgress()}>{actionBusy === 'save' ? t("保存中…") : t("添加到时间线")}</button>
                   </div>
                 </div>}
               </div>
@@ -1094,7 +1198,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
               <strong>{item.title || tf("待办 #{0}", item.id)}</strong>
               <small>{[statusLabel(item.status), item.last_activity_at ? shortDate(item.last_activity_at) : ''].filter(Boolean).join(' · ')}</small>
             </span>
-            <button type="button" disabled={actionBusy === 'link'} onClick={() => void linkEvent(item.id)}>{t("关联")}</button>
+            <button type="button" disabled={eventActionsBlocked} onClick={() => void linkEvent(item.id)}>{t("关联")}</button>
           </div>)}
           {!linkList.loading && !linkList.error && !linkCandidates.length && <p className="analysis-list-empty">{t("没有可关联的待办")}</p>}
         </div>

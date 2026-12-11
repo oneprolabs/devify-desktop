@@ -1,4 +1,5 @@
 import * as nativeErrors from '../src/shared/i18n/errorText.ts';
+import * as pageSnapshots from '../src/shared/state/pageSnapshots.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import ts from 'typescript';
@@ -93,6 +94,7 @@ const mockedRequire = id => {
   if (id === '../../backup/BackupSchedule') return loadModule('../src/features/backup/BackupSchedule.tsx');
   if (id === './WeChatWizardComplete') return loadModule('../src/features/connectors/wizard/WeChatWizardComplete.tsx');
   if (id === '../../shared/state/settingsSaveQueue') return loadModule('../src/shared/state/settingsSaveQueue.ts');
+  if (id === '../../shared/state/pageSnapshots') return pageSnapshots;
   if (id === '../tasks/taskRuntime') return { useTaskRuntime: () => backupRuntime, refreshTaskRuntime: async () => { if (failBackupRefresh) throw Error('status read failed'); } };
   if (id === './BackupRuntimeSwitch') return loadModule('../src/features/backup/BackupRuntimeSwitch.tsx');
   if (['../../../shared/ui/icons', '../../shared/ui/icons'].includes(id)) return { Icons: { check: '✓', clock: '◷' } };
@@ -225,8 +227,13 @@ const account = { hooks: [] };
 render(account, DevifySettings); await flush();
 const accountInput = tree => find(tree, node => node.type === 'input' && node.props['aria-label'] === '服务端地址');
 tree = render(account, DevifySettings);
+const scopeBeforeBlur = pageSnapshots.getPageSnapshotScope();
+accountInput(tree).props.onBlur();
+assert.equal(pageSnapshots.getPageSnapshotScope(), scopeBeforeBlur, 'Blurring an unchanged service address keeps the confirmed scope');
 accountInput(tree).props.onChange({ target: { value: 'https://first.example' } });
-tree = render(account, DevifySettings); accountInput(tree).props.onBlur(); await flush();
+tree = render(account, DevifySettings); accountInput(tree).props.onBlur();
+assert.equal(pageSnapshots.getPageSnapshotScope().changing, true, 'Fence the old source before the native save starts');
+await flush();
 assert.equal(queueSaves.length, 1);
 accountInput(tree).props.onChange({ target: { value: 'https://second.example' } });
 tree = render(account, DevifySettings); accountInput(tree).props.onBlur(); await flush();
@@ -236,6 +243,7 @@ tree = render(account, DevifySettings);
 assert.equal(accountInput(tree).props.value, 'https://second.example');
 assert.equal(queueSaves.length, 2);
 assert.equal(queueSaves[1].args.value.user_settings_revision, 16);
+assert.equal(pageSnapshots.getPageSnapshotScope().changing, true, 'Keep the fence through queued saves');
 accountInput(tree).props.onChange({ target: { value: 'https://third.example' } });
 tree = render(account, DevifySettings); accountInput(tree).props.onBlur(); await flush();
 queueSaves[1].reject('SETTINGS_CONFLICT: switched'); await flush();
@@ -243,6 +251,7 @@ tree = render(account, DevifySettings);
 assert.equal(queueSaves.length, 2);
 assert.equal(accountInput(tree).props.value, 'https://third.example');
 assert.ok(elements(tree).some(node => node.props?.role === 'alert'));
+assert.equal(pageSnapshots.getPageSnapshotScope().changing, false, 'Release the fence after a failed or skipped save');
 
 // Exercise the actual WeChat callbacks with controlled save completion.
 const wxSource = fs.readFileSync(new URL('../src/features/chat/local-reader/WeChatLocal.tsx', import.meta.url), 'utf8');
