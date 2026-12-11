@@ -20,7 +20,7 @@ assert.equal(calls, 2)
 finish({ device_id: 'test' })
 await second
 fail = true
-assert.equal(await registerDevifyDevice(), null)
+await assert.rejects(registerDevifyDevice(), /offline/)
 fail = false
 const retry = registerDevifyDevice()
 assert.equal(calls, 4)

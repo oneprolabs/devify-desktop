@@ -487,7 +487,7 @@ export function StrategySettings({ title = t("本地自动化"), description = t
       <p className="help">{t("日报计划保存在服务端，到点后由服务端基于已上传的聊天记录生成；应用关闭也会执行。请先在「账户」登录并选择空间，并确保需要的内容已经上传。")}</p>
       {settings.automation.last_daily_run && <p className="muted">{t("最近执行：")}{settings.automation.last_daily_run} · {DAILY_STATUS_LABEL[settings.automation.last_daily_status ?? ''] ?? t("未知")}</p>}
       {settings.automation.last_daily_error && <div className="config warn">{settings.automation.last_daily_error}</div>}
-      {settings.automation.last_schedule_error && <div className="config warn">{t("计划同步失败：")}{settings.automation.last_schedule_error}</div>}
+      {settings.automation.last_schedule_error && <div className="config warn">{t("计划同步失败：")}{errorText(settings.automation.last_schedule_error)}</div>}
     </section>
     {notice && <div className="notice">{notice}</div>}
     {error && <div className="error">{errorText(error)}</div>}{saveError && <div className="error" role="alert">{errorText(saveError)}</div>}
@@ -497,7 +497,7 @@ export function StrategySettings({ title = t("本地自动化"), description = t
   </div>;
 }
 
-export function DevifySettings({ initialUser = '', initialAuthenticated = false, connection = 'unavailable' }: { initialUser?: string; initialAuthenticated?: boolean; connection?: 'connected' | 'unavailable' }) {
+export function DevifySettings({ initialUser = '', initialAuthenticated = false, connection = 'unavailable', connectionError = '' }: { initialUser?: string; initialAuthenticated?: boolean; connection?: 'connected' | 'unavailable'; connectionError?: string }) {
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
   const [loaded, setLoaded] = useState(false);
   const confirmed = useRef<AppSettings | null>(null);
@@ -548,7 +548,7 @@ export function DevifySettings({ initialUser = '', initialAuthenticated = false,
   useEffect(() => {
     let active = true;
     if (initialAuthenticated) void (async () => {
-      await registerDevifyDevice();
+      await registerDevifyDevice().catch(() => {});
       if (!active) return;
       await invoke<string | null>('devify_space_ensure').catch(() => null);
       if (!active) return;
@@ -610,8 +610,9 @@ export function DevifySettings({ initialUser = '', initialAuthenticated = false,
       setAuthStatus(current => current === opening ? t("已在浏览器打开登录页，完成授权后会自动返回。") : current);
     } catch (e) {
       setAuthStatus('');
-      setError(nativeErrorCode(e) === 'AUTH_CONFIG_UNAVAILABLE'
-        ? t("未能读取登录配置，浏览器尚未打开。") : String(e));
+      const code = nativeErrorCode(e);
+      setError(code === 'AUTH_CONFIG_UNAVAILABLE' || code === 'AUTH_CONFIG_INVALID'
+        ? `${t("未能读取登录配置，浏览器尚未打开。")} ${errorText(e)}` : String(e));
     }
   };
 
@@ -677,7 +678,7 @@ export function DevifySettings({ initialUser = '', initialAuthenticated = false,
       <span className={`account-login-status${connection === 'connected' ? ' is-active' : ''}`}><i/>{!authenticated ? t("未登录") : connection === 'connected' ? t("已登录 · 已连接") : t("已登录 · 连接异常")}</span>
       {authenticated ? <button type="button" className="plan-button account-auth-action" onClick={() => void logoutDevify()}>{t("退出登录")}</button> : <button type="button" className="plan-button primary account-auth-action" onClick={() => void loginDevify()}>{t("登录")}</button>}
     </div>{authStatus && <p className="account-auth-notice" role="status">{authStatus}</p>}
-    {authenticated && connection === 'unavailable' && <p className="account-auth-notice" role="status">{t("客户端会自动重试连接。")}</p>}</section>
+    {authenticated && connection === 'unavailable' && <p className="account-auth-notice" role="status">{connectionError && `${errorText(connectionError)} `}{t("客户端会自动重试连接。")}</p>}</section>
     <section className="account-service-card"><h3>{t("服务与空间")}</h3><div className="plan-items">
       <div className="plan-row">
         <div className="plan-row-label">

@@ -212,7 +212,7 @@ pub(super) async fn task_runtime_retry(app: AppHandle, job_id: String) -> Result
                         .bearer_auth(&token)
                         .send(&data).await.map_err(|e| devify_network_message("重试失败", &e))?;
                     if !response.status().is_success() {
-                        return Err(format!("重试失败：HTTP {}", response.status()));
+                        return Err(devify_status_message("重试失败", response.status()));
                     }
                     next_status = "processing";
                 }
@@ -1251,13 +1251,14 @@ async fn resume_archive(
             .await
             .map_err(|e| devify_network_message("恢复上传失败", &e))?;
         if !response.status().is_success() {
-            return Err(format!("恢复上传失败：HTTP {}", response.status()));
+            return Err(devify_status_message("恢复上传失败", response.status()));
         }
         let mut raw = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(chunk) = response.chunk().await.map_err(|e| devify_network_message("恢复上传失败", &e))? {
             append_retry_identity_body(&mut raw, &chunk)?;
         }
-        let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|_| "恢复上传失败：服务端响应无效，请稍后重试。")?;
         v.get("data").cloned().unwrap_or(v)
     };
     let id = batch["id"]
@@ -1319,7 +1320,7 @@ async fn resume_archive(
                 .await
                 .map_err(|e| devify_network_message("恢复归档失败", &e))?;
             if !response.status().is_success() {
-                return Err(format!("恢复归档失败：HTTP {}", response.status()));
+                return Err(devify_status_message("恢复归档失败", response.status()));
             }
         }
         if upload_aborted(epoch) {
@@ -1336,7 +1337,7 @@ async fn resume_archive(
             .await
             .map_err(|e| devify_network_message("恢复提交失败", &e))?;
         if !response.status().is_success() {
-            return Err(format!("恢复提交失败：HTTP {}", response.status()));
+            return Err(devify_status_message("恢复提交失败", response.status()));
         }
     }
     Ok(DevifyUploadResult {

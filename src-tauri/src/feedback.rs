@@ -481,27 +481,30 @@ async fn authenticated(
 
 async fn response_data(response: reqwest::Response) -> Result<serde_json::Value, String> {
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|_| "反馈服务返回了无效响应。".to_string())?;
-    feedback_data(status, &body)
+    let body = if status.is_success() {
+        response.text().await.map_err(|e| crate::devify_network_message("读取反馈失败", &e))?
+    } else {
+        String::new()
+    };
+    feedback_data(status, &body).map_err(|message| format!("读取反馈失败：{message}"))
 }
 
 fn feedback_data(status: reqwest::StatusCode, body: &str) -> Result<serde_json::Value, String> {
     if !status.is_success() {
+        if let Some((_, message)) = crate::devify_http::http_failure(status) {
+            return Err(message.into());
+        }
         return Err(match status.as_u16() {
             401 | 403 => "登录已失效或没有反馈权限，请重新登录。",
             404 => "当前服务端尚未开放问题反馈，请更新客户端或联系管理员。",
             409 => "提交编号对应的内容已改变，请查看我的反馈或新建反馈。",
             413 => "截图或诊断内容过大，请缩小后新建反馈。",
-            429 => "提交过于频繁，请稍后重试。",
-            _ => "反馈服务暂不可用或拒绝了反馈，请保存草稿后重试。",
+            _ => "反馈请求未完成，请重试。",
         }
         .into());
     }
     let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| "反馈服务返回了无效响应。")?;
+        serde_json::from_str(body).map_err(|_| "反馈服务返回了无效响应，请重试。")?;
     Ok(parsed.get("data").cloned().unwrap_or(parsed))
 }
 
@@ -534,6 +537,8 @@ fn feedback_form(
     Ok(form)
 }
 
+const SUBMIT_FAILURE: &str = "提交反馈失败，草稿已保留";
+
 async fn post_feedback(
     root: &Path,
     base: &str,
@@ -552,12 +557,15 @@ async fn post_feedback(
             diagnostics::request_hint("POST", &url),
         )
         .await
-        .map_err(|e| crate::devify_network_message("提交反馈失败，草稿已保留", &e))?;
+        .map_err(|e| crate::devify_network_message(SUBMIT_FAILURE, &e))?;
     let status = response.status();
+    if !status.is_success() && status != reqwest::StatusCode::BAD_REQUEST {
+        return Ok((status, String::new()));
+    }
     let body = response
         .text()
         .await
-        .map_err(|_| "反馈服务返回了无效响应。".to_string())?;
+        .map_err(|e| crate::devify_network_message(SUBMIT_FAILURE, &e))?;
     Ok((status, body))
 }
 
@@ -615,7 +623,7 @@ async fn send_feedback(
         }
     }
     let (status, body) = response.expect("the attempt list is never empty");
-    let mut result = feedback_data(status, &body)?;
+    let mut result = feedback_data(status, &body).map_err(|message| format!("{SUBMIT_FAILURE}：{message}"))?;
     if result.get("id").and_then(|v| v.as_str()).is_none() {
         return Err("反馈响应缺少编号，草稿已保留。".into());
     }
@@ -1183,5 +1191,27 @@ mod tests {
         let malformed =
             feedback_data(reqwest::StatusCode::OK, "<html>not json</html>").unwrap_err();
         assert!(malformed.contains("无效响应"), "{malformed}");
+    }
+
+    #[test]
+    fn gateway_failure_keeps_the_draft_and_reports_the_status_without_the_body() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = serve(listener, vec![(503, "<html>synthetic-private-response</html>".into())]);
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = crate::settings::AppSettings::default();
+        settings.devify.base_url = base.clone();
+        crate::settings::save(root.path(), &settings).unwrap();
+        let mut draft = reproducible_draft();
+        (draft.receiver, draft.owner_id) = identity(root.path());
+        draft.attempted = true;
+        save(root.path(), &draft).unwrap();
+        let saved = fs::read(draft_path(root.path())).unwrap();
+        let error = runtime().block_on(send_feedback(root.path(), &base, "synthetic-token", &draft)).unwrap_err();
+        assert_eq!(error, "提交反馈失败，草稿已保留：服务端暂不可用，请稍后重试。");
+        assert_eq!(fs::read(draft_path(root.path())).unwrap(), saved);
+        let logs = crate::diagnostics::snapshot(root.path(), 0).to_string();
+        assert!(logs.contains("status=503") && !logs.contains("synthetic-private-response") && !logs.contains("synthetic-token"));
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 }

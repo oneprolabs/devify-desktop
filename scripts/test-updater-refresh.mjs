@@ -8,6 +8,7 @@ const installCalls = [];
 const diagnostics = [];
 let checkUploads;
 let runInstall;
+let downloadError;
 mock.module('@tauri-apps/api/core', { namedExports: {
   isTauri: () => true,
   invoke: async (command, args) => {
@@ -27,12 +28,16 @@ mock.module('@tauri-apps/plugin-updater', { namedExports: {
 mock.module('react', { namedExports: { useSyncExternalStore: (_, getSnapshot) => getSnapshot() } });
 
 const { checkForUpdates, downloadUpdate, installUpdate, useUpdater } = await import('../src/features/updates/updater.ts');
+const { applyLanguage } = await import('../src/shared/i18n/locale.tsx');
 const closed = [];
 const downloaded = [];
 const offer = (version) => ({
   version, currentVersion: '0.1.8', body: 'Release ' + version,
   close: async () => { closed.push(version); },
-  download: async () => { downloaded.push(version); },
+  download: async () => {
+    if (downloadError) throw new Error(downloadError);
+    downloaded.push(version);
+  },
   install: () => runInstall()
 });
 
@@ -44,6 +49,31 @@ next = () => { throw Error('network temporary failure'); };
 await checkForUpdates(true);
 assert.equal(useUpdater().version, '0.1.9');
 assert.equal(useUpdater().status, 'available');
+
+for (const ui of ['中文', 'English']) {
+  applyLanguage({ ui });
+  for (const [failure, chinese, english, reason] of [
+    ['`Download request failed with status: 404 Not Found`', '找不到更新包，请稍后重试或使用「手动下载」。', "We couldn't find the update file. Try again later or use the Download manually button.", 'service_unavailable'],
+    ['`Download request failed with status: 429 Too Many Requests`', '更新下载请求过于频繁，请稍后重试。', 'Too many download requests. Wait a moment, then try again.', undefined],
+    ['`Download request failed with status: 503 Service Unavailable`', '更新服务器暂不可用，请稍后重试。', 'The update server is temporarily unavailable. Try downloading again later.', 'service_unavailable'],
+    ['error sending request for url (https://proxy:secret@example.test/?signature=timeout)', '未能连接更新服务器，请检查网络或代理后重试。', "Can't reach the update server. Check your connection or proxy settings, then try again.", 'network_unavailable'],
+    ['request or response body error for url (https://example.test/?token=secret)', '更新包未完整下载，请重试。', 'The download was interrupted. Try again.', undefined],
+    ['The signature verification failed', '更新包验证失败，未安装更新。请重新下载；如仍失败，请联系支持。', "We couldn't verify the update, so it wasn't installed. Download it again. If the problem continues, contact support.", 'verification_failed'],
+    ['The signature synthetic-secret could not be decoded, please check if it is a valid base64 string.', '更新包验证失败，未安装更新。请重新下载；如仍失败，请联系支持。', "We couldn't verify the update, so it wasn't installed. Download it again. If the problem continues, contact support.", 'verification_failed'],
+    ['unknown error with secret details', '更新下载未完成，请重试。', "Couldn't download the update. Try again.", undefined],
+  ]) {
+    downloadError = failure;
+    await downloadUpdate();
+    assert.equal(useUpdater().status, 'available', 'a failed download keeps the same update retryable');
+    assert.equal(useUpdater().version, '0.1.9');
+    assert.equal(useUpdater().error, ui === 'English' ? english : chinese);
+    assert.equal(diagnostics.at(-1).outcome, 'failure');
+    assert.equal(diagnostics.at(-1).reason, reason);
+  }
+}
+downloadError = undefined;
+applyLanguage({ ui: '中文' });
+assert.doesNotMatch(JSON.stringify(diagnostics), /secret/);
 
 let resolve;
 next = () => new Promise(done => { resolve = done; });

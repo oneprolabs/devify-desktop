@@ -1,4 +1,5 @@
 import * as nativeErrors from '../src/shared/i18n/errorText.ts';
+import { applyLanguage } from '../src/shared/i18n/locale.tsx';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import ts from 'typescript';
@@ -116,10 +117,13 @@ plans[0].enabled=true;writes[0].resolve({});await flush();tree=render(day);
 assert.equal(find(tree,node=>node.type===DailyTimePicker).props.value,'17:45');assert.ok(text(tree).includes('UTC'));
 find(tree,node=>node.type===DailyTimePicker).props.onChange('18:15');tree=render(day);find(tree,node=>node.type===DailyTimePicker).props.onConfirm();await flush();
 assert.equal(writes[1].args.timeLocal,'18:15');assert.equal(writes[1].args.enabled,null);
-writes[1].reject('temporary report failure');await flush();tree=render(day);
+writes[1].reject('服务端请求失败：请求过于频繁，请稍后重试。');await flush();tree=render(day);
 assert.equal(find(tree,node=>node.props?.role==='switch').props['aria-checked'],true,'failure retains confirmed enabled state');
 assert.equal(find(tree,node=>node.type===DailyTimePicker).props.value,'18:15','failure retains the draft until re-read');
-assert.ok(text(tree).includes('temporary report failure'));find(tree,node=>node.type==='button'&&text(node)==='重新读取').props.onClick();await flush();tree=render(day);
+applyLanguage({ ui: 'English' });
+assert.ok(text(render(day)).includes("Couldn't complete your request. Too many requests. Wait a moment, then try again."));
+applyLanguage({ ui: '中文' });
+find(tree,node=>node.type==='button'&&text(node)==='重新读取').props.onClick();await flush();tree=render(day);
 assert.equal(find(tree,node=>node.type===DailyTimePicker).props.value,'17:45');assert.equal(find(tree,node=>node.props?.role==='switch').props.disabled,false);
 clean(day);
 
