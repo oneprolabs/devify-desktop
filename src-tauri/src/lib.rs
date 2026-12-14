@@ -95,23 +95,37 @@ fn devify_unreachable(error: &reqwest::Error) -> bool {
 }
 
 fn devify_network_message(context: &str, error: &reqwest::Error) -> String {
-    if devify_unreachable(error) {
-        format!("{context}：服务端暂不可用，请稍后重试。")
-    } else if error.is_body() || error.is_decode() {
-        format!("{context}：服务端响应无效，请稍后重试。")
-    } else {
-        format!("{context}：{error}")
+    let reason = devify_http::transport_reason(error);
+    format!("{context}：{}", devify_http::transport_message(reason))
+}
+
+fn devify_status_message(context: &str, status: reqwest::StatusCode) -> String {
+    match devify_http::http_failure(status) {
+        Some((_, message)) => format!("{context}：{message}"),
+        None => format!("{context}：服务端返回 HTTP {}，请重试。", status.as_u16()),
     }
 }
 
-fn saved_sign_in_request_error(error: &reqwest::Error) -> String {
-    match (error.is_connect(), error.is_timeout()) {
-        (true, true) => "验证登录状态时连接超时，请重试。",
-        (false, true) => "验证登录状态时未及时收到服务响应，请重试。",
-        (true, false) => "无法连接服务，暂时无法验证登录状态。请检查网络后重试。",
-        (false, false) => "暂时无法验证已保存的登录状态，请重试。",
+async fn devify_business_payload(response: reqwest::Response, context: &str) -> Result<serde_json::Value, String> {
+    let status = response.status();
+    if let Some((_, message)) = devify_http::http_failure(status) {
+        return Err(format!("{context}：{message}"));
     }
-    .into()
+    response.json().await.map_err(|error| {
+        if status.is_success() {
+            devify_network_message(context, &error)
+        } else {
+            devify_status_message(context, status)
+        }
+    })
+}
+
+fn saved_sign_in_request_error(error: &reqwest::Error) -> String {
+    match devify_http::transport_reason(error) {
+        "connect_timeout" => "验证登录状态时连接超时，请重试。".into(),
+        "request_timeout" => "验证登录状态时未及时收到服务响应，请重试。".into(),
+        reason => format!("验证登录状态失败：{}", devify_http::transport_message(reason)),
+    }
 }
 
 /// Errors raised while resolving a desktop token. `Unavailable` must not be
@@ -265,33 +279,27 @@ async fn devify_auth_config(
         .send_browser_auth(data, policy, browser_flow_id)
         .await
         .map_err(|error| {
-            let code = if devify_unreachable(&error) {
-                trace.finish(Outcome::Failure, "network_unavailable");
-                "AUTH_CONFIG_UNAVAILABLE"
-            } else {
-                trace.finish(Outcome::Failure, "request_failed");
-                "AUTH_CONFIG_INVALID"
-            };
+            trace.finish(Outcome::Failure, devify_http::transport_reason(&error));
             let message = devify_network_message("读取服务端登录配置失败", &error);
-            format!("{code}: {message}")
+            format!("AUTH_CONFIG_UNAVAILABLE: {message}")
         })?;
-    if !response.status().is_success() {
-        trace.finish(Outcome::Failure, "http_error");
-        return Err(format!("AUTH_CONFIG_INVALID: 读取服务端登录配置失败：{}", response.status()));
+    let status = response.status();
+    if !status.is_success() {
+        trace.finish(Outcome::Failure, devify_http::http_failure(status).map_or("http_error", |(reason, _)| reason));
+        return Err(format!("AUTH_CONFIG_INVALID: {}", devify_status_message("读取服务端登录配置失败", status)));
     }
+    let invalid_response = "AUTH_CONFIG_INVALID: 服务端登录配置响应无效，请检查服务地址并稍后重试。";
     let payload: serde_json::Value = response.json().await.map_err(|error| {
-        if error.is_timeout() {
-            trace.finish(Outcome::Failure, "response_body_timeout");
-            "AUTH_CONFIG_UNAVAILABLE: 读取服务端登录配置失败：服务端暂不可用，请稍后重试。".to_string()
-        } else {
-            trace.finish(Outcome::Failure, "invalid_response");
-            "AUTH_CONFIG_INVALID: 服务端登录配置响应无效，请检查服务地址并稍后重试。".to_string()
+        trace.finish(Outcome::Failure, devify_http::transport_reason(&error));
+        if error.is_decode() {
+            return invalid_response.to_string();
         }
+        format!("AUTH_CONFIG_UNAVAILABLE: {}", devify_network_message("读取服务端登录配置失败", &error))
     })?;
     let config = serde_json::from_value(payload.get("data").unwrap_or(&payload).clone())
-        .map_err(|e| {
+        .map_err(|_| {
             trace.finish(Outcome::Failure, "invalid_config");
-            format!("AUTH_CONFIG_INVALID: 服务端登录配置格式无效：{e}")
+            invalid_response.to_string()
         })?;
     trace.finish(Outcome::Success, "none");
     Ok(config)
@@ -445,17 +453,17 @@ fn login_transport_message(reason: &str) -> Option<&'static str> {
         "connect_timeout" => "AUTH_REFRESH_CONNECT_TIMEOUT: 验证登录状态时连接超时，请重试。",
         "request_timeout" => "AUTH_REFRESH_RESPONSE_TIMEOUT: 验证登录状态时未及时收到服务响应，请重试。",
         "connection_refused" | "connection_failed"
-        | "connection_interrupted" | "proxy_tunnel" => "AUTH_REFRESH_NETWORK: 暂时无法连接 AIMyChats，请检查网络或代理后重试。",
+        | "connection_interrupted" | "proxy_tunnel" | "proxy_auth" => "AUTH_REFRESH_NETWORK: 暂时无法连接 AIMyChats，请检查网络或代理后重试。",
         _ => return None,
     })
 }
 
 fn login_http_failure(status: reqwest::StatusCode) -> Option<(&'static str, &'static str)> {
+    let (reason, _) = devify_http::http_failure(status)?;
     if status.is_server_error() {
-        let reason = if matches!(status.as_u16(), 502 | 504) { "gateway_status" } else { "server_error" };
         Some(("AUTH_REFRESH_SERVER: 服务暂时不可用，请稍后重试。", reason))
     } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        Some(("AUTH_REFRESH_RATE_LIMITED: 请求过于频繁，请稍后重试。", "rate_limited"))
+        Some(("AUTH_REFRESH_RATE_LIMITED: 请求过于频繁，请稍后重试。", reason))
     } else {
         None
     }
@@ -694,10 +702,7 @@ async fn devify_upload_status(app: AppHandle, batch_id: i64) -> Result<DevifyUpl
         .await
         .map_err(|e| devify_network_message("读取上传状态失败", &e))?;
     let status = response.status();
-    let payload: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("读取上传状态响应失败：{e}"))?;
+    let payload = devify_business_payload(response, "读取上传状态失败").await?;
     if !status.is_success() {
         let fallback = format!("HTTP {status}");
         return Err(format!(
@@ -794,10 +799,13 @@ async fn fetch_upload_list(
         .bearer_auth(token)
         .send_traced_retrying(data, diagnostics::Module::Upload, RetryPolicy::READ)
         .await
-        .map_err(|_| "读取服务端上传列表失败，请检查网络连接。")?;
+        .map_err(|e| devify_network_message("读取上传列表失败", &e))?;
     let status = response.status();
+    if !status.is_success() {
+        return Ok((status, Vec::new()));
+    }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "读取上传列表响应失败。")? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| devify_network_message("读取上传列表失败", &e))? {
         if body.len().saturating_add(chunk.len()) > UPLOAD_LIST_MAX_RESPONSE_BYTES {
             return Err("服务端上传列表响应过大。".into());
         }
@@ -846,7 +854,7 @@ async fn devify_upload_list(
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(forget_devify_session(&app, &base_url, &token, generation));
         }
-        return Err(format!("读取服务端上传列表失败：HTTP {}。", status.as_u16()));
+        return Err(devify_status_message("读取上传列表失败", status));
     }
     let payload = serde_json::from_slice(&body).map_err(|_| "服务端上传列表响应格式无效。")?;
     parse_upload_list(payload)
@@ -944,21 +952,18 @@ async fn devify_spaces(app: AppHandle) -> Result<Vec<DevifySpace>, String> {
         .bearer_auth(&token)
         .send_traced_retrying(&app_data(&app), diagnostics::Module::App, RetryPolicy::READ)
         .await
-        .map_err(|e| devify_network_message("读取 空间失败", &e))?;
+        .map_err(|e| devify_network_message("读取空间失败", &e))?;
     let status = response.status();
-    let payload: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("读取空间响应失败：{e}"))?;
+    let payload = devify_business_payload(response, "读取空间失败").await?;
     if !status.is_success() {
         let fallback = format!("HTTP {status}");
         return Err(format!(
-            "读取 空间失败：{}",
+            "读取空间失败：{}",
             devify_response_error(&app, status, &payload, &fallback, &settings.devify.base_url, &token, generation)
         ));
     }
     let data = payload.get("data").unwrap_or(&payload);
-    serde_json::from_value(data.clone()).map_err(|e| format!("空间响应格式无效：{e}"))
+    serde_json::from_value(data.clone()).map_err(|_| "空间响应格式无效，请重试。".into())
 }
 
 
@@ -1085,13 +1090,25 @@ async fn devify_json_request(
         return Err(forget_devify_session(app, &settings.devify.base_url, &token, generation));
     }
     let mut bytes=Vec::new();
-    while let Some(chunk)=response.chunk().await.map_err(|e|format!("读取服务端响应失败：{e}"))? {
-        if bytes.len().saturating_add(chunk.len())>2*1024*1024 {return Err("服务端响应过大，请缩小查询范围。".into());}
-        bytes.extend_from_slice(&chunk);
+    let known_failure = devify_http::http_failure(status);
+    if known_failure.is_none() {
+        while let Some(chunk)=response.chunk().await.map_err(|e| {
+            if status.is_success() { devify_network_message("读取服务端响应失败", &e) }
+            else { devify_status_message("服务端请求失败", status) }
+        })? {
+            if bytes.len().saturating_add(chunk.len())>2*1024*1024 {return Err("服务端响应过大，请缩小查询范围。".into());}
+            bytes.extend_from_slice(&chunk);
+        }
     }
     if request_generation(&app_data(app),&settings.devify.base_url,&token).ok()!=Some(generation) {return Err("登录状态已改变，请重新操作。".into());}
+    if let Some((_, message)) = known_failure {
+        return Err(format!("服务端请求失败：{message}"));
+    }
     if status==reqwest::StatusCode::NO_CONTENT {return Ok(serde_json::Value::Null);}
-    let payload: serde_json::Value=serde_json::from_slice(&bytes).map_err(|e|format!("读取服务端响应失败：{e}"))?;
+    let payload: serde_json::Value=serde_json::from_slice(&bytes).map_err(|_| {
+        if status.is_success() { "读取服务端响应失败：服务端响应无效，请稍后重试。".into() }
+        else { devify_status_message("服务端请求失败", status) }
+    })?;
     if !status.is_success() {
         let detail = devify_response_error(app, status, &payload, "服务端拒绝了请求", &settings.devify.base_url, &token, generation);
         return Err(format!("服务端请求失败：{detail}"));
@@ -1189,10 +1206,13 @@ async fn fixed_identity_json(data: &Path, base: &str, token: &str, method: reqwe
     let mut request = client.request(method, format!("{base}{path}")).bearer_auth(token);
     if let Some(body) = body { request = request.json(body); }
     let mut response = request.send_traced_retrying(data, diagnostics::Module::Upload, policy)
-        .await.map_err(|_| "无法访问云端，请检查网络连接。")?;
+        .await.map_err(|e| devify_network_message("读取云端数据失败", &e))?;
+    if let Some((_, message)) = devify_http::http_failure(response.status()) {
+        return Err(format!("读取云端数据失败：{message}"));
+    }
     if !response.status().is_success() { return Err(format!("无法读取云端数据：HTTP {}。", response.status().as_u16())); }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "无法读取云端响应。")? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| devify_network_message("读取云端数据失败", &e))? {
         append_retry_identity_body(&mut body, &chunk)?;
     }
     let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|_| "云端响应格式无效。")?;
@@ -2820,12 +2840,12 @@ fn append_retry_identity_body(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), St
 async fn retry_identity_get(data: &Path, auth: &CloudRetryAuth, path: &str) -> Result<serde_json::Value, String> {
     let mut response = http_client::strict().get(format!("{}{path}", auth.base_url))
         .bearer_auth(&auth.token).send_traced_retrying(data, diagnostics::Module::Upload, RetryPolicy::READ).await
-        .map_err(|_| "无法读取云端重试身份，请检查网络连接。")?;
+        .map_err(|e| devify_network_message("无法确认云端重试身份", &e))?;
     if !response.status().is_success() {
-        return Err(format!("无法确认云端重试身份：HTTP {}。", response.status().as_u16()));
+        return Err(devify_status_message("无法确认云端重试身份", response.status()));
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "无法读取云端重试身份响应。")? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| devify_network_message("无法确认云端重试身份", &e))? {
         append_retry_identity_body(&mut body, &chunk)?;
     }
     let payload: serde_json::Value = serde_json::from_slice(&body)
@@ -3300,12 +3320,12 @@ async fn devify_upload_wechat(
         first
     }.map_err(|error| devify_network_message("创建上传批次失败", &error))?;
     if !created.status().is_success() {
-        return Err(format!("创建上传批次失败：{}", created.status()));
+        return Err(devify_status_message("创建上传批次失败", created.status()));
     }
     let payload: serde_json::Value = created
         .json()
         .await
-        .map_err(|e| format!("读取上传响应失败：{e}"))?;
+        .map_err(|e| devify_network_message("创建上传批次失败", &e))?;
     let batch = payload.get("data").unwrap_or(&payload);
     let batch_id = batch.get("id").and_then(|v| v.as_i64()).filter(|id| *id > 0)
         .ok_or_else(|| "上传响应缺少批次 ID；请核对服务端记录。".to_string())?;
@@ -3386,6 +3406,9 @@ async fn devify_upload_wechat(
             format!("{reason}（归档 {archive_size} 字节，耗时 {:.1} 秒）", started.elapsed().as_secs_f64())
         })?;
     if !uploaded.status().is_success() {
+        if let Some((_, message)) = devify_http::http_failure(uploaded.status()) {
+            return Err(format!("上传归档失败：{message}"));
+        }
         return Err(format!("上传归档失败：HTTP {}（归档 {archive_size} 字节，耗时 {:.1} 秒）", uploaded.status().as_u16(), started.elapsed().as_secs_f64()));
     }
     validate_live_owned_job(&data, &job_id, &owner, &token, &scope)?;
@@ -3400,7 +3423,7 @@ async fn devify_upload_wechat(
         .await
         .map_err(|e| devify_network_message("提交解析失败", &e))?;
     if !completed.status().is_success() {
-        return Err(format!("提交解析失败：{}", completed.status()));
+        return Err(devify_status_message("提交解析失败", completed.status()));
     }
     trace.finish(Outcome::Waiting, "server_processing");
     Ok(DevifyUploadResult {
@@ -3588,17 +3611,14 @@ fn devify_auth_open(app: AppHandle, state: State<'_, DevifyAuthState>, url: Stri
 }
 
 const BROWSER_SIGN_IN_UNVERIFIED: &str = "无法确认这次浏览器登录，请重新发起登录。";
-const BROWSER_SIGN_IN_UNFINISHED: &str =
-    "已收到浏览器返回的结果，但未能完成登录。请重新发起浏览器登录。";
+const BROWSER_SIGN_IN_EXCHANGE: &str = "未能完成浏览器登录，请重新发起登录";
 
 fn browser_sign_in_exchange_error(error: &reqwest::Error) -> String {
-    match (error.is_connect(), error.is_timeout()) {
-        (true, true) => "连接登录服务超时，未能完成登录。请重新发起浏览器登录。",
-        (false, true) => "未及时收到登录服务的响应。请重新发起浏览器登录。",
-        (true, false) => "无法连接登录服务，未能完成登录。请检查网络后重试。",
-        (false, false) => BROWSER_SIGN_IN_UNFINISHED,
+    match devify_http::transport_reason(error) {
+        "connect_timeout" => "连接登录服务超时，未能完成登录。请重新发起浏览器登录。".into(),
+        "request_timeout" => "未及时收到登录服务的响应。请重新发起浏览器登录。".into(),
+        reason => format!("{BROWSER_SIGN_IN_EXCHANGE}：{}", devify_http::transport_message(reason)),
     }
-    .into()
 }
 
 fn take_browser_callback(
@@ -3680,14 +3700,26 @@ async fn devify_auth_callback(
         }))
         .send_browser_auth(&app_data, RetryPolicy::WRITE, &pending.browser_flow_id)
         .await
-        .map_err(|error| browser_sign_in_exchange_error(&error))?;
-    if !response.status().is_success() {
-        return Err(BROWSER_SIGN_IN_UNFINISHED.into());
+        .map_err(|error| {
+            trace.finish(Outcome::Failure, devify_http::transport_reason(&error));
+            browser_sign_in_exchange_error(&error)
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        trace.finish(Outcome::Failure, devify_http::http_failure(status).map_or("http_error", |(reason, _)| reason));
+        return Err(devify_status_message(BROWSER_SIGN_IN_EXCHANGE, status));
     }
     let payload: serde_json::Value = response
         .json()
         .await
-        .map_err(|error| browser_sign_in_exchange_error(&error))?;
+        .map_err(|error| {
+            trace.finish(Outcome::Failure, devify_http::transport_reason(&error));
+            browser_sign_in_exchange_error(&error)
+        })?;
+    let mut invalid_response = || {
+        trace.finish(Outcome::Failure, "invalid_response");
+        format!("{BROWSER_SIGN_IN_EXCHANGE}：{}", devify_http::transport_message("invalid_response"))
+    };
     let data = payload
         .get("data")
         .filter(|v| v.is_object())
@@ -3696,19 +3728,19 @@ async fn devify_auth_callback(
         .get("access")
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty())
-        .ok_or(BROWSER_SIGN_IN_UNFINISHED)?;
+        .ok_or_else(&mut invalid_response)?;
     let refresh = data
         .get("refresh")
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty())
-        .ok_or(BROWSER_SIGN_IN_UNFINISHED)?;
+        .ok_or_else(&mut invalid_response)?;
     let device_id = data.get("device_id").and_then(|v| v.as_str())
         .map(str::to_string).or_else(|| access_token_claim(access, "device_id")).unwrap_or_default();
     // New servers return the durable device-session secret in the PKCE exchange.
     // Save it atomically with the JWT pair so the first refresh does not need to
     // create a second session (which could invalidate the just-issued token pair).
     let (device_session, session_device_id) =
-        device_session_from_response(data, &device_id).map_err(|_| BROWSER_SIGN_IN_UNFINISHED)?;
+        device_session_from_response(data, &device_id).map_err(|_| invalid_response())?;
     trace.advance("auth_store_session");
     let credentials = desktop_credentials::Credentials {
         base_url: pending.base_url.clone(), access: access.to_string(), refresh: refresh.to_string(), device_session, session_device_id,
@@ -3896,13 +3928,17 @@ async fn devify_auth_status(app: AppHandle) -> Result<DevifyAuthStatus, String> 
                 Ok(refreshed) => {
                     let refreshed_generation = request_generation(&data, &settings.devify.base_url, &refreshed)?;
                     let response = http_client::api().get(format!("{}/api/v1/spaces", settings.devify.resolved_base_url()?))
-                        .bearer_auth(&refreshed).send(&data).await;
+                        .bearer_auth(&refreshed).send_traced(&data, diagnostics::Module::Auth).await;
                     if request_generation(&data, &settings.devify.base_url, &refreshed)? != refreshed_generation {
                         return Err("登录状态已改变，请重新检查。".into());
                     }
                     match response {
                         Ok(value) if value.status().is_success() => Ok(DevifyAuthStatus { authenticated: true, unavailable: false, error: String::new() }),
-                        Ok(value) => Ok(DevifyAuthStatus { authenticated: false, unavailable: true, error: format!("登录验证失败（HTTP {}），请稍后重试。", value.status().as_u16()) }),
+                        Ok(value) => Ok(DevifyAuthStatus {
+                            authenticated: false,
+                            unavailable: true,
+                            error: devify_status_message("验证登录状态失败", value.status()),
+                        }),
                         Err(error) => Ok(DevifyAuthStatus {
                             authenticated: false,
                             unavailable: true,
@@ -3921,10 +3957,7 @@ async fn devify_auth_status(app: AppHandle) -> Result<DevifyAuthStatus, String> 
             Ok(DevifyAuthStatus {
                 authenticated: false,
                 unavailable: true,
-                error: format!(
-                    "服务端异常（HTTP {}），请稍后重试。",
-                    response.status().as_u16()
-                ),
+                error: devify_status_message("验证登录状态失败", response.status()),
             })
         }
         Ok(_) => {
@@ -4004,8 +4037,8 @@ async fn establish_device_session(data: &Path, base: &str, result: &DevifyDevice
             *unsupported_session = Some((base.to_owned(), Instant::now()));
             return Ok((credentials, generation));
         }
-        if !response.status().is_success() { return Err(format!("建立设备登录会话失败：{}", response.status())); }
-        let value: serde_json::Value = response.json().await.map_err(|e| format!("读取设备会话失败：{e}"))?;
+        if !response.status().is_success() { return Err(devify_status_message("建立设备登录会话失败", response.status())); }
+        let value: serde_json::Value = response.json().await.map_err(|e| devify_network_message("读取设备会话失败", &e))?;
         let value = value.get("data").unwrap_or(&value);
         let secret = value.get("session").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).ok_or("设备会话响应无效。")?;
         credentials.device_session = Some(secret.to_string());
@@ -4063,12 +4096,12 @@ async fn devify_device_register_for(app: AppHandle, expected: Option<(&desktop_c
         .await
         .map_err(|e| devify_network_message("登记设备失败", &e))?;
     if !response.status().is_success() {
-        return Err(format!("登记设备失败：{}", response.status()));
+        return Err(devify_status_message("登记设备失败", response.status()));
     }
     let payload: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| format!("读取设备响应失败：{e}"))?;
+        .map_err(|e| devify_network_message("读取设备响应失败", &e))?;
     let device = payload.get("data").unwrap_or(&payload);
     let summary_config_version = device.get("chat_summary_config")
         .filter(|hint| hint["schema_version"].as_u64() == Some(1))
@@ -4148,6 +4181,69 @@ async fn devify_device_register_for(app: AppHandle, expected: Option<(&desktop_c
     })
 }
 
+fn password_login_rejection(payload: &serde_json::Value) -> Option<&'static str> {
+    let error = payload.get("data").unwrap_or(payload);
+    let detail = error
+        .get("non_field_errors")
+        .and_then(|errors| errors.as_array())
+        .and_then(|errors| errors.first())
+        .and_then(|error| error.as_str())
+        .or_else(|| error.get("detail").and_then(|error| error.as_str()))
+        .or_else(|| payload.get("message").and_then(|message| message.as_str()))?;
+    // The current service wraps dj-rest-auth's validation errors (HTTP 400).
+    // Neither a generic 400/401 nor the absence of a body proves rejection.
+    Some(match detail.trim().trim_end_matches('.') {
+        "Unable to log in with provided credentials" | "Invalid credentials" => "用户名或密码不正确。",
+        "User account is disabled" => "账号已停用，请联系管理员。",
+        "E-mail is not verified" => "邮箱尚未验证，请完成验证后重试。",
+        _ => return None,
+    })
+}
+
+async fn request_password_login(
+    data: &Path,
+    base_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<(String, String), String> {
+    let response = http_client::strict()
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .json(&serde_json::json!({ "username": username, "password": password }))
+        .send_traced_retrying(data, diagnostics::Module::Auth, RetryPolicy::WRITE)
+        .await
+        .map_err(|e| devify_network_message("密码登录失败", &e))?;
+    let status = response.status();
+    if !status.is_success() {
+        if matches!(status.as_u16(), 400 | 401) {
+            if let Ok(payload) = response.json().await {
+                if let Some(message) = password_login_rejection(&payload) {
+                    return Err(message.into());
+                }
+            }
+        }
+        return Err(devify_status_message("密码登录失败", status));
+    }
+    let payload: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| devify_network_message("读取登录响应失败", &e))?;
+    let tokens = payload
+        .get("data")
+        .filter(|value| value.is_object())
+        .unwrap_or(&payload);
+    let access = tokens
+        .get("access")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .ok_or("登录响应缺少凭据，请稍后重试。")?;
+    let refresh = tokens
+        .get("refresh")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .ok_or("登录响应缺少凭据，请稍后重试。")?;
+    Ok((access.to_string(), refresh.to_string()))
+}
+
 /// Sign in with an AI mailbox username and password, then store the same
 /// desktop credentials the browser callback produces.
 #[tauri::command]
@@ -4165,52 +4261,9 @@ async fn devify_login_password(
     let auth_generation = desktop_credentials::begin_auth_attempt()?;
     let settings = settings::load(&data)?;
     let base_url = settings.devify.resolved_base_url()?;
-    let response = http_client::strict()
-        .post(format!("{base_url}/api/v1/auth/login"))
-        .json(&serde_json::json!({ "username": username, "password": password }))
-        .send_traced_retrying(&data, diagnostics::Module::Auth, RetryPolicy::WRITE)
-        .await
-        .map_err(|e| devify_network_message("连接服务端登录服务失败", &e))?;
-    let status = response.status();
-    let payload: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("读取服务端登录响应失败：{e}"))?;
-    if !status.is_success() {
-        let detail = payload
-            .get("data")
-            .and_then(|value| {
-                value
-                    .get("non_field_errors")
-                    .and_then(|errors| errors.as_array())
-                    .and_then(|errors| errors.first())
-                    .and_then(|error| error.as_str())
-                    .or_else(|| value.get("detail").and_then(|error| error.as_str()))
-            })
-            .or_else(|| payload.get("message").and_then(|message| message.as_str()))
-            .unwrap_or("用户名或密码不正确。");
-        return Err(if detail.contains("Unable to log in") {
-            "用户名或密码不正确。".to_string()
-        } else {
-            detail.to_string()
-        });
-    }
-    let tokens = payload
-        .get("data")
-        .filter(|value| value.is_object())
-        .unwrap_or(&payload);
-    let access = tokens
-        .get("access")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "登录响应缺少 access token。".to_string())?;
-    let refresh = tokens
-        .get("refresh")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "登录响应缺少 refresh token。".to_string())?;
+    let (access, refresh) = request_password_login(&data, &base_url, username, &password).await?;
     let credentials = desktop_credentials::Credentials {
-        base_url: base_url.clone(), access: access.to_string(), refresh: refresh.to_string(), device_session: None, session_device_id: None,
+        base_url: base_url.clone(), access, refresh, device_session: None, session_device_id: None,
     };
     settings::with_identity(&data, |current| {
         if current.devify.resolved_base_url()? != base_url
@@ -4453,14 +4506,14 @@ async fn daily_request(context: &DailyIdentity, method: reqwest::Method, path: S
     if let Some(body) = body { request = request.json(&body); }
     let response = request.send_traced_retrying(&context.data, diagnostics::Module::App, policy).await;
     context.validate()?;
-    let mut response = response.map_err(|_| "日报请求失败，请检查网络连接。")?;
-    if !response.status().is_success() { return Err(format!("日报请求失败：HTTP {}。", response.status().as_u16())); }
+    let mut response = response.map_err(|e| devify_network_message("同步日报计划失败", &e))?;
+    if !response.status().is_success() { return Err(devify_status_message("同步日报计划失败", response.status())); }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "无法读取日报响应。")? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| devify_network_message("读取日报响应失败", &e))? {
         append_retry_identity_body(&mut body, &chunk)?;
     }
     context.validate()?;
-    let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|_| "日报响应格式无效。")?;
+    let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|_| "日报响应格式无效，请重试。")?;
     Ok(payload.get("data").cloned().unwrap_or(payload))
 }
 

@@ -339,6 +339,7 @@ export async function runLoginCopyE2E(task, base = 'http://localhost:1420', page
     ['浏览器未返回完整的登录结果。请重新发起浏览器登录。', 'AIMyChats didn’t get a complete response from your browser. Start sign-in again from the app.'],
     ['无法确认这次浏览器登录，请重新发起登录。', 'AIMyChats couldn’t verify this sign-in attempt. Start a new one from the app.'],
     ['未及时收到登录服务的响应。请重新发起浏览器登录。', 'AIMyChats didn’t get a sign-in response in time. Start browser sign-in again.'],
+    ['未能完成浏览器登录，请重新发起登录：请求过于频繁，请稍后重试。', "Couldn't finish signing you in. Too many requests. Wait a moment, then try again. Use the sign-in button in AIMyChats to start over."],
   ];
   await page.cdp('Emulation.setDeviceMetricsOverride', {width:940,height:640,deviceScaleFactor:1,mobile:false});
   for (const english of [false, true]) {
@@ -355,6 +356,32 @@ export async function runLoginCopyE2E(task, base = 'http://localhost:1420', page
 
     await page.goto(`${fixture}anonymous${lang}`);
     await page.click('.auth-gate-primary');
+    await page.fill('input[name="username"]', 'fixture-user');
+    await page.fill('input[name="password"]', 'synthetic-password');
+    for (const [zh, en] of [
+      ['用户名或密码不正确。', 'Check your username and password, then try again.'],
+      ['密码登录失败：请求过于频繁，请稍后重试。', 'Sign-in failed. Too many requests. Wait a moment, then try again.'],
+      ['密码登录失败：服务端暂不可用，请稍后重试。', 'Sign-in failed. The service is temporarily unavailable. Try again later.'],
+    ]) {
+      await page.evaluate(message => { window.__E2E__.loginError = message; }, zh);
+      await page.click('.auth-submit');
+      await text('.auth-login-fields > .auth-error [role="alert"]', english ? en : zh);
+    }
+    const dns = 'AUTH_CONFIG_UNAVAILABLE: 读取服务端登录配置失败：无法解析服务地址，请检查服务地址和网络设置后重试。';
+    await page.evaluate(message => { window.__E2E__.authStartError = message; }, dns);
+    await page.click('.auth-alt');
+    await text('.auth-connection-advice [role="status"]', english
+      ? "Browser sign-in didn't start. AIMyChats couldn’t find the server. Check the server address and your network settings."
+      : dns.slice('AUTH_CONFIG_UNAVAILABLE: '.length));
+    assert.ok(await page.evaluate(() => !window.__E2E__.calls.some(call => call.command === 'devify_auth_open')));
+    await page.evaluate(() => {
+      window.__E2E__.authStartError = 'AUTH_CONFIG_INVALID: 读取服务端登录配置失败：服务端暂不可用，请稍后重试。';
+    });
+    await page.click('.auth-connection-retry');
+    await text('.auth-browser-option .auth-error [role="alert"]', english
+      ? "Browser sign-in didn't start. The service is temporarily unavailable. Try again later."
+      : '读取服务端登录配置失败：服务端暂不可用，请稍后重试。');
+    await page.evaluate(() => { window.__E2E__.authStartError = ''; });
     for (const [zh, en] of callbacks) {
       await page.evaluate(message => { window.__E2E__.authCallbackError = message; }, zh);
       await page.click('.auth-alt');
@@ -385,7 +412,9 @@ export async function runLoginCopyE2E(task, base = 'http://localhost:1420', page
     await page.click(`loc=role:button[name="${english ? 'Settings' : '设置'}"]`);
     await page.click(`.prototype-settings-nav button:text-is("${english ? 'Account' : '账户'}")`);
     await text('.account-login-status', english ? 'Signed in · Connection issue' : '已登录 · 连接异常');
-    await text('.account-auth-notice', english ? 'AIMyChats will try to reconnect automatically.' : '客户端会自动重试连接。');
+    await text('.account-auth-notice', english
+      ? "Couldn't register the device. The connection timed out. Check your network or proxy settings and try again. AIMyChats will try to reconnect automatically."
+      : '登记设备失败：连接服务超时，请检查网络或代理后重试。 客户端会自动重试连接。');
     assert.ok(await page.evaluate(() => !document.querySelector('.auth-gate')), 'a failed heartbeat does not sign the user out');
     await page.evaluate(() => {
       window.__E2E__.deviceError = '';
@@ -395,7 +424,7 @@ export async function runLoginCopyE2E(task, base = 'http://localhost:1420', page
     await page.waitForFunction(() => !document.querySelector('.account-auth-notice'));
     assert.deepEqual(await page.evaluate(() => window.__E2E__.errors), []);
   }
-  return 'Login error copy: saved sign-in, callback, browser timeout and heartbeat recovery passed in Chinese and English';
+  return 'Login error copy: password, browser configuration/exchange, saved sign-in and heartbeat recovery passed in Chinese and English';
 }
 
 export async function runManualWechatKeySmoke(task, base = 'http://localhost:1420', pageLabel = 'p1') {

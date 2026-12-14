@@ -165,6 +165,7 @@ function Shell() {
   const [currentUserId, setCurrentUserId] = useState<number | null>(null);
   const [authVersion, setAuthVersion] = useState(0);
   const [connectionState, setConnectionState] = useState<'connected' | 'unavailable'>('unavailable');
+  const [connectionError, setConnectionError] = useState('');
   const authMounted = useRef(true);
   useEffect(() => { authMounted.current = true; return () => { authMounted.current = false; }; }, []);
   useEffect(() => {
@@ -175,7 +176,7 @@ function Shell() {
     return () => { active = false; };
   }, [authState, authVersion]);
   useEffect(() => { resetTaskRuntime(authState === 'authed'); }, [authState, authVersion]);
-  const handleAuthenticated = useCallback(() => { resetTaskRuntime(true); clearTaskSnapshot(); clearPageSnapshots(); authEpoch.current += 1; setCurrentUserId(null); setCurrentUser(''); setAuthVersion(version => version + 1); setAuthState('authed'); setConnectionState('connected'); setAuthNotice(''); setAuthError(''); setChatReady(false); setSection('chat'); setEventFocusId(null); setStartTaskCreate(false); void registerDevifyDevice(); }, []);
+  const handleAuthenticated = useCallback(() => { resetTaskRuntime(true); clearTaskSnapshot(); clearPageSnapshots(); authEpoch.current += 1; setCurrentUserId(null); setCurrentUser(''); setAuthVersion(version => version + 1); setAuthState('authed'); setConnectionState('connected'); setConnectionError(''); setAuthNotice(''); setAuthError(''); setChatReady(false); setSection('chat'); setEventFocusId(null); setStartTaskCreate(false); void registerDevifyDevice().catch(() => {}); }, []);
   const recheckSessionEnd = useCallback((knownExpired = false) => {
     if (authCheckPending.current) return;
     authCheckPending.current = true;
@@ -224,8 +225,9 @@ function Shell() {
         setAuthNotice(!status.authenticated && status.error && nativeErrorCode(status.error) === 'AUTH_SESSION_EXPIRED' ? status.error : '');
         if (status.authenticated) {
           setConnectionState('connected');
+          setConnectionError('');
           setAuthError('');
-          void registerDevifyDevice();
+          void registerDevifyDevice().catch(() => {});
         }
       })
       .catch(() => { if (authMounted.current && authEpoch.current === requestEpoch) { setAuthError(''); setAuthState('unavailable'); } })
@@ -252,6 +254,7 @@ function Shell() {
       setAuthVersion(version => version + 1);
       setAuthNotice(detail?.authenticated === false && detail.error && nativeErrorCode(detail.error) === 'AUTH_SESSION_EXPIRED' ? detail.error : '');
       setAuthError('');
+      setConnectionError('');
       setAuthState(detail?.authenticated === false ? 'anonymous' : 'authed');
       setChatReady(false);
       setSection('chat');
@@ -289,10 +292,14 @@ function Shell() {
     if (authState !== 'authed') return;
     const heartbeat = () => {
       const epoch = authEpoch.current;
-      void registerDevifyDevice().then(async device => {
+      void registerDevifyDevice().then(() => {
         if (!authMounted.current || epoch !== authEpoch.current) return;
-        if (device) { setConnectionState('connected'); return; }
+        setConnectionState('connected');
+        setConnectionError('');
+      }, async error => {
+        if (!authMounted.current || epoch !== authEpoch.current) return;
         setConnectionState('unavailable');
+        setConnectionError(error instanceof Error ? error.message : String(error ?? ''));
         try {
           const status = await invoke<{ authenticated: boolean; unavailable?: boolean; error?: string }>('devify_auth_status');
           if (authMounted.current && epoch === authEpoch.current && !status.authenticated && !status.unavailable) {
@@ -525,7 +532,7 @@ function Shell() {
           {settingsPage === 'analysis' && <AnalysisSettings focusSection={analysisFocus} onOpenReports={() => setSection('reports')} onOpenTopics={() => setSection('topics')} onOpenChats={() => setSection('chat')} canUseLocalSummary={showAgentHub && granted(entitlements, 'ai.local_agent') && granted(entitlements, 'ai.agent_summary')} />}
           {settingsPage === 'language' && <LanguageSettings />}
           {settingsPage === 'network' && <NetworkSettings />}
-          {settingsPage === 'account' && <DevifySettings initialUser={currentUser} initialAuthenticated={authState === 'authed'} connection={connectionState} />}
+          {settingsPage === 'account' && <DevifySettings initialUser={currentUser} initialAuthenticated={authState === 'authed'} connection={connectionState} connectionError={connectionError} />}
           {settingsPage === 'history' && internalAccount && <HistoryPage />}
           {settingsPage === 'agent' && showAgentHub && <AgentHub onOpenAnalysis={() => setSettingsPage('analysis')} />}
           {settingsPage === 'feedback' && <FeedbackSettings />}

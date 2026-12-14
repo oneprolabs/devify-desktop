@@ -39,6 +39,30 @@ function friendlyUpdateError(error: unknown): string {
   }
   return tf("检查更新失败：{0}", text);
 }
+
+function downloadFailure(error: unknown) {
+  // shortcut: the plugin exposes only Display text; switch to typed errors when available.
+  const text = String(error).replace(/^Error: /, '').split(' for url (', 1)[0];
+  const status = Number(text.match(/^`?Download request failed with status: ([1-5]\d{2})\b/)?.[1]);
+  if (status === 407) return [t("代理需要身份验证，请检查代理设置后重试。"), 'network_unavailable'] as const;
+  if (status === 404) return [t("找不到更新包，请稍后重试或使用「手动下载」。"), 'service_unavailable'] as const;
+  if (status === 429) return [t("更新下载请求过于频繁，请稍后重试。"), undefined] as const;
+  if (status >= 500) return [t("更新服务器暂不可用，请稍后重试。"), 'service_unavailable'] as const;
+  if (status === 408 || /^(?:(?:request |operation )?timed out|timeout)$/i.test(text)) {
+    return [t("下载更新超时，请重试。"), 'network_unavailable'] as const;
+  }
+  if (status) return [tf("下载更新失败（HTTP {0}），请重试。", status), undefined] as const;
+  if (/^(?:The signature verification failed$|The signature was created with a different key than the one provided$|Invalid encoding in minisign data$|The signature .+ could not be decoded, please check if it is a valid base64 string\.|The update was signed for version |The update signature does not specify the version )/.test(text)) {
+    return [t("更新包验证失败，未安装更新。请重新下载；如仍失败，请联系支持。"), 'verification_failed'] as const;
+  }
+  if (text === 'error sending request') {
+    return [t("未能连接更新服务器，请检查网络或代理后重试。"), 'network_unavailable'] as const;
+  }
+  if (text === 'request or response body error' || text === 'error decoding response body') {
+    return [t("更新包未完整下载，请重试。"), undefined] as const;
+  }
+  return [t("更新下载未完成，请重试。"), undefined] as const;
+}
 export function useUpdater() { return useSyncExternalStore(listener => { listeners.add(listener); return () => listeners.delete(listener); }, () => snapshot, () => snapshot); }
 
 export function checkForUpdates(silent = false): Promise<void> {
@@ -121,8 +145,9 @@ export async function downloadUpdate() {
     void diagnostic.finish("success");
     setSnapshot({ status: 'downloaded', ...base, progress: 100 });
   } catch (error) {
-    void diagnostic.finish("failure", updateFailureReason(error));
-    setSnapshot({ status: 'available', ...base, error: tf("下载失败：{0}", String(error)) });
+    const [message, reason] = downloadFailure(error);
+    void diagnostic.finish("failure", reason);
+    setSnapshot({ status: 'available', ...base, error: message });
   }
 }
 

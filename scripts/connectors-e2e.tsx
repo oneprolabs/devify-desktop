@@ -63,7 +63,7 @@ const state = {
  authPaused:false, authResolvers:[] as Array<()=>void>,
  loginPaused:false, loginResolvers:[] as Array<()=>void>, loginError:'', browserError:'', externalUrls:[] as string[],
  authStartError:'', authStartPaused:false, authStartResolvers:[] as Array<()=>void>,
- authCallbackError:'', deviceError:query.has('device-unavailable')?'Simulated connection timeout':'',
+ authCallbackError:'', deviceError:query.has('device-unavailable')?'登记设备失败：连接服务超时，请检查网络或代理后重试。':'',
  browserOpenPaused:false, browserOpenResolvers:[] as Array<()=>void>, networkMode:'auto',
 };
 const systemUiLanguage = query.get('startup-language') ?? '中文';
