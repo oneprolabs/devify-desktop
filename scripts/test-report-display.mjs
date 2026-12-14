@@ -28,6 +28,7 @@ const react = {
       });
     }
   },
+  useSyncExternalStore(_subscribe, getSnapshot) { return getSnapshot(); },
   useCallback(fn, deps) { return react.useMemo(() => fn, deps); },
   useMemo(fn, deps) {
     const instance = current, index = instance.index++, previous = instance.hooks[index];
@@ -1002,6 +1003,34 @@ assert.equal(statusRequests.at(-1).completionStatus, undefined);
 assert.match(text(byClass(statusTree, 'analysis-items')), /已完成的我的待办/);
 console.log('Completion status switches independently from personal ownership, including complete and reopen');
 
+{
+  const realInvoke = invoke;
+  let finishList;
+  invoke = async (command, args) => {
+    const result = await realInvoke(command, args);
+    if (command === 'devify_analysis_list' && !args.completionStatus) {
+      return new Promise(resolve => { finishList = () => resolve(result); });
+    }
+    return result;
+  };
+  const reopened = { hooks: [] };
+  const paint = () => renderPage(reopened, () => CloudAnalysisPage({ kind: 'events', userId: 42 }));
+  const assertFilters = (tree, disabled) => {
+    for (const label of ['未完成', '已完成', '全部状态']) {
+      assert.equal(statusButton(tree, label).props.disabled, disabled);
+    }
+  };
+  assertFilters(paint().props.sidebarControls, true);
+  await flush();
+  const cachedFrame = paint();
+  assert.match(text(byClass(cachedFrame, 'analysis-items')), /进行中的我的待办.*已完成的我的待办/);
+  assertFilters(cachedFrame, true);
+  finishList();
+  for (let i = 0; i < 8; i++) { paint(); await flush(); }
+  assertFilters(paint(), false);
+  invoke = realInvoke;
+}
+
 holdCompletedRequest = true;
 statusButton(statusTree, '已完成').props.onClick();
 statusTree = await settleStatus();
@@ -1021,6 +1050,245 @@ assert.equal(statusRequests.at(-1).viewerRelevance, 'my_todo');
 assert.equal(elements(statusTree).some(node => node.props?.['aria-label'] === '完成状态'), false);
 assert.match(text(byClass(statusTree, 'analysis-items')), /已完成的我的待办/);
 console.log('Late status replies and server capability downgrade passed');
+
+// A status cache hit must render before even the settings IPC resolves.
+{
+  const instance = { hooks: [] };
+  let userId = 181, baseUrl = 'https://cache.invalid', spaceId = 'status-cache';
+  let listRequests = 0;
+  const renderCachedStatus = () => renderPage(instance, () => CloudAnalysisPage({ kind: 'events', userId }));
+  const settle = async () => { for (let i = 0; i < 6; i++) { renderCachedStatus(); await flush(); } return renderCachedStatus(); };
+  const held = new Set(['unfinished', 'detail']);
+  const pending = new Map();
+  const reply = (key, value) => held.has(key) ? new Promise((resolve, reject) => {
+    pending.set(key, { resolve: (override = value) => resolve(override), reject });
+  }) : value;
+  const release = (key, override) => { held.delete(key); pending.get(key).resolve(override); pending.delete(key); };
+  const rows = [raceRow(18101, '缓存中的待办')];
+  const countOf = tree => text(byClass(tree, 'event-result-count'));
+  const listOf = tree => text(byClass(tree, 'analysis-items'));
+  const switchTo = (tree, label) => statusButton(tree, label).props.onClick();
+  invoke = async (command, args) => {
+    if (command === 'app_settings_get') return reply('settings', { devify: { base_url: baseUrl, active_space_id: spaceId } });
+    if (command === 'devify_analysis_list') {
+      listRequests++;
+      const status = args.completionStatus ?? 'all';
+      const list = rows.filter(row => (status === 'all' || (status === 'done') === (row.status === 'done'))
+        && (!args.searchQuery || row.title.includes(args.searchQuery)));
+      return reply(status, { list: structuredClone(list), pagination: { total: list.length },
+        relevance_counts: { my_todo: list.length, related: 0, other: 0 }, completion_filter_supported: true, search_supported: true });
+    }
+    if (command === 'devify_analysis_detail') return reply('detail', { ...rows.find(row => row.id === args.itemId), content: `详情 ${args.itemId}` });
+    if (command === 'devify_event_notes') return reply('notes', [{ id: 1, title: '进展', content: `时间线 ${args.eventId}`, origin: 'manual' }]);
+    if (command === 'devify_event_relations') return [];
+    if (command === 'devify_event_update') {
+      const row = rows.find(item => item.id === args.eventId);
+      row.status = args.status;
+      return { ...row };
+    }
+    throw Error(command);
+  };
+
+  let tree = await settle();
+  assert.match(listOf(tree), /正在加载待办/);
+  assert.equal(countOf(tree), '— 个待办');
+  release('unfinished'); tree = await settle();
+  assert.equal(countOf(tree), '1 个待办');
+  assert.equal(hasDetailLoading(tree), true);
+  release('detail'); tree = await settle();
+
+  held.add('done');
+  switchTo(tree, '已完成'); tree = await settle();
+  assert.match(listOf(tree), /正在加载待办/);
+  assert.doesNotMatch(text(tree), /缓存中的待办|时间线 18101/);
+  release('done'); tree = await settle();
+  assert.equal(countOf(tree), '0 个待办');
+
+  for (const key of ['settings', 'unfinished', 'detail', 'notes']) held.add(key);
+  switchTo(tree, '未完成');
+  const assertWarm = frame => {
+    assert.equal(countOf(frame), '1 个待办');
+    assert.match(listOf(frame), /缓存中的待办/);
+    assert.doesNotMatch(listOf(frame), /正在加载待办/);
+    assert.equal(hasDetailLoading(frame), false);
+    assert.match(text(byClass(frame, 'analysis-doc')), /详情 18101.*时间线 18101/);
+  };
+  assertWarm(renderCachedStatus());
+  assertWarm(await settle());
+  release('settings');
+  tree = await settle();
+  assertWarm(tree);
+
+  held.add('done');
+  switchTo(tree, '已完成');
+  tree = renderCachedStatus();
+  assert.equal(countOf(tree), '0 个待办', 'A cached empty list is still a cache hit');
+  assert.doesNotMatch(listOf(tree), /正在加载待办/);
+  assert.equal(hasDetailLoading(tree), false);
+  await settle();
+  release('unfinished', { list: [raceRow(18199, '迟到的列表')], pagination: { total: 99 },
+    relevance_counts: { my_todo: 99, related: 0, other: 0 }, completion_filter_supported: true, search_supported: true });
+  release('detail', { ...rows[0], content: '迟到的详情' });
+  release('notes', [{ id: 1, title: '迟到', content: '迟到的时间线', origin: 'manual' }]);
+  pending.get('done').reject(Error('模拟后台刷新失败'));
+  pending.delete('done');
+  tree = await settle();
+  assert.equal(countOf(tree), '0 个待办');
+  assert.match(listOf(tree), /没有符合筛选条件/);
+  assert.match(text(tree), /模拟后台刷新失败/);
+  assert.doesNotMatch(text(tree), /迟到的/);
+
+  held.delete('done');
+  held.add('detail');
+  rows.push({ ...raceRow(18102, '最新的已完成待办'), status: 'done' });
+  statusButton(tree, '重试').props.onClick(); tree = await settle();
+  assert.equal(countOf(tree), '1 个待办');
+  assert.match(listOf(tree), /最新的已完成待办/);
+  assert.doesNotMatch(text(tree), /模拟后台刷新失败/);
+  assert.equal(hasDetailLoading(tree), true);
+
+  // Leave before the detail is cached, then fail the settings read on the way back.
+  switchTo(tree, '未完成'); renderCachedStatus();
+  release('detail'); tree = await settle();
+  held.add('settings');
+  held.add('detail');
+  switchTo(tree, '已完成'); tree = await settle();
+  assert.equal(hasDetailLoading(tree), true, 'The uncached detail waits for settings');
+  pending.get('settings').reject(Error('模拟本地设置读取失败'));
+  pending.delete('settings');
+  held.delete('settings');
+  tree = await settle();
+  assert.equal(countOf(tree), '1 个待办');
+  assert.match(listOf(tree), /最新的已完成待办/);
+  assert.match(text(byClass(tree, 'analysis-main')), /模拟本地设置读取失败/);
+  assert.equal(pending.has('detail'), false, 'No detail request starts with an unconfirmed source');
+  assert.equal(hasDetailLoading(tree), false, 'The detail stops loading when settings fail');
+  const retrySettings = statusButton(tree, '重试');
+  assert.equal(retrySettings.props.disabled, false);
+  retrySettings.props.onClick(); tree = await settle();
+  assert.equal(hasDetailLoading(tree), true, 'Retry loads the detail once settings are available');
+  release('detail'); tree = await settle();
+  assert.match(text(byClass(tree, 'analysis-doc')), /详情 18102/);
+  assert.doesNotMatch(text(tree), /模拟本地设置读取失败/);
+
+  held.add('unfinished');
+  statusButton(tree, '重新打开').props.onClick(); tree = await settle();
+  assert.equal(countOf(tree), '0 个待办');
+  switchTo(tree, '未完成'); tree = renderCachedStatus();
+  assert.equal(countOf(tree), '— 个待办', 'A pre-mutation list or detail cannot be restored');
+  assert.doesNotMatch(text(tree), /缓存中的待办|时间线 18101/);
+  await settle();
+  release('unfinished'); tree = await settle();
+  assert.equal(countOf(tree), '2 个待办');
+  assert.match(listOf(tree), /缓存中的待办.*最新的已完成待办/);
+
+  held.add('detail');
+  find(tree, n => n.type === 'input').props.onChange({ target: { value: '缓存中' } });
+  await settle();
+  await new Promise(resolve => setTimeout(resolve, 380));
+  tree = await settle();
+  assert.equal(countOf(tree), '1 个待办');
+  assert.equal(hasDetailLoading(tree), true, 'The same ID under a different query does not restore the old detail');
+  assert.doesNotMatch(text(tree), /详情 18101/);
+  release('detail'); tree = await settle();
+
+  // A native change can finish after the settings page was left. Neither a warm
+  // filter click nor a late reply may show the outgoing space during the change.
+  held.add('settings');
+  switchTo(tree, '已完成'); tree = await settle();
+  const oldSettings = pending.get('settings');
+  pending.delete('settings');
+  let finishSpaceChange;
+  const scopeChange = mocks['../../shared/state/pageSnapshots'].withPageSnapshotScopeChange(async () => {
+    spaceId = 'new-personal-space';
+    rows[0] = raceRow(18101, '新空间待办');
+    await new Promise(resolve => { finishSpaceChange = resolve; });
+  });
+  const requestsBeforeChange = listRequests;
+  oldSettings.resolve(); await flush();
+  assert.equal(listRequests, requestsBeforeChange, 'Reject the old settings reply even before the page rerenders');
+  switchTo(tree, '未完成');
+  const loadingPage = mocks['../../shared/ui/LoadingSkeleton'].LoadingPage;
+  assert.equal(renderCachedStatus().type, loadingPage, 'Do not paint a warm filter while the space can change');
+  tree = await settle();
+  assert.equal(tree.type, loadingPage);
+  assert.equal(pending.has('settings'), false, 'Wait for the scope write, not another settings read');
+  finishSpaceChange(); await scopeChange;
+  tree = await settle();
+  assert.equal(tree.type, loadingPage, 'No outgoing data while the new settings read is delayed');
+  release('settings'); tree = await settle();
+  assert.equal(countOf(tree), '2 个待办');
+  assert.match(listOf(tree), /新空间待办/);
+  assert.doesNotMatch(listOf(tree), /缓存中的待办/);
+  assert.match(text(byClass(tree, 'analysis-doc')), /详情 18101/);
+
+  for (const changeSource of [
+    () => { baseUrl = 'https://new-cache.invalid'; refreshButton(tree).props.onClick(); },
+    () => { spaceId = 'another-space'; refreshButton(tree).props.onClick(); },
+    () => { userId++; },
+  ]) {
+    held.add('all');
+    held.add('unfinished');
+    changeSource();
+    tree = await settle();
+    assert.match(listOf(tree), /正在加载待办/);
+    assert.doesNotMatch(text(tree), /缓存中的待办|新空间待办|详情 18101|时间线 18101/);
+    release('all'); tree = await settle();
+    if (pending.has('unfinished')) {
+      release('unfinished'); tree = await settle();
+    } else held.delete('unfinished');
+    assert.equal(countOf(tree), '2 个待办');
+  }
+}
+console.log('Completion snapshots restore content before IPC; delayed replies, retry, mutation invalidation and scope isolation passed');
+
+// Reading a page of to-do details must not evict the other status lists.
+{
+  const instance = { hooks: [] };
+  const unfinished = Array.from({ length: 32 }, (_, index) => raceRow(18201 + index, `待办 ${18201 + index}`));
+  const done = { ...raceRow(18300, '已缓存的完成待办'), status: 'done' };
+  let holdSettings = false;
+  let releaseSettings;
+  const renderToDos = () => renderPage(instance, () => CloudAnalysisPage({ kind: 'events', userId: 182 }));
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) { renderToDos(); await flush(); }
+    return renderToDos();
+  };
+  invoke = async (command, args) => {
+    if (command === 'app_settings_get') {
+      const settings = { devify: { base_url: 'https://cache-capacity.invalid', active_space_id: 'status-cache' } };
+      return holdSettings ? new Promise(resolve => { releaseSettings = () => resolve(settings); }) : settings;
+    }
+    if (command === 'devify_analysis_list') {
+      const list = args.completionStatus === 'done' ? [done] : args.completionStatus === 'unfinished' ? unfinished : [...unfinished, done];
+      return { list, pagination: { total: list.length }, relevance_counts: { my_todo: list.length, related: 0, other: 0 }, completion_filter_supported: true };
+    }
+    if (command === 'devify_analysis_detail') return args.itemId === done.id ? done : unfinished.find(row => row.id === args.itemId);
+    if (command === 'devify_event_notes' || command === 'devify_event_relations') return [];
+    throw Error(command);
+  };
+
+  let tree = await settle();
+  statusButton(tree, '已完成').props.onClick();
+  tree = await settle();
+  statusButton(tree, '未完成').props.onClick();
+  tree = await settle();
+  for (const row of unfinished.slice(1)) {
+    find(byClass(tree, 'analysis-items'), node => node.type === 'button' && text(node).startsWith(row.title)).props.onClick();
+    tree = await settle();
+  }
+
+  holdSettings = true;
+  statusButton(tree, '已完成').props.onClick();
+  tree = renderToDos();
+  assert.match(text(byClass(tree, 'analysis-items')), /已缓存的完成待办/);
+  assert.equal(text(byClass(tree, 'event-result-count')), '1 个待办');
+  assert.doesNotMatch(text(byClass(tree, 'analysis-items')), /正在加载待办/);
+  holdSettings = false;
+  releaseSettings();
+  await settle();
+}
+console.log('Reading many to-do details preserves the status list cache');
 
 // An unavailable refresh is not an empty result. Retry the same todo page and timeline.
 {
@@ -1125,3 +1393,36 @@ console.log('Late status replies and server capability downgrade passed');
   assert.deepEqual(feedbackRequests.at(-1), ['login', 'events']);
 }
 console.log('To-do refresh failures share a cause, keep visible data, retry the same page and clear after recovery');
+
+// A cold retry must recover the relation record, not just its related event ID.
+{
+  const instance = { hooks: [] };
+  const spaceId = 'retry-relations';
+  const event = { ...raceRow(18101, '含关联的待办'), related_event_ids: [18102] };
+  let failList = true;
+  const paint = () => renderPage(instance, () => CloudAnalysisPage({ kind: 'events', userId: 181 }));
+  const settle = async () => { for (let i = 0; i < 6; i++) { paint(); await flush(); } return paint(); };
+  invoke = async (command, args) => {
+    if (command === 'app_settings_get') return { devify: { active_space_id: spaceId } };
+    if (command === 'devify_analysis_list') {
+      if (failList && args.completionStatus === 'unfinished') throw Error('首次未完成列表加载失败');
+      return { list: [event], pagination: { total: 1 }, relevance_counts: { my_todo: 1, related: 0, other: 0 }, completion_filter_supported: true };
+    }
+    if (command === 'devify_analysis_detail') return event;
+    if (command === 'devify_event_notes') return [];
+    if (command === 'devify_event_relations') {
+      return [{ id: 1, space_id: spaceId, left_event_id: 18101, right_event_id: 18102, relation_kind: 'related', decision: 'accepted' }];
+    }
+    throw Error(command);
+  };
+  let tree = await settle();
+  assert.match(text(tree), /首次未完成列表加载失败/);
+  failList = false;
+  statusButton(tree, '重试').props.onClick();
+  tree = await settle();
+  assert.match(text(byClass(tree, 'analysis-doc')), /含关联的待办/);
+  assert.doesNotMatch(text(tree), /首次未完成列表加载失败/);
+  assert.ok(elements(byClass(tree, 'analysis-timeline')).some(node => node.type === 'button'
+    && text(node) === '取消关联' && !node.props.disabled), 'A cold list retry restores the unlink action from the relation record');
+}
+console.log('Cold to-do list retry restores timeline relations');
