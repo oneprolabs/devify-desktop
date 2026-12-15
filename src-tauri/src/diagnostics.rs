@@ -270,11 +270,12 @@ pub fn record(root: &Path, event: EventInput) -> Result<(), String> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct AuthHttpAttempt<'a> {
+pub(crate) struct HttpAttempt<'a> {
     pub browser_flow_id: Option<&'a str>,
     pub mode: Mode,
     pub route: &'static str,
     pub proxy: ProxyUse,
+    pub proxy_generation: Option<u64>,
 }
 
 pub(crate) fn record_http(
@@ -282,11 +283,11 @@ pub(crate) fn record_http(
     event: EventInput,
     flow: &crate::devify_http::RequestId,
     attempt: u32,
-    auth_attempt: Option<AuthHttpAttempt<'_>>,
+    http_attempt: Option<HttpAttempt<'_>>,
     reason: Option<&'static str>,
 ) -> Result<(), String> {
     let flow = String::from(flow.clone());
-    let stream = if auth_attempt.is_some_and(|auth| auth.browser_flow_id.is_some()) {
+    let stream = if http_attempt.is_some_and(|http| http.browser_flow_id.is_some()) {
         BROWSER_AUTH_LOG
     } else if matches!(event.operation, Operation::Failure) || attempt > 1 {
         INCIDENT_LOG
@@ -295,22 +296,68 @@ pub(crate) fn record_http(
     };
     append(root, stream, |at| {
         let mut line = format!("{} flow_id={flow} attempt={attempt}", text_line(at, &event));
-        if let Some(auth) = auth_attempt {
-            let mode = match auth.mode {
+        if let Some(http) = http_attempt {
+            let mode = match http.mode {
                 Mode::Auto => "auto",
                 Mode::SystemProxy => "system_proxy",
                 Mode::Direct => "direct",
             };
-            if let Some(id) = auth.browser_flow_id {
+            if let Some(id) = http.browser_flow_id {
                 line.push_str(&format!(" browser_flow_id={id}"));
             }
-            line.push_str(&format!(" mode={mode} route={} proxy={}", auth.route, auth.proxy.as_str()));
+            line.push_str(&format!(
+                " mode={mode} route={} proxy={}",
+                http.route,
+                http.proxy.as_str()
+            ));
+            if let Some(generation) = http.proxy_generation {
+                line.push_str(&format!(" proxy_generation={generation}"));
+            }
         }
         if let Some(reason) = reason {
             line.push_str(&format!(" reason={reason}"));
         }
         line
     })
+}
+
+/// Only fixed fields and a generated request ID. Never include the proxy address,
+/// authorization headers, certificate details or an upstream error string.
+pub(crate) fn record_proxy_probe(
+    root: &Path,
+    id: &str,
+    tunnel: Option<u64>,
+    tls: Option<u64>,
+    headers: Option<u64>,
+    result: &crate::network_connection::ConnectionCheck,
+) {
+    use crate::network_connection::ConnectionCheck::*;
+    let outcome = match result {
+        Connected { .. } => "connected",
+        ProxyTimeout => "proxy_timeout",
+        Proxy => "proxy_failed",
+        TlsTimeout => "tls_timeout",
+        Tls => "tls_failed",
+        ResponseTimeout => "response_timeout",
+        Timeout => "timeout",
+        Http { .. } => "http_error",
+        Network => "network_error",
+        InvalidResponse => "invalid_response",
+    };
+    let _ = append(root, INCIDENT_LOG, |at| {
+        let mut line =
+            format!("{at}\tINFO\tapp.proxy_probe request_id={id} attempt=2 reason={outcome}");
+        for (key, value) in [
+            ("tunnel_ms", tunnel),
+            ("tls_ms", tls),
+            ("headers_ms", headers),
+        ] {
+            if let Some(ms) = value {
+                line.push_str(&format!(" {key}={ms}"));
+            }
+        }
+        line
+    });
 }
 
 fn append(root: &Path, stream: &str, line: impl FnOnce(&str) -> String) -> Result<(), String> {

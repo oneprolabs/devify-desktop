@@ -89,10 +89,37 @@ export async function runLoginUiE2E(task, base = 'http://localhost:1420', pageLa
   await click('连接设置');
   await page.waitForSelector('.auth-connection-form select:not(:disabled)');
   assert.equal(await page.evaluate(() => document.querySelector('.auth-connection-form select').value), 'auto');
+  const checks = () => page.evaluate(() => window.__E2E__.calls
+    .filter(call => call.command === 'network_connection_check').map(call => call.args.reset));
+  await page.waitForSelector('.network-check [data-state="ok"]');
+  assert.deepEqual(await checks(), [false]);
+  await page.click('.network-check button');
+  await page.waitForFunction(() => document.querySelector('.network-check p')?.textContent.includes('128 ms'));
+  assert.deepEqual(await checks(), [false, true]);
   const autoIcon = await connectionIcon();
   await page.selectOption('.auth-connection-form select', 'system_proxy');
   await page.waitForFunction(() => window.__E2E__.networkMode === 'system_proxy');
   await page.waitForSelector('.auth-connection-form select:not(:disabled)');
+  await page.waitForSelector('.network-check [data-state="ok"]');
+  assert.deepEqual(await checks(), [false, true, false]);
+  for (const [status, text] of [
+    ['proxy_timeout', '代理隧道建立超时'],
+    ['tls_timeout', 'TLS 握手超时'],
+    ['tls', '无法建立安全连接'],
+    ['response_timeout', '等待服务响应超时'],
+  ]) {
+    await page.evaluate(status => {
+      const bridge = window.__TAURI_INTERNALS__;
+      const invoke = bridge.invoke;
+      bridge.invoke = (command, args) => {
+        if (command !== 'network_connection_check') return invoke(command, args);
+        bridge.invoke = invoke;
+        return Promise.resolve({ status });
+      };
+    }, status);
+    await page.click('.network-check button');
+    await page.waitForFunction(text => document.querySelector('.network-check [data-state="error"]')?.textContent.includes(text), text);
+  }
   const proxyIcon = await connectionIcon();
   await click('返回登录');
   assert.ok(await page.evaluate(() => window.__loginDialog === document.querySelector('.auth-login-modal')));

@@ -107,6 +107,7 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
     }
     return clone({...state.settings,system_ui_language:systemUiLanguage,sync:{...state.settings.sync,enabled:state.settings.sync.enabled&&!state.runtime.paused}});
    }
+   case 'network_connection_check':return {status:'connected',elapsed_ms:128};
    case 'network_connection_get':return state.networkMode;
    case 'network_connection_set':state.networkMode=args.mode;return state.networkMode;
    case 'devify_spaces':return [{id:'e2e-space',name:'个人空间',kind:'personal',role:'owner'}];

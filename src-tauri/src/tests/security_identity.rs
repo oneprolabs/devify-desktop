@@ -734,3 +734,48 @@ fn desktop_login_config_reports_html_as_service_configuration_error() {
     assert!(lines.iter().all(|line| line.as_str().unwrap().contains(&browser_flow_id)));
     server.join().unwrap();
 }
+
+#[test]
+fn concurrent_reads_refresh_once_at_the_access_token_threshold() {
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    settings_for(dir.path(), &base);
+    let token = |ttl| {
+        let exp = chrono::Utc::now().timestamp() + ttl;
+        format!(
+            "x.{}.x",
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#))
+        )
+    };
+    desktop_credentials::save(dir.path(), &credentials(&base, &token(60_i64))).unwrap();
+    let renewed = token(3600_i64);
+    let body = serde_json::json!({"access": renewed, "refresh": "rotated"}).to_string();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0u8; 4096];
+        let size = socket.read(&mut request).unwrap();
+        assert!(String::from_utf8_lossy(&request[..size])
+            .starts_with("POST /api/v1/auth/token/refresh "));
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (first, second) = tokio::join!(
+            devify_access_token_async(dir.path(), &base),
+            devify_access_token_async(dir.path(), &base)
+        );
+        assert_eq!(first.unwrap(), renewed);
+        assert_eq!(second.unwrap(), renewed);
+    });
+    server.join().unwrap();
+    assert_eq!(
+        desktop_credentials::load(dir.path(), &base)
+            .unwrap()
+            .refresh,
+        "rotated"
+    );
+}

@@ -408,7 +408,8 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
             />
           </label>
           {!baseUrl && <p className="auth-connection-note">{t("服务端不随客户端分发，请填写你们部署的服务端地址。")}</p>}
-          <NetworkConnectionControl disabled={serverSaving} onSavingChange={setConnectionSaving} />
+          <NetworkConnectionControl disabled={serverSaving} onSavingChange={setConnectionSaving}
+            unsavedServer={!baseUrl || serverDraft.trim().replace(/\/+$/, '') !== baseUrl} />
           {serverStatus && <p className="auth-error" role="alert">{serverStatus}</p>}
           <button type="submit" className="auth-submit" disabled={serverSaving || connectionSaving}>
             {serverSaving ? t("正在保存…") : serverDraft.trim().replace(/\/+$/, '') !== baseUrl || !baseUrl

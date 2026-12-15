@@ -17,7 +17,8 @@
 use crate::network_connection::{self, Mode};
 use crate::settings::OFFICIAL_API_BASE;
 use hyper_util::client::proxy::matcher::Matcher;
-use reqwest::{Client, IntoUrl, Method, Proxy, RequestBuilder, Url};
+use reqwest::{Client, ClientBuilder, IntoUrl, Method, RequestBuilder, Url};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -39,10 +40,106 @@ const POOL_MAX_IDLE_PER_HOST: usize = 8;
 /// Detect a dead peer while a socket sits idle instead of at the next request.
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
-enum ProxyConfig {
-    Automatic,
-    Direct,
-    Explicit(Proxy),
+#[derive(Default, Eq, PartialEq)]
+struct SystemProxyInputs {
+    environment: [Option<OsString>; 8],
+    cgi: bool,
+    #[cfg(target_os = "macos")]
+    macos: Option<MacProxyInputs>,
+    #[cfg(test)]
+    fixture: Option<tests::ProxyFixture>,
+}
+
+impl SystemProxyInputs {
+    fn current() -> Self {
+        #[cfg(test)]
+        if let Some(fixture) = tests::PROXY_FIXTURE.with_borrow(Clone::clone) {
+            return Self {
+                fixture: Some(fixture),
+                ..Self::default()
+            };
+        }
+        Self {
+            environment: [
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ]
+            .map(std::env::var_os),
+            cgi: std::env::var_os("REQUEST_METHOD").is_some(),
+            #[cfg(target_os = "macos")]
+            macos: macos_proxy_inputs(),
+            #[cfg(test)]
+            fixture: None,
+        }
+    }
+
+    fn matcher(&self) -> Matcher {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            return fixture.matcher();
+        }
+        Matcher::from_system()
+    }
+
+    fn configure(&self, builder: ClientBuilder) -> ClientBuilder {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            return fixture.configure(builder);
+        }
+        // Let Reqwest keep matching each redirect, including its exclusions and auth.
+        builder
+    }
+}
+
+#[cfg(target_os = "macos")]
+type MacProxyInputs = [(Option<i32>, Option<String>, Option<i32>); 2];
+
+#[cfg(target_os = "macos")]
+fn macos_proxy_inputs() -> Option<MacProxyInputs> {
+    use system_configuration::core_foundation::{number::CFNumber, string::CFString};
+    use system_configuration::dynamic_store::SCDynamicStoreBuilder;
+    use system_configuration::sys::schema_definitions::{
+        kSCPropNetProxiesHTTPEnable, kSCPropNetProxiesHTTPPort, kSCPropNetProxiesHTTPProxy,
+        kSCPropNetProxiesHTTPSEnable, kSCPropNetProxiesHTTPSPort, kSCPropNetProxiesHTTPSProxy,
+    };
+
+    // These are the macOS fields read by the current Reqwest/Hyper matcher, not a new routing policy.
+    let proxies = SCDynamicStoreBuilder::new("AIMyChats")
+        .build()?
+        .get_proxies()?;
+    let keys = unsafe {
+        [
+            (
+                kSCPropNetProxiesHTTPEnable,
+                kSCPropNetProxiesHTTPProxy,
+                kSCPropNetProxiesHTTPPort,
+            ),
+            (
+                kSCPropNetProxiesHTTPSEnable,
+                kSCPropNetProxiesHTTPSProxy,
+                kSCPropNetProxiesHTTPSPort,
+            ),
+        ]
+    };
+    Some(keys.map(|(enabled, host, port)| {
+        let number = |key| {
+            proxies
+                .find(key)
+                .and_then(|v| v.downcast::<CFNumber>())?
+                .to_i32()
+        };
+        let host = proxies
+            .find(host)
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|v| v.to_string());
+        (number(enabled), host, number(port))
+    }))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,7 +165,7 @@ fn build(
     connect_timeout: Duration,
     request_timeout: Duration,
     follows_redirects: bool,
-    proxy: ProxyConfig,
+    proxy: Option<&SystemProxyInputs>,
 ) -> Client {
     let redirect = if follows_redirects {
         reqwest::redirect::Policy::default()
@@ -83,98 +180,126 @@ fn build(
         .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
         .tcp_keepalive(TCP_KEEPALIVE);
     let builder = match proxy {
-        ProxyConfig::Automatic => builder,
-        ProxyConfig::Direct => builder.no_proxy(),
-        ProxyConfig::Explicit(proxy) => builder.proxy(proxy),
+        Some(inputs) => inputs.configure(builder),
+        None => builder.no_proxy(),
     };
     builder.build().expect("initialize Devify HTTP client")
 }
 
-/// Reuse reqwest's matcher, and apply the very same match that diagnostics will report.
-fn browser_proxy(matcher: &Matcher, url: &Url) -> Option<(ProxyUse, ProxyConfig)> {
-    let destination = url.as_str().parse().ok()?;
+/// Only diagnose the official service through a local, unauthenticated HTTP
+/// proxy. Other proxy types and credentials remain entirely with Reqwest.
+pub(crate) fn local_probe_proxy() -> Option<hyper::Uri> {
+    let destination = OFFICIAL_API_BASE.parse().ok()?;
+    let matched = SystemProxyInputs::current()
+        .matcher()
+        .intercept(&destination)?;
+    let uri = matched.uri();
+    if uri.scheme_str() != Some("http")
+        || matched.basic_auth().is_some()
+        || matched.raw_auth().is_some()
+        || !matches!(uri.host()?, "127.0.0.1" | "[::1]" | "localhost")
+    {
+        return None;
+    }
+    Some(uri.clone())
+}
+
+fn proxy_use(matcher: &Matcher, url: &Url) -> ProxyUse {
+    let Ok(destination) = url[..url::Position::BeforePath].parse() else {
+        return ProxyUse::Unknown;
+    };
     let Some(matched) = matcher.intercept(&destination) else {
-        return Some((ProxyUse::None, ProxyConfig::Direct));
+        return ProxyUse::None;
     };
-    let endpoint = matched.uri();
-    let transport = match endpoint.scheme_str()? {
-        "http" => ProxyUse::Http,
-        "https" => ProxyUse::Https,
-        // shortcut: only HTTP(S) can be traced here; extend the adapter if other proxy types are supported.
-        _ => return None,
-    };
-    let endpoint_url = Url::parse(&endpoint.to_string()).ok()?;
-    if !endpoint_url.host_str()?.eq_ignore_ascii_case(endpoint.host()?) {
-        return None; // Don't change the destination if the two URL parsers disagree.
+    match matched.uri().scheme_str() {
+        Some("http") => ProxyUse::Http,
+        Some("https") => ProxyUse::Https,
+        _ => ProxyUse::Unknown,
     }
-    let mut proxy = Proxy::all(endpoint_url).ok()?;
-    if let Some(auth) = matched.basic_auth() {
-        proxy = proxy.custom_http_auth(auth.clone());
-    }
-    Some((transport, ProxyConfig::Explicit(proxy)))
 }
 
 struct SystemClient {
-    matcher: Option<Matcher>,
-    // One cached route is enough for config and token exchange to the same service.
-    pool: Option<((ProxyUse, bool), Client)>,
+    generation: u64,
+    matcher: Matcher,
+    client: Client,
 }
 
 pub(crate) struct DevifyClient {
     system: Mutex<Option<SystemClient>>,
-    direct: Client,
+    direct: Mutex<Option<Client>>,
     connect_timeout: Duration,
     timeout: Duration,
     follows_redirects: bool,
-    observe_proxy: bool,
 }
 
 impl DevifyClient {
     fn new(connect_timeout: Duration, timeout: Duration, follows_redirects: bool) -> Self {
         Self {
             system: Mutex::new(None),
-            direct: build(connect_timeout, timeout, follows_redirects, ProxyConfig::Direct),
+            direct: Mutex::new(None),
             connect_timeout,
             timeout,
             follows_redirects,
-            observe_proxy: false,
         }
     }
 
-    fn system_client(&self, url: &Url) -> (Client, ProxyUse) {
+    fn direct_client(&self) -> Client {
+        self.direct
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(|| {
+                build(
+                    self.connect_timeout,
+                    self.timeout,
+                    self.follows_redirects,
+                    None,
+                )
+            })
+            .clone()
+    }
+
+    fn system_client(&self, url: &Url, state: &SystemProxyState) -> (Client, ProxyUse) {
         let mut system = self
             .system
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let system = system.get_or_insert_with(|| SystemClient {
-            // Explicit proxies are only used on strict profiles; a redirect must be re-matched.
-            matcher: (self.observe_proxy && !self.follows_redirects).then(Matcher::from_system),
-            pool: None,
-        });
-        let (proxy_use, config) = system.matcher.as_ref()
-            .and_then(|matcher| browser_proxy(matcher, url))
-            .unwrap_or((ProxyUse::Unknown, ProxyConfig::Automatic));
-        // The system matcher can select different endpoints or credentials for HTTP and HTTPS.
-        let key = (proxy_use, matches!(&config, ProxyConfig::Explicit(_)) && url.scheme() == "https");
-        if let Some((cached, client)) = &system.pool {
-            if *cached == key {
-                return (client.clone(), proxy_use);
-            }
+        let current = system.get_or_insert_with(|| self.build_system_client(state));
+        if current.generation != state.generation {
+            // Request builders and responses already using the old client keep their own handles.
+            *current = self.build_system_client(state);
         }
-        let client = build(self.connect_timeout, self.timeout, self.follows_redirects, config);
-        system.pool = Some((key, client.clone()));
-        (client, proxy_use)
+        (current.client.clone(), proxy_use(&current.matcher, url))
+    }
+
+    fn build_system_client(&self, state: &SystemProxyState) -> SystemClient {
+        let inputs = state
+            .inputs
+            .as_ref()
+            .expect("observe proxy before choosing a pool");
+        SystemClient {
+            generation: state.generation,
+            matcher: inputs.matcher(),
+            client: build(
+                self.connect_timeout,
+                self.timeout,
+                self.follows_redirects,
+                Some(inputs),
+            ),
+        }
     }
 
     pub(crate) fn refresh_system_proxy(&self) {
         // Reqwest reads proxy settings at client construction, not at request time.
-        *self.system.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        *self
+            .system
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     pub fn request(&'static self, method: Method, url: impl IntoUrl) -> DevifyRequest {
         DevifyRequest {
             client: self,
-            builder: self.direct.request(method, url),
+            builder: self.direct_client().request(method, url),
         }
     }
 
@@ -237,25 +362,50 @@ impl DevifyRequest {
         let request = self.builder.build()?;
         // An unreadable preference must not silently bypass a configured proxy.
         let mode = network_connection::load(root).unwrap_or(Mode::SystemProxy);
-        let route = choose_route(mode, request.url(), proxy_route_recent(root));
-        let use_direct = route != Route::System;
+        let state = (mode != Mode::Direct).then(|| {
+            let mut state = SYSTEM_PROXY
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.observe();
+            state
+        });
+        let recent = state
+            .as_ref()
+            .and_then(|state| state.recent.as_ref())
+            .is_some_and(|(path, seen)| path == root && seen.elapsed() < PROXY_ROUTE_TTL);
+        let route = choose_route(mode, request.url(), recent);
+        let use_direct = matches!(route, Route::Direct | Route::DirectThenSystem);
+        let read_only = matches!(*request.method(), Method::GET | Method::HEAD);
+        let follows_redirects = self.client.follows_redirects;
         // A write on a redirect-following client may already have reached the
         // original URL when the redirected connection fails.
-        let can_fallback = route == Route::DirectThenSystem
-            && (!self.client.follows_redirects
-                || matches!(*request.method(), Method::GET | Method::HEAD));
+        let can_fallback = match route {
+            Route::DirectThenSystem => !follows_redirects || read_only,
+            Route::SystemThenDirect => read_only,
+            _ => false,
+        };
         let fallback = can_fallback
             .then(|| request.try_clone())
             .flatten()
-            .map(|request| {
+            .and_then(|request| {
                 let url = request.url().clone();
-                let (client, proxy) = self.client.system_client(&url);
-                (RequestBuilder::from_parts(client, request), url, proxy)
+                if route == Route::SystemThenDirect {
+                    return Some((
+                        RequestBuilder::from_parts(self.client.direct_client(), request),
+                        url,
+                        ProxyUse::None,
+                    ));
+                }
+                let (client, proxy) = self.client.system_client(&url, state.as_ref()?);
+                // With no matched proxy, both routes would use the same connection path.
+                matches!(proxy, ProxyUse::Http | ProxyUse::Https)
+                    .then(|| (RequestBuilder::from_parts(client, request), url, proxy))
             });
         let (client, first_proxy) = if use_direct {
-            (self.client.direct.clone(), ProxyUse::None)
+            (self.client.direct_client(), ProxyUse::None)
         } else {
-            self.client.system_client(request.url())
+            self.client
+                .system_client(request.url(), state.as_ref().expect("system route"))
         };
         Ok(PreparedRequest {
             first: RequestBuilder::from_parts(client, request),
@@ -263,6 +413,9 @@ impl DevifyRequest {
             fallback,
             mode,
             system_first: !use_direct,
+            proxy_generation: state.as_ref().map(|state| state.generation),
+            read_only,
+            follows_redirects,
         })
     }
 }
@@ -273,6 +426,9 @@ pub(crate) struct PreparedRequest {
     pub fallback: Option<(RequestBuilder, Url, ProxyUse)>,
     pub mode: Mode,
     pub system_first: bool,
+    pub proxy_generation: Option<u64>,
+    pub read_only: bool,
+    pub follows_redirects: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -280,13 +436,18 @@ enum Route {
     System,
     Direct,
     DirectThenSystem,
+    SystemThenDirect,
 }
 
 fn choose_route(mode: Mode, url: &Url, recent_proxy: bool) -> Route {
     match mode {
         Mode::Direct => Route::Direct,
-        Mode::Auto if !recent_proxy && url[..url::Position::BeforePath] == *OFFICIAL_API_BASE => {
-            Route::DirectThenSystem
+        Mode::Auto if url[..url::Position::BeforePath] == *OFFICIAL_API_BASE => {
+            if recent_proxy {
+                Route::SystemThenDirect
+            } else {
+                Route::DirectThenSystem
+            }
         }
         Mode::Auto | Mode::SystemProxy => Route::System,
     }
@@ -295,27 +456,43 @@ fn choose_route(mode: Mode, url: &Url, recent_proxy: bool) -> Route {
 // Give multipart requests (which cannot be cloned) the known working route
 // during a sequence of calls, and periodically test direct connectivity again.
 const PROXY_ROUTE_TTL: Duration = Duration::from_secs(60);
-static RECENT_PROXY: Mutex<Option<(PathBuf, Instant)>> = Mutex::new(None);
 
-fn proxy_route_recent(root: &Path) -> bool {
-    RECENT_PROXY.lock().is_ok_and(|route| {
-        route
-            .as_ref()
-            .is_some_and(|(path, seen)| path == root && seen.elapsed() < PROXY_ROUTE_TTL)
-    })
+struct SystemProxyState {
+    inputs: Option<SystemProxyInputs>,
+    generation: u64,
+    recent: Option<(PathBuf, Instant)>,
 }
 
-pub(crate) fn remember_proxy_route(root: &Path) {
-    if let Ok(mut route) = RECENT_PROXY.lock() {
-        *route = Some((root.to_owned(), Instant::now()));
+static SYSTEM_PROXY: Mutex<SystemProxyState> = Mutex::new(SystemProxyState {
+    inputs: None,
+    generation: 0,
+    recent: None,
+});
+
+impl SystemProxyState {
+    fn observe(&mut self) {
+        let inputs = SystemProxyInputs::current();
+        if self.inputs.as_ref() != Some(&inputs) {
+            self.inputs = Some(inputs);
+            self.generation += 1;
+            self.recent = None;
+        }
     }
 }
 
-pub(crate) fn forget_proxy_route(root: &Path) {
-    if let Ok(mut route) = RECENT_PROXY.lock() {
-        if route.as_ref().is_some_and(|(path, _)| path == root) {
-            *route = None;
+pub(crate) fn remember_proxy_route(root: &Path, generation: u64) {
+    if let Ok(mut state) = SYSTEM_PROXY.lock() {
+        if state.inputs.is_some() && state.generation == generation {
+            state.recent = Some((root.to_owned(), Instant::now()));
         }
+    }
+}
+
+pub(crate) fn forget_proxy_route(root: &Path, generation: u64) {
+    let mut state = SYSTEM_PROXY.lock().unwrap_or_else(|e| e.into_inner());
+    if state.generation == generation && state.recent.as_ref().is_some_and(|(path, _)| path == root)
+    {
+        state.recent = None;
     }
 }
 
@@ -325,22 +502,25 @@ static UPLOAD: OnceLock<DevifyClient> = OnceLock::new();
 static BROWSER_AUTH_OFFICIAL: OnceLock<DevifyClient> = OnceLock::new();
 static BROWSER_AUTH_SELF_HOSTED: OnceLock<DevifyClient> = OnceLock::new();
 
-pub(crate) fn connection_mode_changed(root: &Path) {
-    forget_proxy_route(root);
-    // Reqwest snapshots the system proxy when creating a client. Refresh that
-    // snapshot after a change in the desktop app's connection preference.
-    for client in [
-        API.get(),
-        STRICT.get(),
-        UPLOAD.get(),
-        BROWSER_AUTH_OFFICIAL.get(),
-        BROWSER_AUTH_SELF_HOSTED.get(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        client.refresh_system_proxy();
+pub(crate) fn connection_mode_changed() {
+    let mut state = SYSTEM_PROXY
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    // Only replace handles for future requests. In-flight transfers own their pools.
+    for slot in [
+        &API,
+        &STRICT,
+        &UPLOAD,
+        &BROWSER_AUTH_OFFICIAL,
+        &BROWSER_AUTH_SELF_HOSTED,
+    ] {
+        if let Some(client) = slot.get() {
+            *client.direct.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            client.refresh_system_proxy();
+        }
     }
+    state.inputs = None;
+    state.recent = None;
 }
 
 /// Ordinary JSON API calls. Redirects follow reqwest's default policy.
@@ -366,15 +546,169 @@ pub(crate) fn browser_auth(base: &str) -> &'static DevifyClient {
     } else {
         (&BROWSER_AUTH_SELF_HOSTED, CONNECT_TIMEOUT)
     };
-    slot.get_or_init(|| DevifyClient {
-        observe_proxy: true,
-        ..DevifyClient::new(timeout, REQUEST_TIMEOUT, false)
-    })
+    slot.get_or_init(|| DevifyClient::new(timeout, REQUEST_TIMEOUT, false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        devify_http::{RequestTrace, RetryPolicy},
+        diagnostics,
+    };
+    use std::cell::RefCell;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // Per-test injection avoids changing the process environment or macOS network settings.
+    #[derive(Clone, Default, Eq, PartialEq)]
+    pub(super) struct ProxyFixture {
+        http: String,
+        https: String,
+        no_proxy: String,
+    }
+
+    thread_local! {
+        pub(super) static PROXY_FIXTURE: RefCell<Option<ProxyFixture>> = const { RefCell::new(None) };
+    }
+
+    impl ProxyFixture {
+        pub(super) fn matcher(&self) -> Matcher {
+            Matcher::builder()
+                .http(self.http.as_str())
+                .https(self.https.as_str())
+                .no(self.no_proxy.as_str())
+                .build()
+        }
+
+        pub(super) fn configure(&self, mut builder: ClientBuilder) -> ClientBuilder {
+            builder = builder.no_proxy();
+            for proxy in [
+                (!self.http.is_empty()).then(|| reqwest::Proxy::http(&self.http)),
+                (!self.https.is_empty()).then(|| reqwest::Proxy::https(&self.https)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                builder = builder.proxy(
+                    proxy
+                        .unwrap()
+                        .no_proxy(reqwest::NoProxy::from_string(&self.no_proxy)),
+                );
+            }
+            builder
+        }
+    }
+
+    fn set_proxy(fixture: ProxyFixture) {
+        PROXY_FIXTURE.replace(Some(fixture));
+    }
+
+    #[test]
+    fn system_probe_reports_a_stalled_local_tls_handshake_within_budget() {
+        use crate::network_connection::{probe, ConnectionCheck};
+        let root = test_root("system_proxy");
+        runtime().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            set_proxy(ProxyFixture {
+                https: format!("http://{}", listener.local_addr().unwrap()),
+                ..Default::default()
+            });
+            let server = async {
+                let mut held = Vec::new();
+                for _ in 0..2 {
+                    let mut socket =
+                        accept_request(&listener, "CONNECT app.aimychats.com:443").await;
+                    socket
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await
+                        .unwrap();
+                    assert_eq!(socket.read_u8().await.unwrap(), 22);
+                    held.push(socket);
+                }
+                held
+            };
+            let (result, _) = tokio::time::timeout(Duration::from_secs(6), async {
+                tokio::join!(probe(root.path(), OFFICIAL_API_BASE), server)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result, ConnectionCheck::TlsTimeout);
+        });
+    }
+
+    #[test]
+    fn staged_check_only_accepts_local_plain_proxies_without_credentials() {
+        for (proxy, allowed) in [
+            ("http://127.0.0.1:7897", true),
+            ("http://localhost:7897", true),
+            ("http://username:secret@127.0.0.1:7897", false),
+            ("https://127.0.0.1:7897", false),
+            ("http://proxy.example:7897", false),
+        ] {
+            set_proxy(ProxyFixture {
+                https: proxy.to_string(),
+                ..Default::default()
+            });
+            assert_eq!(local_probe_proxy().is_some(), allowed);
+        }
+        set_proxy(ProxyFixture {
+            https: "http://127.0.0.1:7897".into(),
+            no_proxy: "app.aimychats.com".into(),
+            ..Default::default()
+        });
+        assert!(local_probe_proxy().is_none());
+    }
+
+    fn test_root(mode: &str) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("network-connection.json"),
+            format!("\"{mode}\""),
+        )
+        .unwrap();
+        root
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    async fn accept_request(listener: &TcpListener, expected: &str) -> BufReader<TcpStream> {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with(expected), "{line:?}");
+        let mut length = 0;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+        }
+        assert!(length <= 4096);
+        reader.read_exact(&mut vec![0; length]).await.unwrap();
+        reader
+    }
+
+    async fn reply_ok(reader: &mut BufReader<TcpStream>) {
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn every_profile_hands_out_one_shared_client() {
@@ -394,7 +728,6 @@ mod tests {
 
     #[test]
     fn browser_sign_in_uses_separate_strict_clients_and_refreshes_only_its_proxy_pool() {
-        let destination = Url::parse(OFFICIAL_API_BASE).unwrap();
         let official = browser_auth(OFFICIAL_API_BASE);
         let local = browser_auth("http://127.0.0.1:7000");
         assert_eq!(official.connect_timeout, Duration::from_secs(10));
@@ -403,40 +736,43 @@ mod tests {
         assert!(!official.follows_redirects && !local.follows_redirects);
         assert!(!std::ptr::eq(official, strict()) && !std::ptr::eq(local, strict()));
 
-        official.system_client(&destination);
-        local.system_client(&destination);
-        strict().system_client(&destination);
+        let root = test_root("system_proxy");
+        let prepare = |client: &'static DevifyClient| {
+            client
+                .get(OFFICIAL_API_BASE)
+                .prepare(root.path())
+                .unwrap()
+                .proxy_generation
+        };
+        let generation = prepare(official);
+        assert_eq!(prepare(local), generation);
+        assert_eq!(prepare(strict()), generation);
         official.refresh_system_proxy();
         assert!(official.system.lock().unwrap().is_none());
         assert!(local.system.lock().unwrap().is_some());
         assert!(strict().system.lock().unwrap().is_some());
-        official.system_client(&destination);
-        let root = tempfile::tempdir().unwrap();
-        connection_mode_changed(root.path());
-        assert!(official.system.lock().unwrap().is_none());
-        assert!(local.system.lock().unwrap().is_none());
+        assert_eq!(prepare(official), generation);
+        connection_mode_changed();
+        let new_generation = prepare(official);
+        assert_ne!(generation, new_generation);
+        assert_eq!(prepare(local), new_generation);
+        assert_eq!(prepare(strict()), new_generation);
     }
 
     #[test]
     fn browser_proxy_match_routes_the_request_and_preserves_per_scheme_auth_and_no_proxy() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
+        runtime().block_on(async {
             let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = proxy.local_addr().unwrap();
             let origin_url = format!("http://{}/config", origin.local_addr().unwrap());
-            let matcher = Matcher::builder()
-                .http(format!("http://http:secret@{address}"))
-                .https(format!("http://tunnel:secret@{address}"))
-                .no("127.0.0.1")
-                .build();
+            set_proxy(ProxyFixture {
+                http: format!("http://http:secret@{address}"),
+                https: format!("http://tunnel:secret@{address}"),
+                no_proxy: "127.0.0.1".into(),
+            });
             let client = browser_auth("http://127.0.0.2");
-            *client.system.lock().unwrap() = Some(SystemClient { matcher: Some(matcher), pool: None });
-            let root = tempfile::tempdir().unwrap();
-            std::fs::write(root.path().join("network-connection.json"), r#""system_proxy""#).unwrap();
+            let root = test_root("system_proxy");
 
             for (url, socket, request_line, proxy_auth) in [
                 ("http://127.0.0.2/config", &proxy, "GET http://127.0.0.2/config", Some("Basic aHR0cDpzZWNyZXQ=")),
@@ -476,8 +812,272 @@ mod tests {
                     assert!(result.unwrap().status().is_success());
                 }
             }
-            client.refresh_system_proxy();
         });
+    }
+
+    #[test]
+    fn new_reads_refreshes_and_uploads_follow_proxy_switches_without_replaying_inflight_uploads() {
+        runtime().block_on(async {
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/api/v1/test-route", origin.local_addr().unwrap());
+            let root = test_root("system_proxy");
+            let form = || reqwest::multipart::Form::new().text("test", "synthetic-attachment");
+            let mut old_upload = None;
+
+            for (listener, proxied) in [
+                (&origin, false),
+                (&proxy_a, true),
+                (&proxy_b, true),
+                (&origin, false),
+            ] {
+                let http = if proxied {
+                    format!(
+                        "http://fixture-user:fixture-secret@{}",
+                        listener.local_addr().unwrap()
+                    )
+                } else {
+                    String::new()
+                };
+                set_proxy(ProxyFixture {
+                    http,
+                    ..ProxyFixture::default()
+                });
+                let target = if proxied {
+                    url.as_str()
+                } else {
+                    "/api/v1/test-route"
+                };
+                for profile in ["api", "refresh", "upload", "browser"] {
+                    let flow = crate::devify_http::new_request_id();
+                    let browser_flow = diagnostics::flow::id();
+                    let mock = async {
+                        let method = if profile == "api" || profile == "browser" {
+                            "GET"
+                        } else {
+                            "POST"
+                        };
+                        let mut reader =
+                            accept_request(listener, &format!("{method} {target} ")).await;
+                        reply_ok(&mut reader).await;
+                    };
+                    let request =
+                        async {
+                            match profile {
+                                "api" => {
+                                    api()
+                                        .get(&url)
+                                        .bearer_auth("synthetic-access-token")
+                                        .send_traced_retrying(
+                                            root.path(),
+                                            diagnostics::Module::App,
+                                            RetryPolicy::READ,
+                                        )
+                                        .await
+                                }
+                                "refresh" => strict()
+                                    .post(&url)
+                                    .json(&serde_json::json!({"refresh":"synthetic-refresh-token"}))
+                                    .send_auth_refresh(root.path(), &flow)
+                                    .await,
+                                "upload" => {
+                                    upload()
+                                        .post(&url)
+                                        .multipart(form())
+                                        .send_traced_hinted(
+                                            root.path(),
+                                            diagnostics::Module::Upload,
+                                            diagnostics::request_hint("POST", &url),
+                                        )
+                                        .await
+                                }
+                                "browser" => {
+                                    browser_auth(&url)
+                                        .get(&url)
+                                        .send_browser_auth(
+                                            root.path(),
+                                            RetryPolicy::READ,
+                                            &browser_flow,
+                                        )
+                                        .await
+                                }
+                                _ => unreachable!(),
+                            }
+                        };
+                    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                        tokio::join!(request, mock)
+                    })
+                    .await
+                    .expect("the new request must hit the selected listener");
+                    assert_eq!(result.unwrap().status(), reqwest::StatusCode::OK);
+                }
+
+                if std::ptr::eq(listener, &proxy_a) {
+                    let request = upload()
+                        .post(&url)
+                        .multipart(form())
+                        .prepare(root.path())
+                        .unwrap();
+                    let handle = tokio::spawn(request.first.send());
+                    let reader = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        accept_request(listener, &format!("POST {url} ")),
+                    )
+                    .await
+                    .unwrap();
+                    old_upload = Some((handle, reader));
+                } else if std::ptr::eq(listener, &proxy_b) {
+                    let (handle, mut reader) = old_upload.take().unwrap();
+                    reply_ok(&mut reader).await;
+                    let response = tokio::time::timeout(Duration::from_secs(3), handle)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(response.status(), reqwest::StatusCode::OK);
+                }
+            }
+
+            let snapshot = diagnostics::snapshot(root.path(), 0);
+            let successes: Vec<_> = snapshot["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|line| line.contains("status=200"))
+                .collect();
+            assert_eq!(successes.len(), 16);
+            let mut previous = 0;
+            for (phase, lines) in successes.chunks_exact(4).enumerate() {
+                let proxy = if phase == 1 || phase == 2 {
+                    "http"
+                } else {
+                    "none"
+                };
+                let generation = |line: &str| {
+                    line.split_whitespace()
+                        .find_map(|field| field.strip_prefix("proxy_generation="))
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+                };
+                let current = generation(lines[0]);
+                assert!(current > previous);
+                assert!(lines.iter().all(|line| generation(line) == current
+                    && line.contains(&format!("mode=system_proxy route=system proxy={proxy}"))));
+                previous = current;
+            }
+            let logs = snapshot.to_string();
+            for secret in [
+                "fixture-user",
+                "fixture-secret",
+                "synthetic-access-token",
+                "synthetic-refresh-token",
+                "synthetic-attachment",
+            ] {
+                assert!(!logs.contains(secret));
+            }
+        });
+    }
+
+    #[test]
+    fn a_redirected_write_is_not_retried_when_the_next_connection_fails() {
+        runtime().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redirected = format!("http://{}/next", closed.local_addr().unwrap());
+            drop(closed);
+            let root = test_root("direct");
+            let url = format!("http://{}/write", listener.local_addr().unwrap());
+            let mock = async {
+                let mut reader = accept_request(&listener, "POST /write ").await;
+                reader
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirected}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            };
+            let request = api()
+                .post(url)
+                .json(&serde_json::json!({"phase":"write"}))
+                .send_traced_retrying(root.path(), diagnostics::Module::App, RetryPolicy::WRITE);
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(request, mock)
+            })
+            .await
+            .unwrap();
+            let error = response.unwrap_err();
+            assert!(error.is_connect());
+            // Reqwest can report the original URL even when the redirected connection failed.
+            assert_eq!(
+                diagnostics::snapshot(root.path(), 0)["lines"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        });
+    }
+
+    #[test]
+    fn auto_uses_only_a_distinct_route_and_does_not_remember_an_old_proxy_generation() {
+        let root = test_root("auto");
+        let prepare = || api().get(OFFICIAL_API_BASE).prepare(root.path()).unwrap();
+        set_proxy(ProxyFixture::default());
+        assert!(
+            prepare().fallback.is_none(),
+            "no proxy is the same as the direct route"
+        );
+        set_proxy(ProxyFixture {
+            https: "http://127.0.0.1:1".into(),
+            ..ProxyFixture::default()
+        });
+        let a = prepare();
+        assert!(a.fallback.is_some());
+        let old = a.proxy_generation.unwrap();
+        remember_proxy_route(root.path(), old);
+        let remembered = prepare();
+        assert!(remembered.system_first);
+        assert_eq!(remembered.fallback.unwrap().2, ProxyUse::None);
+        assert!(strict()
+            .post(OFFICIAL_API_BASE)
+            .prepare(root.path())
+            .unwrap()
+            .fallback
+            .is_none());
+        forget_proxy_route(root.path(), old);
+        assert!(!prepare().system_first);
+        remember_proxy_route(root.path(), old);
+
+        set_proxy(ProxyFixture {
+            https: "http://127.0.0.1:2".into(),
+            ..ProxyFixture::default()
+        });
+        let b = prepare();
+        assert_ne!(b.proxy_generation, Some(old));
+        assert!(!b.system_first);
+        remember_proxy_route(root.path(), old);
+        assert!(
+            !prepare().system_first,
+            "late success from the old route is ignored"
+        );
+
+        set_proxy(ProxyFixture {
+            https: "http://127.0.0.1:2".into(),
+            no_proxy: "app.aimychats.com".into(),
+            ..ProxyFixture::default()
+        });
+        assert!(
+            prepare().fallback.is_none(),
+            "a bypassed proxy is not a distinct route"
+        );
     }
 
     #[test]
@@ -487,7 +1087,10 @@ mod tests {
             choose_route(Mode::Auto, &official, false),
             Route::DirectThenSystem
         );
-        assert_eq!(choose_route(Mode::Auto, &official, true), Route::System);
+        assert_eq!(
+            choose_route(Mode::Auto, &official, true),
+            Route::SystemThenDirect
+        );
         assert_eq!(
             choose_route(Mode::SystemProxy, &official, false),
             Route::System

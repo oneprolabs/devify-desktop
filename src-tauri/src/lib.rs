@@ -269,14 +269,9 @@ async fn devify_auth_config(
     let mut trace = Pipeline::new(data, browser_flow_id.to_owned(), "auth_config", BROWSER_AUTH_SOURCE);
     let client = http_client::browser_auth(base_url);
     client.refresh_system_proxy();
-    let policy = if base_url == settings::OFFICIAL_API_BASE {
-        RetryPolicy::BROWSER_CONFIG
-    } else {
-        RetryPolicy::READ
-    };
     let response = client
         .get(format!("{}/api/v1/auth/desktop/config", base_url))
-        .send_browser_auth(data, policy, browser_flow_id)
+        .send_browser_auth(data, RetryPolicy::READ, browser_flow_id)
         .await
         .map_err(|error| {
             trace.finish(Outcome::Failure, devify_http::transport_reason(&error));
@@ -3905,20 +3900,27 @@ async fn devify_auth_status(app: AppHandle) -> Result<DevifyAuthStatus, String> 
     if credentials.access != token || settings::load(&data)?.devify.resolved_base_url()? != settings.devify.resolved_base_url()? {
         return Err("登录状态已改变，请重新检查。".into());
     }
-    // These three authenticated reads have no data dependency. Each retains its own
-    // bounded response and identity checks; the UI consumes the resulting local caches.
-    let user_read=devify_current_user(app.clone());
-    let rights_read=entitlements::refresh(&data,&settings.devify.base_url,&token);
-    let (connection,_,_)=tokio::join!(http_client::api()
+    // PrototypeShell loads the display profile after authentication. Keep the
+    // entitlement check here, but do not hold up a failed sign-in for its result.
+    let connection = http_client::api()
         .get(format!(
             "{}/api/v1/spaces",
             settings.devify.resolved_base_url()?
         ))
         .bearer_auth(&token)
-        .send_traced_retrying(&data, diagnostics::Module::Auth, RetryPolicy::READ)
-        ,user_read,rights_read);
-    match connection
-    {
+        .send_traced_retrying(&data, diagnostics::Module::Auth, RetryPolicy::READ);
+    let rights = entitlements::refresh(&data, &settings.devify.base_url, &token);
+    tokio::pin!(connection, rights);
+    let connection = tokio::select! {
+        response = &mut connection => {
+            if response.as_ref().is_ok_and(|r| r.status().is_success()) {
+                let _ = rights.await;
+            }
+            response
+        }
+        _ = &mut rights => connection.await,
+    };
+    match connection {
         Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
             if request_generation(&data, &settings.devify.base_url, &token)? != generation {
                 return Err("登录状态已改变，请重新检查。".into());
@@ -7280,6 +7282,7 @@ pub fn run() {
             app_settings_get,
             app_settings_save,
             network_connection::network_connection_get,
+            network_connection::network_connection_check,
             network_connection::network_connection_set,
             wechat_scan,
             chat_accounts,
