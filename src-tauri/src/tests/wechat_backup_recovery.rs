@@ -460,7 +460,7 @@ fn previously_failed_shard_must_reappear_before_backup_can_resume() {
 }
 
 #[test]
-fn attachment_index_stays_required_and_a_long_pause_can_still_resume() {
+fn upgraded_attachment_pause_is_rechecked_even_with_a_future_retry_deadline() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path();
     let owner = identity(data, 1);
@@ -471,6 +471,7 @@ fn attachment_index_stays_required_and_a_long_pause_can_still_resume() {
     };
     let resource = "message/message_resource.db";
     settings::update(data, |value| {
+        value.backup.attachments = "text".into();
         value.runtime.sources.insert(
             owner.account_id.clone(),
             config_runtime::Source {
@@ -485,6 +486,7 @@ fn attachment_index_stays_required_and_a_long_pause_can_still_resume() {
                     ..Default::default()
                 }),
                 failures: 62,
+                recovery_review: 2,
                 last_error: Some("paused".into()),
                 retry_after: Some("2099-01-01T00:00:00Z".into()),
                 ..Default::default()
@@ -508,33 +510,20 @@ fn attachment_index_stays_required_and_a_long_pause_can_still_resume() {
         output: None,
         failure: (status == "no-key").then_some(decrypt::ReadFailure::KeyMissing),
     };
-    let blocked = [
+    let attachment_failed = [
         outcome("session/session.db", "ok"),
         outcome("message/message_0.db", "cached"),
         outcome(resource, "no-key"),
     ];
-    assert!(matches!(
-        task_runtime::verify_wechat_backup_read(&owner.account_id, Some(resource), &blocked, None),
-        Err(WechatBackupReadError { reason: RecoveryKind::Authorization, .. })
-    ));
-    assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &blocked, None, 0).unwrap(),
-        Blocked(_)
-    ));
     let paused = settings::load(data).unwrap();
     let source = &paused.runtime.sources[&owner.account_id];
-    assert!(!task_runtime::wechat_backup_needs_keys(&owner.account_id, source));
-    assert_eq!(source.failures, 62);
-    assert!(task_runtime::legacy_review_due(&owner.account_id, source));
-    assert_eq!(paused.sync.cursors[&owner.account_id]["chat"].time, cursor.time);
-
-    let readable = [
-        outcome("session/session.db", "ok"),
-        outcome("message/message_0.db", "ok"),
-        outcome(resource, "ok"),
-    ];
+    assert!(task_runtime::recovery_check_due(
+        &owner.account_id,
+        source,
+        Utc::now()
+    ));
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &readable, None, 0).unwrap(),
+        task_runtime::resume_wechat_backup(data, &owner, &attachment_failed, None, 0).unwrap(),
         Resumed
     ));
     let resumed = settings::load(data).unwrap();
@@ -543,6 +532,13 @@ fn attachment_index_stays_required_and_a_long_pause_can_still_resume() {
     assert_eq!(source.failures, 0);
     assert!(source.retry_after.is_none());
     assert_eq!(resumed.sync.cursors[&owner.account_id]["chat"].time, cursor.time);
+    assert!(config_runtime::ready(&resumed, &owner));
+    assert_eq!(
+        source.wechat_attachment_index,
+        Some(config_runtime::WechatAttachmentIndexRead::Unreadable(
+            RecoveryKind::Authorization
+        ))
+    );
 }
 
 #[test]
@@ -602,7 +598,7 @@ fn immediate_retry_checks_the_database_while_upload_is_deferred() {
         completed: true,
         acknowledged: Some(serde_json::json!({})),
         wechat_key_failure: Some(config_runtime::WechatKeyFailure {
-            database: "message/message_resource.db".into(),
+            database: "message/message_0.db".into(),
             confirmed: true,
             interrupted: false,
             authorization_required: true,
@@ -693,7 +689,7 @@ fn replacement_is_compared_with_the_saved_check_and_must_settle() {
 }
 
 #[test]
-fn missing_attachment_index_keeps_the_pause_and_the_cursor() {
+fn unreadable_message_shard_still_blocks_an_old_attachment_pause_from_resuming() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path();
     let owner = identity(data, 4);
@@ -750,29 +746,18 @@ fn missing_attachment_index_keeps_the_pause_and_the_cursor() {
     mixed.push(index_failure);
     let expected = Some("message/message_resource.db");
     let issue = task_runtime::verify_wechat_backup_read(&owner.account_id, expected, &mixed, None).unwrap_err();
-    assert_eq!(issue.database.as_deref(), expected);
+    assert_eq!(issue.database.as_deref(), Some("message/message_0.db"));
     assert!(matches!(
-        task_runtime::verify_wechat_backup_read(
-            &owner.account_id,
-            expected,
-            &without_index,
-            None
-        ),
-        Err(WechatBackupReadError { reason: RecoveryKind::Read | RecoveryKind::TemporaryFile, .. })
-    ));
-    assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &without_index, None, 0).unwrap(),
-        Blocked(_)
+        task_runtime::resume_wechat_backup(data, &owner, &mixed, None, 0).unwrap(),
+        Blocked(error) if error.database.as_deref() == Some("message/message_0.db")
     ));
     let paused = settings::load(data).unwrap();
     let source = &paused.runtime.sources[&owner.account_id];
     assert!(source.wechat_key_failure.is_some());
     assert_eq!(source.failures, 62);
     assert_eq!(paused.sync.cursors[&owner.account_id]["chat"].local_id, 4);
-    let mut indexed = without_index.to_vec();
-    indexed.push(outcome("message/message_resource.db"));
     assert!(matches!(
-        task_runtime::resume_wechat_backup(data, &owner, &indexed, None, 0).unwrap(),
+        task_runtime::resume_wechat_backup(data, &owner, &without_index, None, 0).unwrap(),
         Resumed
     ));
     let resumed = settings::load(data).unwrap();
@@ -784,7 +769,7 @@ fn missing_attachment_index_keeps_the_pause_and_the_cursor() {
 }
 
 #[test]
-fn undiscovered_attachment_index_does_not_block_readable_chats() {
+fn unreadable_attachment_index_does_not_block_readable_chats() {
     let account = "wxid_index";
     let outcome = |rel: &str, status: &str| DecryptOutcome {
         account: account.into(),
@@ -804,16 +789,10 @@ fn undiscovered_attachment_index_does_not_block_readable_chats() {
     assert!(task_runtime::verify_wechat_backup_read(account, None, &chats, None).is_ok());
     let mut missing_key = chats.to_vec();
     missing_key.push(outcome("message/message_resource.db", "no-key"));
-    assert!(matches!(
-        task_runtime::verify_wechat_backup_read(account, None, &missing_key, None),
-        Err(WechatBackupReadError { reason: RecoveryKind::Authorization, .. })
-    ));
+    assert!(task_runtime::verify_wechat_backup_read(account, None, &missing_key, None).is_ok());
     let mut unreadable = chats.to_vec();
     unreadable.push(outcome("message/message_resource.db", "failed"));
-    assert!(matches!(
-        task_runtime::verify_wechat_backup_read(account, None, &unreadable, None),
-        Err(WechatBackupReadError { reason: RecoveryKind::Read | RecoveryKind::TemporaryFile, .. })
-    ));
+    assert!(task_runtime::verify_wechat_backup_read(account, None, &unreadable, None).is_ok());
 }
 
 #[test]
@@ -916,7 +895,7 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
         ..owner.clone()
     };
     let whatsapp = "12025550123@s.whatsapp.net";
-    let resource = "message/message_resource.db";
+    let shard = "message/message_0.db";
     let cursor = settings::SyncCursor {
         time: 100,
         local_id: 2,
@@ -933,7 +912,7 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
                 completed: true,
                 acknowledged: Some(serde_json::json!({})),
                 wechat_key_failure: Some(config_runtime::WechatKeyFailure {
-                    database: resource.into(),
+                    database: shard.into(),
                     confirmed: true,
                     interrupted: false,
                     authorization_required: true,
@@ -987,8 +966,7 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
     };
     let blocked = [
         outcome("session/session.db", "ok"),
-        outcome("message/message_0.db", "ok"),
-        outcome(resource, "no-key"),
+        outcome(shard, "no-key"),
     ];
     let paused = settings::load(data).unwrap();
     let source = &paused.runtime.sources[&owner.account_id];
@@ -1007,9 +985,9 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
     assert_eq!(still.sync.cursors[&owner.account_id]["chat"].local_id, 2);
 
     let revision = still.user_settings_revision;
-    let auth = failed_check(resource, RecoveryKind::Authorization);
+    let auth = failed_check(shard, RecoveryKind::Authorization);
     task_runtime::record_source_result(data, &owner, revision, false, &Err(auth), None).unwrap();
-    let changed = failed_check(resource, RecoveryKind::TemporaryFile);
+    let changed = failed_check(shard, RecoveryKind::TemporaryFile);
     let revision = settings::load(data).unwrap().user_settings_revision;
     task_runtime::record_source_result(data, &owner, revision, false, &Err(changed), None).unwrap();
     let recorded = settings::load(data).unwrap();
@@ -1067,8 +1045,7 @@ fn acceptance_checklist_covers_replacement_retry_backlog_and_normal_backup() {
 
     let readable = [
         outcome("session/session.db", "ok"),
-        outcome("message/message_0.db", "ok"),
-        outcome(resource, "ok"),
+        outcome(shard, "ok"),
     ];
     assert!(matches!(
         task_runtime::resume_wechat_backup(data, &owner, &readable, None, 0).unwrap(),

@@ -1173,6 +1173,9 @@ struct PreparedUpload {
     avatar_files: Vec<(String, Vec<u8>)>,
     /// Decoded message images, addressed by their content digest.
     media_files: Vec<(String, Vec<u8>)>,
+    /// An image was missing from this package while the attachment index was unreadable.
+    wechat_attachment_gap: Option<config_runtime::WechatRecoveryReason>,
+    wechat_missing: Vec<task_runtime::wechat_repair::Gap>,
     /// Voice messages that still need a transcript before the next automatic sync.
     voice_pending: BTreeMap<String, Vec<settings::VoiceRef>>,
     /// Voice messages examined while preparing this package.
@@ -1214,7 +1217,13 @@ async fn fixed_identity_json(data: &Path, base: &str, token: &str, method: reqwe
     Ok(payload.get("data").cloned().unwrap_or(payload))
 }
 
-async fn load_batch_legacy_keys(app:&AppHandle,space:&str,account:&str,selection:&BTreeMap<String,Vec<settings::MessageRef>>)->Result<LegacyUploadKeys,String>{
+async fn load_batch_legacy_keys(
+    app: &AppHandle,
+    space: &str,
+    account: &str,
+    selection: &BTreeMap<String, Vec<settings::MessageRef>>,
+    repair: Option<(&settings::UploadOwner, &str, &settings::UploadJob)>,
+) -> Result<LegacyUploadKeys, String> {
     let cache=decrypt::cache_dir(&app_data(app),account);let copy=selection.clone();
     let queries=tauri::async_runtime::spawn_blocking(move||->Result<Vec<serde_json::Value>,String>{
         let mut queries=Vec::new();
@@ -1225,7 +1234,24 @@ async fn load_batch_legacy_keys(app:&AppHandle,space:&str,account:&str,selection
         }
         Ok(queries)
     }).await.map_err(|e|e.to_string())??;
-    let data=devify_json_request(app,reqwest::Method::POST,format!("/api/v1/spaces/{space}/desktop/message-keys"),Some(serde_json::json!({"source_account_id":account,"queries":queries}))).await?;
+    let path = format!("/api/v1/spaces/{space}/desktop/message-keys");
+    let body = serde_json::json!({"source_account_id":account,"queries":queries});
+    let data = if let Some((owner, token, job)) = repair {
+        let data = app_data(app);
+        let scope = job.scope.as_ref().ok_or("补传任务缺少范围。")?;
+        validate_live_owned_job(&data, &job.id, owner, token, scope)?;
+        fixed_identity_json(
+            &data,
+            &owner.base_url,
+            token,
+            reqwest::Method::POST,
+            &path,
+            Some(&body),
+        )
+        .await?
+    } else {
+        devify_json_request(app, reqwest::Method::POST, path, Some(body)).await?
+    };
     let list=data["list"].as_array().ok_or("服务端消息标识响应无效。")?;
     if list.len()!=selection.len() {return Err("服务端消息标识范围不完整。".into());}
     let mut result=LegacyUploadKeys::new();
@@ -1616,7 +1642,23 @@ fn prepare_upload_with_voice(
     attachments: &str,
     legacy_keys: &LegacyUploadKeys,
 ) -> Result<PreparedUpload, String> {
-    prepare_upload_scoped(app_data,cache,media_root,account_id,space_id,base_url,usernames,since,until,message_selection,voice_settings,attachments,legacy_keys,app_data)
+    prepare_upload_scoped(
+        app_data,
+        cache,
+        media_root,
+        account_id,
+        space_id,
+        base_url,
+        usernames,
+        since,
+        until,
+        message_selection,
+        voice_settings,
+        attachments,
+        legacy_keys,
+        app_data,
+        None,
+    )
 }
 
 fn prepare_upload_scoped(
@@ -1634,6 +1676,7 @@ fn prepare_upload_scoped(
     attachments: &str,
     legacy_keys: &LegacyUploadKeys,
     private_data: &Path,
+    attachment_index: Option<config_runtime::WechatAttachmentIndexRead>,
 ) -> Result<PreparedUpload, String> {
     if usernames.is_empty() {
         return Err("请至少选择一个会话。".into());
@@ -1670,6 +1713,10 @@ fn prepare_upload_scoped(
     // adds video, files and voice audio next to the pictures.
     let include_images = attachments != "text";
     let include_files = attachments == "all";
+    let use_resource_index = attachment_index
+        .is_none_or(|index| index == config_runtime::WechatAttachmentIndexRead::Readable);
+    let mut wechat_attachment_gap = None;
+    let mut wechat_missing = Vec::new();
     let mut summary = Vec::new();
     let mut latest_position: Option<(i64, i64)> = None;
     let mut covered: BTreeMap<String, settings::SyncCursor> = BTreeMap::new();
@@ -1765,12 +1812,19 @@ fn prepare_upload_scoped(
         // Keep the original image bytes when WeChat has them locally. The
         // resolver picks the best available source (original, bubble, thumb)
         // and decodes encrypted `.dat` files before they enter the archive.
-        let raw = raw_messages_for_upload(cache, &session.username, &selected_messages)?;
-        let keys = media::resolve_image_keys(media_root, &query::md5_hex(&session.username));
+        let mut raw = raw_messages_for_upload(cache, &session.username, &selected_messages)?;
+        if !include_images {
+            // Voice transcripts are still text; don't resolve message attachments in text mode.
+            raw.retain(|message| message.kind & 0xffff == 34);
+        }
+        let keys = include_images
+            .then(|| media::resolve_image_keys(media_root, &query::md5_hex(&session.username)))
+            .flatten();
         let report = media::resolve(media_root, &session.username, &raw, keys.as_ref());
         if include_images {
         for item in report.items.iter().filter(|item| item.kind == "image") {
-            let resource_hash = ambiguous_local_ids.contains(&item.local_id).then(|| image_resource_hash(cache, item)).flatten();
+            let resource_hash = (use_resource_index && ambiguous_local_ids.contains(&item.local_id))
+                .then(|| image_resource_hash(cache, item)).flatten();
             let sources = item
                 .sources
                 .iter()
@@ -1779,7 +1833,11 @@ fn prepare_upload_scoped(
                     let Some(raw) = raw.iter().find(|m| m.local_id == item.local_id && m.time == item.time && m.source_shard == item.source_shard) else { return false; };
                     let name = Path::new(path).file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
                     let exact_prefix = format!("{}_{}_", item.local_id, item.time);
-                    if name.starts_with(&exact_prefix) { return true; }
+                    if name.starts_with(&exact_prefix)
+                        && inventory[&item.local_id].get(&item.time) == Some(&1)
+                    {
+                        return true;
+                    }
                     let hash = name.split('_').next().unwrap_or_default().split('.').next().unwrap_or_default();
                     if resource_hash.as_deref() == Some(hash) { return true; }
                     hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit()) && raw.content.to_lowercase().contains(hash)
@@ -1805,6 +1863,10 @@ fn prepare_upload_scoped(
                     "upload_item_path": path,
                 }));
             } else {
+                wechat_attachment_gap = attachment_index.and_then(config_runtime::WechatAttachmentIndexRead::issue);
+                wechat_missing.push(task_runtime::wechat_repair::Gap::new(
+                    &session.username, item, &message_key, wechat_attachment_gap,
+                ));
                 parts.push(serde_json::json!({
                     "conversation_id": session.username,
                     "message_key": message_key,
@@ -1852,6 +1914,15 @@ fn prepare_upload_scoped(
                         part["binding_state"] = serde_json::json!("omitted");
                     }
                     Attachment::Missing => {
+                        let key = part["message_key"]
+                            .as_str()
+                            .ok_or("无法匹配附件所属消息。")?;
+                        wechat_missing.push(task_runtime::wechat_repair::Gap::new(
+                            &session.username,
+                            item,
+                            key,
+                            None,
+                        ));
                         part["binding_state"] = serde_json::json!("missing");
                     }
                 }
@@ -1938,6 +2009,7 @@ fn prepare_upload_scoped(
                 }
                 // "全部" sends the decoded voice as an audio member; the part record above
                 // already carries the same key, and a later record for a key wins.
+                let count = parts.len();
                 if include_files {
                     if let Some(blob) = blobs.get(&item.server_id) {
                         let wav = voice::ensure_wav(private_data, account_id, item.server_id, blob);
@@ -1967,6 +2039,17 @@ fn prepare_upload_scoped(
                             }
                         }
                     }
+                }
+                if include_files && parts.len() == count {
+                    let message_key = message_keys
+                        .get(&(item.source_shard.clone(), item.local_id, item.time))
+                        .ok_or("无法匹配语音所属消息。")?;
+                    wechat_missing.push(task_runtime::wechat_repair::Gap::new(
+                        &session.username,
+                        item,
+                        message_key,
+                        None,
+                    ));
                 }
             }
             if transcripts_changed {
@@ -2042,6 +2125,8 @@ fn prepare_upload_scoped(
         avatars,
         avatar_files,
         media_files,
+        wechat_attachment_gap,
+        wechat_missing,
         voice_pending,
         voice_processed,
         latest_position,
@@ -2155,6 +2240,8 @@ fn prepare_whatsapp_upload(
         avatars: Vec::new(),
         avatar_files: Vec::new(),
         media_files: Vec::new(),
+        wechat_attachment_gap: None,
+        wechat_missing: Vec::new(),
         voice_pending: BTreeMap::new(),
         voice_processed: BTreeMap::new(),
         latest_position,
@@ -2230,6 +2317,7 @@ async fn devify_upload_preview(
         let media_root = account_root(&account_id).unwrap_or_else(|_| cache.clone());
         let voice_settings = latest.voice.clone();
         let attachments = latest.backup.attachments.clone();
+        let attachment_index = config_runtime::wechat_attachment_index(&latest, &owner);
         let private_data=local_scope::root(&data);
         let legacy_keys = load_legacy_upload_keys(&app, &space_id, &account_id, &usernames, Some((&owner.base_url, &token)), upload_epoch_at_start).await?;
         tauri::async_runtime::spawn_blocking(move || {
@@ -2248,6 +2336,7 @@ async fn devify_upload_preview(
                 &attachments,
                 &legacy_keys,
                 &private_data,
+                attachment_index,
             )
             .map(|prepared| prepared.preview)
         })
@@ -2508,6 +2597,9 @@ async fn devify_upload_selected(
         package_digest: None,
         package_client_version: None,
         verified_completion_digest: None,
+        wechat_attachment_gap: None,
+        wechat_missing: Vec::new(),
+        wechat_repair: None,
         legacy_failure_confirmed: false,
         status: "running".into(),
         message: "正在生成并上传聊天包".into(),
@@ -2616,6 +2708,7 @@ async fn devify_upload_retry_preview(
         let cache = decrypt::cache_dir(&data, &job.account_id);
         let voice_settings = latest.voice.clone();
         let attachments = latest.backup.attachments.clone();
+        let attachment_index = config_runtime::wechat_attachment_index(&latest, &owner);
         let media_root = account_root(&account_id).unwrap_or_else(|_| cache.clone());
         let private_data=local_scope::root(&data);
         let legacy_keys = load_legacy_upload_keys(&app, &job.space_id, &account_id, &scope.usernames, Some((&owner.base_url, &token)), upload_epoch_at_start).await?;
@@ -2635,6 +2728,7 @@ async fn devify_upload_retry_preview(
                 &attachments,
                 &legacy_keys,
                 &private_data,
+                attachment_index,
             )
             .map(|prepared| prepared.preview)
         })
@@ -2723,6 +2817,9 @@ fn validate_owned_job(settings: &settings::AppSettings, job: &settings::UploadJo
         || job.space_id != owner.space_id || job.scope.as_ref() != Some(scope)
         || !settings::same_service_url(&scope.base_url, &owner.base_url) {
         return Err("任务身份或上传范围已改变，请重新创建采集任务。".into());
+    }
+    if !task_runtime::wechat_repair::allowed(settings, owner, job) {
+        return Err("补传范围、备份时段或授权已改变。".into());
     }
     validate_upload_scope(settings, &owner.account_id, &owner.space_id, &scope.usernames)
 }
@@ -3092,7 +3189,7 @@ async fn devify_upload_wechat(
     let base_url_for_prepare = base_url.clone();
     let space_id_for_prepare = space_id.clone();
     trace.advance(if whatsapp_source { "upload_read_whatsapp" } else { "upload_read_wechat" });
-    let prepared = if whatsapp_source {
+    let mut prepared = if whatsapp_source {
         let account_wa = account_for_prepare.clone();
         tauri::async_runtime::spawn_blocking(move || {
             prepare_whatsapp_upload(
@@ -3112,10 +3209,13 @@ async fn devify_upload_wechat(
         let cache = decrypt::cache_dir(&data, &account_id);
         let private_data=local_scope::root(&data);
         let legacy_keys = if matches!(trigger,UploadTrigger::Scheduled) && !message_selection.is_empty() {
-            load_batch_legacy_keys(&app,&space_id,&account_id,&message_selection).await?
+            let repair = job_snapshot.wechat_repair.as_ref()
+                .map(|_| (&owner, token.as_str(), job_snapshot));
+            load_batch_legacy_keys(&app, &space_id, &account_id, &message_selection, repair).await?
         } else {load_legacy_upload_keys(&app,&space_id,&account_id,&usernames,Some((&owner.base_url,&token)),upload_epoch_at_start).await?};
         let voice_settings = current_settings.voice.clone();
         let attachments = current_settings.backup.attachments.clone();
+        let attachment_index = config_runtime::wechat_attachment_index(&current_settings, &owner);
         let names = names_for_prepare.clone();
         let base = base_url_for_prepare.clone();
         let space = space_id_for_prepare.clone();
@@ -3123,7 +3223,11 @@ async fn devify_upload_wechat(
         let data_copy = data_for_prepare.clone();
         let account_wechat = account_id.clone();
         let media_root_for_prepare = account_root(&account_id).unwrap_or_else(|_| cache.clone());
+        let repair = job_snapshot.wechat_repair.clone();
         tauri::async_runtime::spawn_blocking(move || {
+            if let Some(work) = repair {
+                work.verify_target(&cache, &legacy_keys)?;
+            }
             prepare_upload_scoped(
                 &data_copy,
                 &cache,
@@ -3139,11 +3243,18 @@ async fn devify_upload_wechat(
                 &attachments,
                 &legacy_keys,
                 &private_data,
+                attachment_index,
             )
         })
         .await
         .map_err(|e| format!("准备上传失败：{e}"))??
     };
+    if let Some(work) = &job_snapshot.wechat_repair {
+        work.limit_package(&mut prepared)?;
+    }
+    for gap in &mut prepared.wechat_missing {
+        gap.remember_range(&current_settings, &owner);
+    }
     validate_upload_batch_size(prepared.preview.message_count)?;
     verify_upload_preview(
         expected_fingerprint.as_deref(),
@@ -3163,6 +3274,8 @@ async fn devify_upload_wechat(
         avatars,
         avatar_files,
         media_files,
+        wechat_attachment_gap,
+        wechat_missing,
         voice_pending,
         voice_processed,
         ..
@@ -3268,6 +3381,10 @@ async fn devify_upload_wechat(
             return Err("无法确认服务端是否已有批次，请核对后重新创建采集任务。".into());
         }
         let job = current.upload_queue.iter_mut().find(|item| item.id == job_id).ok_or("找不到上传任务。")?;
+        if matches!(trigger, UploadTrigger::Scheduled) && job.create_started == Some(false) {
+            job.wechat_attachment_gap = wechat_attachment_gap;
+            job.wechat_missing = wechat_missing;
+        }
         job.create_started = Some(true);
         job.create_key = Some(key.clone());
         job.package_digest = Some(digest.clone());
@@ -5098,6 +5215,7 @@ async fn reconcile_owned_job(data: &Path, owner: &settings::UploadOwner, token: 
             isolated.sync.owners.entry(owner.account_id.clone()).or_insert_with(|| owner.clone());
             apply_completed_history_baselines(&mut isolated);
             apply_completed_uploads(&mut isolated);
+            task_runtime::wechat_repair::remember_windows(&mut isolated, owner, Some(&current.sync));
         }
         // Only a fresh successful remote owner/status check can create this marker.
         let completion_digest = if state == "completed" {
@@ -5119,6 +5237,7 @@ async fn reconcile_owned_job(data: &Path, owner: &settings::UploadOwner, token: 
         live.voice_processed = processed.voice_processed.clone();
         live.voice_pending = processed.voice_pending.clone();
         if state == "completed" && can_apply {
+            task_runtime::wechat_repair::confirm(current, owner, index, &batch);
             if let Some(source) = current.runtime.sources.get_mut(&owner.account_id) {
                 if source.owner.as_ref().is_some_and(|old| config_runtime::same_principal(old, owner)) {
                     task_runtime::note_confirmed_backup(source, &snapshot.id, ingested_messages);
@@ -5188,6 +5307,9 @@ fn sync_job(
         package_digest: None,
         package_client_version: None,
         verified_completion_digest: None,
+        wechat_attachment_gap: None,
+        wechat_missing: Vec::new(),
+        wechat_repair: None,
         legacy_failure_confirmed: false,
         status: "running".into(),
         message: "正在生成并上传聊天包".into(),

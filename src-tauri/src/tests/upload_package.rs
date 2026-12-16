@@ -257,7 +257,7 @@ fn upload_reads_image_from_account_not_database_cache() {
 }
 
 #[test]
-fn colliding_image_uses_wechat_resource_identity() {
+fn colliding_image_uses_only_a_verified_wechat_resource_index() {
     let cache = tempfile::tempdir().unwrap();
     let account = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(cache.path().join("session")).unwrap();
@@ -298,22 +298,28 @@ fn colliding_image_uses_wechat_resource_identity() {
         bytes,
     )
     .unwrap();
-    let result = prepare_upload_with_voice(
-        cache.path(),
-        cache.path(),
-        account.path(),
-        "account",
-        "7",
-        "https://example.test",
-        &["person".into()],
-        None,
-        None,
-        &BTreeMap::new(),
-        &settings::VoiceUploadSettings::default(),
-        "images",
-        &LegacyUploadKeys::new(),
-    )
-    .unwrap();
+    use config_runtime::WechatAttachmentIndexRead::{NotFound, Readable, Unreadable};
+    let prepare = |index, attachments: &str| {
+        prepare_upload_scoped(
+            cache.path(),
+            cache.path(),
+            account.path(),
+            "account",
+            "7",
+            "https://example.test",
+            &["person".into()],
+            None,
+            None,
+            &BTreeMap::new(),
+            &settings::VoiceUploadSettings::default(),
+            attachments,
+            &LegacyUploadKeys::new(),
+            cache.path(),
+            Some(index),
+        )
+        .unwrap()
+    };
+    let result = prepare(Readable, "images");
     let first = result
         .parts
         .iter()
@@ -326,6 +332,102 @@ fn colliding_image_uses_wechat_resource_identity() {
         .find(|p| p["kind"] == "image" && p["message_key"] == "srv:202")
         .unwrap();
     assert_eq!(second["binding_state"], "missing");
+
+    for index in [
+        NotFound,
+        Unreadable(config_runtime::WechatRecoveryReason::Authorization),
+    ] {
+        let result = prepare(index, "images");
+        assert_eq!(result.messages.len(), 2);
+        assert!(
+            result.media_files.is_empty(),
+            "do not bind images using a stale cache"
+        );
+        let first = result
+            .parts
+            .iter()
+            .find(|part| part["message_key"] == "srv:101" && part["kind"] == "image")
+            .unwrap();
+        assert_eq!(first["binding_state"], "missing");
+        assert_eq!(result.wechat_attachment_gap, index.issue());
+        assert_eq!(result.wechat_missing.len(), 2);
+        let gap = result
+            .wechat_missing
+            .into_iter()
+            .find(|gap| serde_json::to_value(gap).unwrap()["key"] == "srv:101")
+            .unwrap();
+        let work = task_runtime::wechat_repair::Work::Attachment(gap);
+        let mut keys = LegacyUploadKeys::new();
+        assert!(work.verify_target(cache.path(), &keys).is_err());
+        keys.entry("person".into())
+            .or_default()
+            .stable
+            .insert("srv:101".into());
+        work.verify_target(cache.path(), &keys).unwrap();
+        let row = query::upload_page(cache.path(), "person", None, None, None, 1)
+            .unwrap()
+            .remove(0);
+        let selection = BTreeMap::from([(
+            "person".into(),
+            vec![settings::MessageRef {
+                local_id: row.local_id,
+                time: row.time,
+                source_shard: row.source_shard,
+            }],
+        )]);
+        let mut package = prepare_upload_scoped(
+            cache.path(),
+            cache.path(),
+            account.path(),
+            "account",
+            "7",
+            "https://example.test",
+            &["person".into()],
+            None,
+            None,
+            &selection,
+            &settings::VoiceUploadSettings::default(),
+            "images",
+            &keys,
+            cache.path(),
+            Some(Readable),
+        )
+        .unwrap();
+        work.limit_package(&mut package).unwrap();
+        assert_eq!(package.parts.len(), 1);
+        assert_eq!(package.parts[0]["message_key"], "srv:101");
+        assert_eq!(package.parts[0]["kind"], "image");
+        assert_eq!(package.media_files.len(), 1);
+        assert!(package.covered.is_empty());
+    }
+    let text = prepare(
+        Unreadable(config_runtime::WechatRecoveryReason::Authorization),
+        "text",
+    );
+    assert_eq!(text.messages.len(), 2);
+    assert!(text.parts.iter().all(|part| part["kind"] == "text"));
+    assert!(text.media_files.is_empty());
+    assert!(text.wechat_attachment_gap.is_none());
+    assert!(text.wechat_missing.is_empty());
+
+    rusqlite::Connection::open(cache.path().join("message/message_1.db"))
+        .unwrap()
+        .execute(&format!("UPDATE {table} SET create_time = 100"), [])
+        .unwrap();
+    std::fs::rename(
+        image_dir.join("abc12345678901234567890123456789.dat"),
+        image_dir.join("1_100_shared.dat"),
+    )
+    .unwrap();
+    let same_second = prepare(
+        Unreadable(config_runtime::WechatRecoveryReason::Authorization),
+        "images",
+    );
+    assert_eq!(same_second.messages.len(), 2);
+    assert!(
+        same_second.media_files.is_empty(),
+        "a shared timestamp and local id do not identify the image"
+    );
 }
 
 /// The WhatsApp prepare step must produce the same envelope the WeChat one does: one

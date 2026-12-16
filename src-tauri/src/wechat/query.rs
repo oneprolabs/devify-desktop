@@ -954,7 +954,9 @@ fn message_shards(cache: &Path) -> Vec<PathBuf> {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    (name.starts_with("message") || name.starts_with("biz_message_")) && name.ends_with(".db")
+                    name != "message_resource.db"
+                        && (name.starts_with("message") || name.starts_with("biz_message_"))
+                        && name.ends_with(".db")
                 })
                 .collect()
         })
@@ -971,7 +973,10 @@ fn upload_message_shards(cache: &Path) -> Result<Vec<PathBuf>, String> {
     for entry in entries {
         let entry = entry.map_err(|error| format!("读取备份消息分片失败：{error}"))?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if (name.starts_with("message") || name.starts_with("biz_message_")) && name.ends_with(".db") {
+        if name != "message_resource.db"
+            && (name.starts_with("message") || name.starts_with("biz_message_"))
+            && name.ends_with(".db")
+        {
             shards.push(entry.path());
         }
     }
@@ -2817,7 +2822,7 @@ pub fn chat_present(cache:&Path,username:&str)->Result<bool,String>{
     let table=format!("Msg_{}",md5_hex(username));let mut count=0;
     for entry in entries {
         let entry=entry.map_err(|e|e.to_string())?;let name=entry.file_name().to_string_lossy().to_string();
-        if !(name.starts_with("message_") || name.starts_with("biz_message_")) || !name.ends_with(".db") {continue;}
+        if name == "message_resource.db" || !(name.starts_with("message_") || name.starts_with("biz_message_")) || !name.ends_with(".db") {continue;}
         count+=1;if count>64{return Err("本地消息分片过多，请缩小读取范围。".into());}
         let c=open_readonly(&entry.path())?;
         let present:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[&table],|r|r.get(0)).map_err(|e|format!("本地消息库无法读取：{e}"))?;

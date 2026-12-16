@@ -5,7 +5,31 @@ import { desktopInvoke } from '../../shared/api/desktopInvoke';
 import type { WechatRecoveryReason } from '../connectors/wechat/nativeTypes';
 
 export type RuntimeJob = { id: string; account_id: string; status: string; message: string; updated_at: string; batch_id?: number; kind?:'summary';title?:string;engine?:string;caller?:string;initiator_id?:number;summary_progress?: { completed: number; total: number } | null;scope?: { usernames: string[]; message_selection?: Record<string, unknown[]> } };
-export type RuntimeSource = { account_id: string; platform: string; setup_complete: boolean; backup_enabled: boolean; backup_needs_keys?: boolean; recovery_reason?: WechatRecoveryReason | null; recovery_phase?: 'idle' | 'submitted' | 'checking' | 'failed' | 'recovered' | 'backup_succeeded'; wizard_step?: 'sessions' | 'backup' | null };
+export type WechatProgress = {
+  phase: 'idle' | 'paused' | 'waiting' | 'checking' | 'uploading' | 'parsing' | 'failed' | 'partial' | 'verified';
+  total: number | null;
+  remaining: number;
+  skipped: number;
+  limited: boolean;
+  checked: number | null;
+  missing: number | null;
+  attachments: number | null;
+  restored: number;
+  last_success: number | null;
+  uploading: number;
+  parsing: number;
+  failed: number;
+  error: string | null;
+};
+export type RuntimeSource = {
+  wechat_progress?: WechatProgress | null;
+  account_id: string; platform: string; setup_complete: boolean; backup_enabled: boolean;
+  backup_needs_keys?: boolean; recovery_reason?: WechatRecoveryReason | null;
+  recovery_phase?: 'idle' | 'submitted' | 'checking' | 'failed' | 'recovered' | 'backup_succeeded';
+  attachment_index_issue?: WechatRecoveryReason | null;
+  attachment_backfill_needed?: boolean;
+  wizard_step?: 'sessions' | 'backup' | null;
+};
 export type TaskRuntime = { context?: string | null; revision?: number; sources?: RuntimeSource[]; paused: boolean; running: boolean; pending_config: number; error?: string | null; jobs: RuntimeJob[] };
 let snapshot: TaskRuntime = { paused: true, running: false, pending_config: 0, jobs: [] };
 const subscribers = new Set<(value: TaskRuntime) => void>();

@@ -58,6 +58,27 @@ For browser and native checks, follow [Connector E2E](../scripts/CONNECTOR_E2E.m
 Report simulated browser tests, packaged smoke checks and real server E2E separately.
 Use Dev and the development service for routine testing.
 
+### WeChat backup recovery
+
+The scheduled backup reads message shards independently of the optional
+attachment index. Missing parts are recorded by account, space, device,
+conversation, message and part. A repair sends one part only after checking
+the local row and cloud message key. It never advances the live cursor.
+A duplicate message receipt and an accepted media item with a matching
+digest are required before retiring a gap.
+
+History checks use the selected conversations, saved initial ranges (seven
+days if absent) and confirmed cursor time. A custom end date limits only
+the initial export. If the original cursor falls after that date, the next
+range starts one second after that cursor. This keeps excluded history out
+of repairs. For older settings without the original cursor, the first
+observed cursor is the conservative boundary. Confirmed per-message gaps
+remain eligible under the same selection. Each idle step checks up to 100
+messages and reads one extra row for pagination. New messages take priority.
+After an upload, the same page is checked again against cloud keys.
+Skipped conversations do not count as verified. The Tasks view can request
+another check within the existing backup schedule and permissions.
+
 ## Code layout
 
 - `src/app/`: application shell and navigation.

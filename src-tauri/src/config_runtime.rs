@@ -31,6 +31,8 @@ pub struct Source {
     pub last_run_at: Option<String>,
     pub key_recovery_pending: bool,
     pub wechat_key_failure: Option<WechatKeyFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) wechat_attachment_index: Option<WechatAttachmentIndexRead>,
     /// Pauses saved before classified recovery get one review, then follow retry_after.
     #[serde(default)]
     pub recovery_review: u32,
@@ -74,6 +76,47 @@ pub enum WechatRecoveryReason {
     PersistentAuth,
     Authorization,
     Permission,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WechatAttachmentIndexRead {
+    NotFound,
+    Readable,
+    Unreadable(WechatRecoveryReason),
+}
+
+impl WechatAttachmentIndexRead {
+    pub(crate) fn issue(self) -> Option<WechatRecoveryReason> {
+        match self {
+            Self::Unreadable(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn wechat_attachment_index(
+    value: &AppSettings,
+    owner: &UploadOwner,
+) -> Option<WechatAttachmentIndexRead> {
+    let source = value.runtime.sources.get(&owner.account_id)?;
+    source
+        .owner
+        .as_ref()
+        .filter(|old| same_principal(old, owner))?;
+    if let Some(failure) = source
+        .wechat_key_failure
+        .as_ref()
+        .filter(|failure| failure.database == crate::wechat::resource_recovery::DATABASE)
+    {
+        // Jobs prepared before the old source pause is reviewed must not use its stale index.
+        return Some(WechatAttachmentIndexRead::Unreadable(
+            failure
+                .reason
+                .unwrap_or(WechatRecoveryReason::PersistentAuth),
+        ));
+    }
+    source.wechat_attachment_index
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

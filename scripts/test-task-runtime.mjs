@@ -92,3 +92,24 @@ tree = render();
 assert.match(text(tree), /服务端已解析本次续传的消息/);
 assert.doesNotMatch(text(tree), /图片和附件已纳入/);
 console.log('Task page preserves identity and distinguishes WeChat recovery, permission, key update and confirmed upload');
+
+const progress = {
+  phase: 'checking', total: 6, limited: true, skipped: 1, remaining: 4, checked: 100, missing: 2, attachments: 3,
+  restored: 1, uploading: 0, parsing: 2, failed: 0, last_success: null, error: null,
+};
+runtime = {...runtime, paused:false, sources:[{...source, recovery_phase:'backup_succeeded', wechat_progress:progress}]};
+tree = render();
+assert.match(text(tree), /正在核对微信历史消息/);
+assert.match(text(tree), /剩余 4/);
+assert.match(text(tree), /未补齐附件 3 个/);
+assert.doesNotMatch(text(tree), /已核对已知范围|微信消息备份已恢复/);
+await all(tree).find(node => node.props?.children === '核对微信备份').props.onAction();
+assert.equal(calls.at(-1), 'wechat_backup_retry');
+assert.match(text(tree), /会话已核对 1 \/ 6/);
+assert.match(text(tree), /未能核对 1 个会话/);
+assert.match(text(tree), /仅核对已知范围/);
+progress.limited = false;
+progress.skipped = 0;
+progress.phase = 'verified';
+progress.remaining = progress.attachments = progress.missing = progress.parsing = 0;
+assert.match(text(render()), /已核对已知范围/);
