@@ -98,13 +98,28 @@ pub fn bridge_listen_allowed(app_data: &Path) -> bool {
         || entitlements::agent_access(app_data, &base_url)
 }
 
+type Sessions = Arc<Mutex<HashMap<String, broadcast::Sender<String>>>>;
+
 #[derive(Clone)]
 struct AppState {
     app_data: PathBuf,
     token: Option<String>,
     base_url: String,
     next_session: Arc<AtomicU64>,
-    sessions: Arc<Mutex<HashMap<String, broadcast::Sender<String>>>>,
+    sessions: Sessions,
+}
+
+struct SessionRegistration {
+    id: String,
+    sessions: Sessions,
+}
+
+impl Drop for SessionRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.remove(&self.id);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -277,40 +292,63 @@ fn arguments<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, String
         .map_err(|error| format!("工具参数无效：{error}"))
 }
 
-async fn call_tool(app_data: &Path, name: &str, params: &Value) -> Value {
+async fn call_tool(
+    app_data: &Path,
+    name: &str,
+    params: &Value,
+    completion: &mut cloud::CompletionAttempt<'_>,
+) -> Value {
     let started = std::time::Instant::now();
-    let response = tool_response(app_data, name, params).await;
+    let response = tool_response(app_data, name, params, completion).await;
     let (outcome, reason) = if response["isError"] == true {
         (Outcome::Failure, "tool_failed")
     } else {
         (Outcome::Success, "none")
     };
-    let stage = if cloud::operation(name).is_some() { "mcp_cloud_query" } else { "mcp_chat_query" };
+    let stage = if name == cloud::COMPLETE_EVENT_TOOL {
+        "mcp_event_complete"
+    } else if cloud::operation(name).is_some() {
+        "mcp_cloud_query"
+    } else {
+        "mcp_chat_query"
+    };
     let _ = flow::record(app_data, stage, "mcp", &flow::id(), outcome, reason, Some(flow::elapsed(started)));
     response
 }
 
-async fn tool_response(app_data: &Path, name: &str, params: &Value) -> Value {
-    if let Some(operation) = cloud::operation(name) {
+async fn tool_response(
+    app_data: &Path,
+    name: &str,
+    params: &Value,
+    completion: &mut cloud::CompletionAttempt<'_>,
+) -> Value {
+    let response = if name == cloud::COMPLETE_EVENT_TOOL {
+        match arguments::<cloud::CompleteEventArgs>(params) {
+            Ok(args) => cloud::complete_event(app_data, args, completion).await,
+            Err(error) => Err(cloud::Error::from(error).not_submitted()),
+        }
+    } else if let Some(operation) = cloud::operation(name) {
         let args = match arguments::<cloud::Args>(params) {
             Ok(args) => args,
             Err(error) => return tool_error(error),
         };
-        return match cloud::read(app_data, operation, args).await {
-            Ok(value) => result(value),
-            Err(error) => {
-                let mut value = result(error.json());
-                value["isError"] = json!(true);
-                value
-            }
-        };
+        cloud::read(app_data, operation, args).await
+    } else {
+        let data = app_data.to_path_buf();
+        let name = name.to_owned();
+        let params = params.clone();
+        return tokio::task::spawn_blocking(move || call_chat_tool(&data, &name, &params))
+            .await
+            .unwrap_or_else(|_| tool_error("内部读取任务失败。"));
+    };
+    match response {
+        Ok(value) => result(value),
+        Err(error) => {
+            let mut value = result(error.json());
+            value["isError"] = json!(true);
+            value
+        }
     }
-    let data = app_data.to_path_buf();
-    let name = name.to_owned();
-    let params = params.clone();
-    tokio::task::spawn_blocking(move || call_chat_tool(&data, &name, &params))
-        .await
-        .unwrap_or_else(|_| tool_error("内部读取任务失败。"))
 }
 
 fn call_chat_tool(app_data: &Path, name: &str, params: &Value) -> Value {
@@ -337,7 +375,11 @@ fn rpc_error(request: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": request.get("id").cloned().unwrap_or(Value::Null), "error": {"code": code, "message": message}})
 }
 
-async fn handle_rpc(app_data: &Path, request: Value) -> Option<Value> {
+async fn handle_rpc(
+    app_data: &Path,
+    request: Value,
+    completion: &mut cloud::CompletionAttempt<'_>,
+) -> Option<Value> {
     let method = request.get("method")?.as_str()?;
     let has_id = request.get("id").is_some();
     if method == "notifications/initialized" || method == "notifications/cancelled" {
@@ -350,7 +392,7 @@ async fn handle_rpc(app_data: &Path, request: Value) -> Option<Value> {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "wechat-devify-bridge", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "聊天工具只读本机白名单缓存；云端工具复用桌面登录读取当前空间已有待办、报告和主题，属于远程读取，不触发生成或修改。"
+                "instructions": "聊天与云端查询只读。唯一的写入工具 aimychats_complete_event 只在用户明确要求时，将当前桌面登录空间内已确认的单条事件标记为完成；不删除或触发生成。"
             }),
         ),
         "ping" => rpc_response(&request, json!({})),
@@ -360,7 +402,10 @@ async fn handle_rpc(app_data: &Path, request: Value) -> Option<Value> {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(rpc_error(&request, -32602, "tools/call 缺少 name。"));
             };
-            rpc_response(&request, call_tool(app_data, name, &params).await)
+            if name == cloud::COMPLETE_EVENT_TOOL && request.get("id").is_none_or(Value::is_null) {
+                return None; // The mutation must have a response, not a notification.
+            }
+            rpc_response(&request, call_tool(app_data, name, &params, completion).await)
         }
         "shutdown" => rpc_response(&request, Value::Null),
         _ => rpc_error(&request, -32601, "方法不存在。"),
@@ -379,14 +424,23 @@ async fn sse(
     let (sender, receiver) = broadcast::channel(32);
     if let Ok(mut sessions) = state.sessions.lock() {
         sessions.insert(session_id.clone(), sender);
+    } else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "无法注册 SSE 会话。").into_response();
     }
     let endpoint = format!("/messages?sessionId={session_id}");
+    let registration = SessionRegistration {
+        id: session_id,
+        sessions: state.sessions,
+    };
     let initial = tokio_stream::once(Ok::<Event, Infallible>(
         Event::default().event("endpoint").data(endpoint),
     ));
     let messages = BroadcastStream::new(receiver)
         .filter_map(|message| message.ok())
-        .map(|message| Ok::<Event, Infallible>(Event::default().event("message").data(message)));
+        .map(move |message| {
+            let _registration = &registration; // Keep the registration until the response stream drops.
+            Ok::<Event, Infallible>(Event::default().event("message").data(message))
+        });
     Sse::new(initial.chain(messages))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
         .into_response()
@@ -404,15 +458,27 @@ async fn messages(
     let Some(session_id) = query.session_id else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "缺少 sessionId。"}))).into_response();
     };
+    let is_completion =
+        request["method"] == "tools/call" && request["params"]["name"] == cloud::COMPLETE_EVENT_TOOL;
     let sender = state.sessions.lock().ok().and_then(|sessions| sessions.get(&session_id).cloned());
     let Some(sender) = sender else {
+        if is_completion {
+            return cloud_response(Err(cloud::CompletionAttempt::default().disconnected()));
+        }
         return (StatusCode::NOT_FOUND, Json(json!({"error": "SSE 会话不存在或已过期。"}))).into_response();
     };
+    let mut completion = cloud::CompletionAttempt::for_session(&sender);
+    if is_completion && sender.receiver_count() == 0 {
+        return cloud_response(Err(completion.disconnected()));
+    }
     let app_data = state.app_data.clone();
-    let response = handle_rpc(&app_data, request).await
+    let response = handle_rpc(&app_data, request, &mut completion).await
         .map(|value| serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()));
     if let Some(response) = response {
         if sender.send(response).is_err() {
+            if is_completion {
+                return cloud_response(Err(completion.disconnected()));
+            }
             return (StatusCode::GONE, Json(json!({"error": "SSE 客户端已断开。"}))).into_response();
         }
     }
@@ -426,11 +492,10 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
     Json(json!({"ok": true, "service": "wechat-devify-bridge", "protocol": "mcp-sse"})).into_response()
 }
 
-/* ── read-only REST adapter ─────────────────────────────────────────────────── */
+/* ── local REST adapter ─────────────────────────────────────────────────────── */
 //
-// Same handlers as the MCP tools, exposed as plain HTTP so a small CLI (or curl)
-// can read chats without an MCP client. Read-only, loopback by default, and the
-// same whitelist/token checks apply.
+// Same read and completion handlers as MCP, exposed as plain HTTP for the CLI.
+// Loopback by default; the same whitelist/token checks apply.
 
 fn api_ok(result: Result<Value, String>) -> Response {
     match result {
@@ -528,7 +593,23 @@ async fn api_cloud(
     if !authorized(&headers, &state.token) {
         return api_unauthorized();
     }
-    match cloud::read(&state.app_data, &operation, args).await {
+    cloud_response(cloud::read(&state.app_data, &operation, args).await)
+}
+
+async fn api_cloud_complete_event(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(args): Json<cloud::CompleteEventArgs>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return api_unauthorized();
+    }
+    let mut completion = cloud::CompletionAttempt::default();
+    cloud_response(cloud::complete_event(&state.app_data, args, &mut completion).await)
+}
+
+fn cloud_response(response: Result<Value, cloud::Error>) -> Response {
+    match response {
         Ok(value) => ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response(),
         Err(error) => (
             StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -541,7 +622,7 @@ async fn api_cloud(
 
 /* ── agent access kit ───────────────────────────────────────────────────────── */
 //
-// The Agent 集成 → 工具接入 prompt downloads the read-only CLI and the SKILL.md documents from
+// The Agent 集成 → 工具接入 prompt downloads the CLI and the SKILL.md documents from
 // these routes. They never expose chat data; the token rule is the same as `/api/*`.
 
 #[derive(Deserialize, Default)]
@@ -816,6 +897,7 @@ pub async fn start(
         .route("/api/search", get(api_search))
         .route("/api/digest", post(api_digest))
         .route("/api/cloud/:operation", get(api_cloud))
+        .route("/api/cloud/event-complete", post(api_cloud_complete_event))
         .route("/agent/manifest", get(agent_manifest))
         .route(access::CLI_DOWNLOAD, get(agent_cli))
         .route(access::LEGACY_CLI_DOWNLOAD, get(agent_cli))
@@ -828,7 +910,7 @@ pub async fn start(
         Ok(listener) => listener,
         Err(error) => {
             let _ = flow::record(&diagnostic_root, "agent_listener", "desktop", &listener_id, Outcome::Failure, "bind_failed", None);
-            let error = format!("本机只读服务监听失败：{error}");
+            let error = format!("本机 Agent 服务监听失败：{error}");
             if let Some(ready) = ready {
                 let _ = ready.send(Err(error.clone()));
             }
@@ -839,7 +921,7 @@ pub async fn start(
         let _ = ready.send(Ok(()));
     }
     let _ = flow::record(&diagnostic_root, "agent_listener", "desktop", &listener_id, Outcome::Success, "listening", None);
-    eprintln!("wechat read-only service listening on http://{bind}");
+    eprintln!("AIMyChats Agent service listening on http://{bind}");
     let served = match shutdown {
         Some(stop) => {
             axum::serve(listener, app)
@@ -850,7 +932,7 @@ pub async fn start(
         }
         None => axum::serve(listener, app).await,
     };
-    served.map_err(|error| format!("本机只读服务退出：{error}"))
+    served.map_err(|error| format!("本机 Agent 服务退出：{error}"))
 }
 
 pub async fn run_from_env() -> Result<(), String> {

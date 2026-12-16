@@ -1,11 +1,11 @@
 ---
 name: aimychats
-description: 通过桌面 AIMyChats 只读查询微信、WhatsApp 聊天原文，并从原文整理新的总结。已有事件、待办和报告默认交给 aimychats-cloud；仅安装桌面 Skill 时可通过已登录客户端读取已有待办、报告及主题。
+description: 用户要通过桌面 AIMyChats 查微信或 WhatsApp 原文、从聊天整理新总结，或关闭已生成的事件（标记完成）时使用。已有事件、待办和报告的查询默认交给 aimychats-cloud；仅装桌面 Skill 时可查当前空间的待办、报告及主题。
 ---
 
 # AIMyChats
 
-用 `aimychats-cli` 通过 AIMyChats 读取当前允许访问的本机聊天记录及当前空间已有云端结果。不要直接读取 SQLite 文件、扫描微信目录或猜测数据库结构。
+用 `aimychats-cli` 通过 AIMyChats 读取获准的本机聊天和当前空间已有云端结果。唯一写入操作是把用户明确指定的单条云端事件标记为完成。不要直接读取 SQLite 文件、扫描微信目录或猜测数据库结构。
 
 ## 先按请求选择来源
 
@@ -14,6 +14,7 @@ description: 通过桌面 AIMyChats 只读查询微信、WhatsApp 聊天原文�
 | 查聊天、看原话、根据聊天整理新总结或日报 | 桌面 `aimychats`，读取微信或 WhatsApp 原文。 |
 | 查事件、查待办、查已经生成的报告 | 已安装且配置的 `aimychats-cloud`，查询用户所指的账号和空间中的云端结果。 |
 | 查已有事件并核对聊天原文 | 先用 `aimychats-cloud` 找事件，再用桌面 `aimychats` 查对应原文，分别标明来源。 |
+| 关闭已生成的事件、把事件标记为完成 | 桌面 `aimychats`，只对当前客户端登录空间内确认的单条事件执行。 |
 
 - 用户明确指定本机或云端时按指定来源查询。云端 Skill 已配置但连接失败、权限不足或结果为空时，说明该来源的结果，不自动改用另一来源。账号或空间无法确认时，先请用户确认。
 - 只安装了桌面 Skill 时，可按下文通过客户端查询其当前登录空间已有的待办、报告和主题报告，并标明来源。桌面 Skill 没有直接查事件的工具。用户明确要查已有云端事件时，提示使用 `aimychats-cloud`。
@@ -25,7 +26,7 @@ Skills 只连接 AIMyChats 的统一本机接口。本机聊天当前支持微�
 
 ## 前置条件
 
-1. 桌面应用「AIMyChats」正在运行（会自带只读服务，默认 `http://127.0.0.1:18765`）。
+1. 桌面应用「AIMyChats」正在运行（自带本机服务，正式版默认 `http://127.0.0.1:18765`）。
 2. `aimychats-cli` 已通过 AIMyChats「智能体集成」页安装。使用安装时绑定的完整入口，包括应用数据目录和服务地址，无需依赖 PATH。
    只有旧安装且没有绑定完整入口时，可以用同一 AIMyChats 安装提供的兼容命令 `wxq` 替代下文的命令名。
 3. 需要更新到最新时，在「智能体集成」重新安装 Skills 即可；已存在的 `SKILL.md` 会先备份。
@@ -76,7 +77,7 @@ Skills 只连接 AIMyChats 的统一本机接口。本机聊天当前支持微�
 
 ## 备注
 
-`aimychats-cli` 只读，不解密、不写入、不发邮件；每次请求都由本机服务重新读取客户端设置并校验访问范围。`digest.todo` 是聊天规则素材，不是应用已生成的“我的待办”。用户已配置并验证本机 MCP 接入且明确选择使用时，可用同一服务的 MCP 工具
+聊天命令只读，不解密、不写入聊天数据、不发邮件；每次请求都由本机服务校验访问范围。`digest.todo` 是聊天规则素材，不是应用已生成的“我的待办”。用户已配置并验证本机 MCP 接入且明确选择使用时，可用同一服务的 MCP 工具
 `aimychats_list_accounts` / `aimychats_get_policy` / `aimychats_list_sessions` / `aimychats_get_messages` / `aimychats_search_messages` / `aimychats_digest`
 （`http://127.0.0.1:18765/sse`），新工具统一使用 `aimychats_` 前缀；旧 `wechat_` 名称仅作兼容，规则与上述完全一致。
 
@@ -96,11 +97,11 @@ Skills 只连接 AIMyChats 的统一本机接口。本机聊天当前支持微�
 
 ## 通过桌面入口读取已有待办与云端报告
 
-仅在用户明确选择桌面入口，或只安装桌面 Skill 时使用本节。
+仅在用户明确选择桌面入口、只安装桌面 Skill，或为用户明确要求的事件完成操作定位目标时使用本节。
 
 先用安装时绑定的本机入口执行 `aimychats-cli health`，再执行 `aimychats-cli cloud-context --json`，发现 **当前** `space_id`、服务地址和接口限制。下面的 SPACE 和 ID 必须使用真实返回值，不猜 ID，不传服务端 URL。聊天来源 `--account` 不是云端空间。退出登录、切换服务／账号／空间后，重新发现上下文；不要使用旧结果或自行切换环境。
 
-所有云端命令只读，数据来自当前客户端已登录的服务。只有 HTTP GET 数据查询，没有生成、完成待办、创建主题、上传、订阅或调度修改。空列表是成功但无结果；queued / partial / failed 是已有结果状态，不得自动重试生成；401 / 403 / 404 必须原样报告，不能当作空列表。
+下列云端查询只读，数据来自当前客户端已登录的服务。空列表是成功但无结果；queued / partial / failed 是已有结果状态，不得自动重试生成；401 / 403 / 404 必须原样报告，不能当作空列表。
 
 | 用途 | CLI | MCP 工具 |
 |---|---|---|
@@ -129,6 +130,17 @@ MCP 列表与详情同样传 `space_id`；详情和主题报告传 `id`。CLI �
 - “我的未完成待办”：先 cloud-context → todos（my_todo + unfinished）→ 使用列表里的 id 调用 todo。保留 viewer_relevance、status、content、evidence、note_ids 等服务端字段；证据引用不代表已读取证据原文，不自行展开整个历史。
 - “已经生成的上周周报”：先 reports 分页定位标题和实际 reporting period → report 获取 `item.body`、`item.sections` 和生成状态。类型以服务端字段为准；旧报告只有标题时说明依据标题识别，不伪造结构化类型。
 - “合同跟进主题的报告”：先 topics 找到真实主题 ID → topic 读取订阅配置 → topic-reports 找到该主题报告 ID → report 获取完整正文。订阅 instruction/period 是配置，不能当作已生成报告正文；报告归属以 source_info.subscription_id 为准。
+
+## 关闭一条已生成的事件
+
+“关闭”只表示将云端已有事件设为 `done`，不会删除事件、改正文或证据，也不会停止以后自动生成。和桌面手动「标记完成」一样，复用当前登录身份，最终编辑权限由服务端按具体事件校验，不需要额外套餐或 Token。只查询、总结或推断出事情已完成时，不调用写入。批量完成和重新打开不支持。
+
+1. 用户明确要求关闭时，用桌面绑定入口执行 `cloud-context --json`，确认当前空间及 `can_complete_event: true`。该字段只表示桌面入口允许发起请求，并不证明特定事件可编辑，也不代表用户同意。账号、空间、服务或接入条件无法确认时，说明原因并停止；不要切到其他账号或用云端 Skill 代写。
+2. 有明确 ID 时，用 `todo --space SPACE --id ID --json` 核对同一空间的详情；只有名字时，先按关键词查 `todos`（不加完成状态或个人分类过滤），结合返回的标题、时间和 ID 定位。尚有未检查的匹配页时，不能把第一页的一条当成唯一结果。遇到同名、多条候选或不能确认唯一目标，先请用户确认具体哪条，不写入。无结果也不写入。即使 ID 来自 `aimychats-cloud`，也要通过桌面详情核对。
+3. `todo` 返回 `status: done` 时告诉用户已完成，不写入。否则使用同一事件详情返回的 `completion_ref`，不要猜测。缺少引用时不写入；若有 `completion_error`，说明无法确认事件身份或版本。引用只绑定事件身份和版本，不是用户授权。切换账号、服务或空间后，旧引用不再可用。
+4. 确认后执行 `aimychats-cli complete-event --space SPACE --id ID --completion-ref REF --json`，或调用本机 MCP `aimychats_complete_event`，参数为 `space_id`、`id` 和 `completion_ref`。收到匹配 ID 的 `item.status: done` 后，按 `outcome`（`completed` 或 `already_done`）汇报标题、ID 和完成状态，不展示引用或凭据。
+5. `event_changed` 表示事件已有新进展或内容已变：展示变更后的详情并请用户重新确认，不能拿新引用直接关闭。`completion_not_submitted` 或 `event_version_unavailable` 表示本次未提交修改；`completion_rejected` 则如实说明服务端拒绝原因。上述情况均不自动提交。
+6. 收到 `completion_unconfirmed`，或调用关闭后因超时、断连而拿不到结果时，用原绑定入口执行一次 `aimychats-cli todo --space SPACE --id ID --completion-ref REF --json`；若用 MCP，以原 `space_id`、`id` 和 `completion_ref` 调用一次 `aimychats_get_todo`。客户端会核对原服务、账号、空间和事件身份，不要求版本相同。核验返回 `done` 就告诉用户事件已完成；仍未完成或无法核验则说明结果未确认。不要再次提交关闭请求，也不要用其他账号或入口代查。若仅是原 MCP 会话掉线，可重连同一个桌面入口做这次只读核验。
 
 ## 服务端契约限制（客户端不修改服务端）
 

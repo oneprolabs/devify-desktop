@@ -1,5 +1,5 @@
 export const en: Record<string, string> = {
-  "仅读取已有结果，不会生成报告、完成待办或修改订阅。云端结果属于远程读取。": "Existing results only. Reading does not generate reports, complete to-dos or change subscriptions. Cloud results are remote reads.",
+  "查询只读取已有结果，不会生成报告或修改订阅。只有在你明确要求时才会请求完成指定事件，服务端用当前桌面账号校验编辑权限。": "Queries only read existing results. They do not generate reports or change subscriptions. An event completion is requested only when you explicitly ask. The server checks edit permission using the current desktop account.",
   "通过 AIMyChats 列出我的未完成待办，打开第一条详情并保留证据引用。": "Use AIMyChats to list my incomplete to-dos, open the first item and retain evidence references.",
   "通过 AIMyChats 打开已经生成的上周周报，并查看「合同跟进」主题的已有报告，不要重新生成。": "Use AIMyChats to open last week’s existing weekly report and existing reports for the Contract follow-up topic. Do not regenerate them.",
 

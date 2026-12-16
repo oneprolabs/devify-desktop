@@ -91,7 +91,7 @@ independently of the six existing direct-summary adapters. Only executable/app e
 counts as a detected host; configuration residue or Skill files alone do not.
 
 Native direct Skills installation lives in `src-tauri/src/access/install.rs`. It installs
-the bundled read-only CLI into app-owned storage and atomically writes each bundled
+the bundled CLI into app-owned storage and atomically writes each bundled
 Skill, preserving differing existing Skill files as backups. It does not run a downloaded
 installer or change unrelated global executables. Login/entitlement and live listener
 checks remain in `commands/agents.rs`; Skills use the current listener policy and token.

@@ -57,6 +57,9 @@ or WorkBuddy to organize follow-ups from your chats.
 One Skill provides a common interface across supported chat platforms. Your Agent
 can find conversations, read messages, and retrieve existing cloud to-dos and reports.
 Chat reads use local records; cloud-result requests use the desktop's current login.
+On explicit request, an Agent can ask to mark one existing event as done in the
+current space. The server uses the desktop login and the same per-event edit
+permissions as the desktop button. It cannot delete events or turn off event generation.
 The desktop must stay open and signed in, and the Agent must be able to access its local service.
 
 AIMyChats can also call supported Agent CLIs to generate chat summaries in the app.

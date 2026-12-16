@@ -1,6 +1,6 @@
 //! Agent access kit.
 //!
-//! The desktop app serves the read-only `aimychats-cli` CLI and the unified `SKILL.md` document from its
+//! The desktop app serves the `aimychats-cli` CLI and the unified `SKILL.md` document from its
 //! loopback listener. The Agent 集成 page turns that into one prompt: the user pastes it
 //! into an agent, and the agent downloads both artifacts into the directories the user
 //! chose. No repository checkout, MCP client, or manual `cargo build` is involved.
@@ -360,7 +360,7 @@ pub fn build_prompt(
 ) -> String {
     let cli = bin_dir.join(CLI_NAME);
     let mut prompt = format!(
-        "为 {} 安装 AIMyChats 只读工具和 Skill。\n- CLI：{}\n- Skills：{}\n- 本机服务：{base_url}\n- Token 由应用写入 {}（0600）；不要复制、回显或记录。\n",
+        "为 {} 安装 AIMyChats 工具和 Skill。\n- CLI：{}\n- Skills：{}\n- 本机服务：{base_url}\n- Token 由应用写入 {}（0600）；不要复制、回显或记录。\n",
         target.name, cli.display(), skills_dir.display(), token_path.display()
     );
     if !running {
