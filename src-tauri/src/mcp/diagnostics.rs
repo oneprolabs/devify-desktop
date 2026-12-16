@@ -17,6 +17,7 @@ pub(super) async fn observe(State(root): State<PathBuf>, request: Request, next:
             "/api/messages" => "cli_messages",
             "/api/search" => "cli_search",
             "/api/digest" => "cli_digest",
+            "/api/cloud/event-complete" => "cli_event_complete",
             "/api/cloud/:operation" => "cli_cloud_query",
             "/agent/manifest" => "agent_manifest",
             "/agent/skills/:name" => "agent_skill_download",

@@ -243,15 +243,15 @@ pub const CAPABILITIES: &[Capability] = &[
     cap(
         "bridge.agent_cli",
         "bridge",
-        "只读 CLI 与 Skills",
+        "CLI 与 Skills",
         "下载 aimychats-cli 并把统一 Skill 的 SKILL.md 安装到指定目录。",
         false,
     ),
     cap(
         "bridge.mcp",
         "bridge",
-        "MCP 只读服务",
-        "通过本机回环地址向其它 Agent 暴露白名单内的读取接口。",
+        "本机 MCP 服务",
+        "提供白名单内的读取接口，以及受事件编辑权限控制的单条事件完成操作。",
         false,
     ),
     cap(

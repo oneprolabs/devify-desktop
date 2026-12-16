@@ -1,7 +1,7 @@
-//! `aimychats-cli` — read-only command line client for the desktop app.
+//! `aimychats-cli` — command line client for AIMyChats chat reads and cloud actions.
 //!
-//! The app exposes the same five whitelist-checked handlers as its MCP tools under
-//! `/api/*` on the loopback listener. This binary speaks plain HTTP/1.1 to that
+//! The app exposes the same scoped handlers as its MCP tools under `/api/*` on
+//! the local listener. This binary speaks plain HTTP/1.1 to that
 //! endpoint (no TLS, no extra crates) and formats the JSON for a terminal or an
 //! agent. It never opens the databases, decrypts, or sends mail.
 //!
@@ -214,7 +214,9 @@ fn run() -> Result<String, String> {
     if command == "help" {
         return Ok(usage());
     }
-    let args = parse_flags(&rest[1..])?;
+    let args = parse_flags(&rest[1..]).map_err(|error| {
+        if command == "complete-event" { cloud::not_submitted(error) } else { error }
+    })?;
 
     if args.flags.contains("help") {
         return Ok(usage());
@@ -556,26 +558,30 @@ fn request_json(cli: &Cli, method: &str, path: &str, body: Option<&str>) -> Resu
 }
 
 fn http(cli: &Cli, method: &str, path: &str, body: Option<&str>) -> Result<Response, String> {
+    let is_completion = cli.command == "complete-event";
+    let before_send = |message: String| {
+        if is_completion { cloud::not_submitted(message) } else { message }
+    };
     let base = cli.endpoint.trim_end_matches('/');
     let rest = base
         .strip_prefix("http://")
-        .ok_or_else(|| "aimychats-cli 只支持 http:// 的本地服务地址。".to_string())?;
+        .ok_or_else(|| before_send("aimychats-cli 只支持 http:// 的本地服务地址。".into()))?;
     let (authority, base_path) = match rest.find('/') {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, ""),
     };
-    let (host, port) = split_authority(authority)?;
+    let (host, port) = split_authority(authority).map_err(before_send)?;
     let path = format!("{base_path}{path}");
 
     let is_health = cli.command == "health";
-    let mut stream = match (is_health, host.parse::<IpAddr>()) {
+    let mut stream = match (is_health || is_completion, host.parse::<IpAddr>()) {
         (true, Ok(ip)) => TcpStream::connect_timeout(
             &SocketAddr::new(ip, port),
             Duration::from_secs(5),
         ),
         _ => TcpStream::connect((host.as_str(), port)),
     }
-    .map_err(|error| connection_error("连接本机服务", &error))?;
+    .map_err(|error| request_io_error(is_completion, false, "连接本机服务", &error))?;
     let (read_secs, write_secs) = if is_health { (5, 5) } else { (30, 10) };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(read_secs)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(write_secs)));
@@ -597,12 +603,22 @@ fn http(cli: &Cli, method: &str, path: &str, body: Option<&str>) -> Result<Respo
 
     stream
         .write_all(request.as_bytes())
-        .map_err(|error| connection_error("发送请求", &error))?;
+        .map_err(|error| request_io_error(is_completion, true, "发送请求", &error))?;
     let mut raw = Vec::new();
     stream
         .read_to_end(&mut raw)
-        .map_err(|error| connection_error("读取响应", &error))?;
-    parse_response(&raw)
+        .map_err(|error| request_io_error(is_completion, true, "读取响应", &error))?;
+    parse_response(&raw).map_err(|error| {
+        if is_completion { cloud::completion_unconfirmed() } else { error }
+    })
+}
+
+fn request_io_error(is_completion: bool, possibly_sent: bool, operation: &str, error: &io::Error) -> String {
+    match (is_completion, possibly_sent) {
+        (true, true) => cloud::completion_unconfirmed(),
+        (true, false) => cloud::not_submitted(format!("{operation}失败：{error}")),
+        (false, _) => connection_error(operation, error),
+    }
 }
 
 fn connection_error(operation: &str, error: &io::Error) -> String {
@@ -703,7 +719,7 @@ fn parse_flags(raw: &[String]) -> Result<Parsed, String> {
             }
             "--account" | "--chat" | "--keyword" | "--limit" | "--before" | "--before-id" | "--before-shard"
             | "--offset" | "--since" | "--until" | "--max-sessions"
-            | "--space" | "--id" | "--page" | "--page-size" | "--category" | "--status" => {
+            | "--space" | "--id" | "--page" | "--page-size" | "--category" | "--status" | "--completion-ref" => {
                 let value = take_value(name, inline, raw, &mut index)?;
                 let key = name.trim_start_matches("--").to_string();
                 parsed.values.entry(key).or_default().push(value);
@@ -798,7 +814,7 @@ fn pretty(value: &Value) -> Result<String, String> {
 
 fn usage() -> String {
     format!(
-        "aimychats-cli — 只读读取 AIMyChats 白名单聊天记录
+        "aimychats-cli — 只读读取 AIMyChats 白名单聊天记录，并访问当前空间的云端结果
 
 用法:
   aimychats-cli [--app-data DIR] [--endpoint URL] [--token TOKEN] [--json] <命令> [参数]
@@ -816,7 +832,8 @@ fn usage() -> String {
   cloud-context                             发现当前空间、服务地址和接口限制
   todos --space ID [--page N --page-size N] [--category my_todo|related|other]
         [--status unfinished|done] [--keyword TEXT]
-  todo --space ID --id ID                    已有待办详情、进度和证据引用
+  todo --space ID --id ID [--completion-ref REF]
+        已有待办详情；用原 REF 核验原事件，不要求事件版本相同。
   reports --space ID [--page N --page-size N] [--status queued|ready|partial|failed]
   report --space ID --id ID                  已有报告完整正文、周期和状态
   topics --space ID [--page N --page-size N]  主题订阅配置（不是报告正文）
@@ -824,6 +841,12 @@ fn usage() -> String {
   topic-reports --space ID --id TOPIC_ID     最近最多 50 份主题报告（非完整历史）
   --page-size 范围 1–100，默认 25；按 next_page 翻页，不跟随服务端 URL。
   报告列表不支持类型、日期或主题筛选；不得猜测参数或只看第一页便声称无结果。
+
+云端写入（仅在用户明确要求并确认目标后调用）:
+  complete-event --space ID --id ID --completion-ref REF
+        将一个已生成的事件标记为完成；REF 来自该事件的 todo 详情。
+        复用当前桌面登录，最终编辑权限由服务端按事件校验。
+        event_changed：先请用户重新确认。completion_unconfirmed：带原 REF 只读核验一次，不再次提交。
 
 时间:
   Unix 秒，或 2026-10-20 / \"2026-10-20 18:00\"；--until 只给日期时按当天结束。
@@ -839,7 +862,7 @@ fn usage() -> String {
   aimychats-cli search --keyword 报价 --groups-only
   aimychats-cli digest --chat 56209716836@chatroom --since 2026-10-20 --until 2026-10-27
 
-服务由桌面应用启动，数据只读且受聊天白名单约束；aimychats-cli 不读取数据库、不解密、不发邮件。"
+服务由桌面应用启动。聊天读取受白名单约束，事件完成受当前空间与事件权限约束；aimychats-cli 不直接读数据库、不解密、不发邮件。"
     )
 }
 
@@ -911,7 +934,11 @@ mod tests {
         assert!(connection_error("连接本机服务", &permission).starts_with("[permission_denied]"));
         for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
             let timeout = io::Error::from(kind);
-            assert!(connection_error("读取响应", &timeout).starts_with("[connection_timeout]"));
+            assert!(request_io_error(false, true, "读取响应", &timeout).starts_with("[connection_timeout]"));
+            let read_timeout = request_io_error(true, true, "读取响应", &timeout);
+            assert!(read_timeout.starts_with("[completion_unconfirmed]"));
+            assert!(!read_timeout.contains("重试"), "{read_timeout}");
+            assert!(request_io_error(true, false, "连接本机服务", &timeout).starts_with("[completion_not_submitted]"));
         }
     }
 

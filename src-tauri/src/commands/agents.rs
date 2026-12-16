@@ -15,7 +15,7 @@ pub(crate) fn mcp_status(state: State<McpState>) -> Result<McpStatus, String> {
         .map_err(|_| "读取 MCP 服务状态失败。".to_string())
 }
 
-/// The agent access kit installs a read-only CLI into other agents; it needs both an
+/// The agent access kit installs the app-bound CLI into other agents; it needs both an
 /// internal account and the bridge capability. A missing snapshot means "no".
 fn require_internal_agent(data: &std::path::Path, base_url: &str) -> Result<(), String> {
     entitlements::require_agent_access(data, base_url)
@@ -46,7 +46,7 @@ pub(crate) async fn agent_access_status(
     .map_err(|error| format!("读取 Skills 状态失败：{error}"))
 }
 
-/// Install only the app-owned read-only CLI and bundled Skills. No shell script or network download.
+/// Install only the app-owned CLI and bundled Skills. No shell script or network download.
 #[tauri::command]
 pub(crate) async fn agent_access_install(
     app: AppHandle,

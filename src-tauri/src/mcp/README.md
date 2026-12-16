@@ -1,6 +1,6 @@
 # Local Agent bridge lifecycle
 
-`../mcp.rs` owns the existing HTTP/SSE listener, authentication, read-only tools and
+`../mcp.rs` owns the existing HTTP/SSE listener, authentication, Agent tools and
 access-kit endpoints. `runtime.rs` owns the desktop-managed `McpState`, service
 status, single task slot, start/stop reconciliation and post-login entitlement
 refresh. Command adapters live in `../commands/agents.rs`.
@@ -26,7 +26,7 @@ async. Every route still requires the app-owned local Bearer token.
 Cloud reads reuse the existing desktop access-token refresh, identity generation,
 current service/space/capability scope, strict HTTP client and bounded read retries.
 There is no separate login, credential forwarding to the Agent, arbitrary URL
-proxy, report generation, edit operation or result cache. Each body is capped at
+proxy, report generation or result cache. Each body is capped at
 2 MiB; list pages default to 25 and are limited to 100. Detail and row `space_id`
 must match the requested current space, and late identity-changing responses fail.
 Errors preserve 401/403/404 rather than masquerading as empty results. Returned
@@ -51,3 +51,31 @@ Needed server improvements, if later requested: native topic paging, paginated
 per-topic report history and explicit cadence/date/subscription filters. They are
 not implemented or assumed by this client change. A deployed older server may
 return 404; do not invent a fallback endpoint or generate a report to compensate.
+
+## Complete one event (issue #190)
+
+`POST /api/cloud/event-complete` and MCP `aimychats_complete_event` share one
+completion-only handler. The `completion_ref` returned by an authorized `todo`
+detail binds the desktop process, credential generation, service, account,
+space and event ID, plus the event UUID and reviewed version (`updated_at`,
+content and progress links). It is not user consent, a login token or resource permission.
+`can_complete_event` advertises request eligibility, not permission to edit a
+particular event. The bridge checks current Agent access and event read access;
+it does not require a separate `cloud.events.write` plan grant. Devify applies
+the same per-event edit policy as for the desktop button. Legacy services
+without a server entitlement snapshot keep the existing Agent read fallback only.
+After rereading the event and verifying its identity, the handler returns
+`already_done` without a write, or rejects a changed/unavailable version.
+MCP drops the session with its SSE response stream and stops a pending write
+when that stream disconnects. A disconnect after the PATCH may have been sent
+produces `completion_unconfirmed`, not a replay.
+
+The Devify route confirmed at commit `f5d4bd150a1255594cdc45ef81fafbf13fa50880`
+accepts `PATCH /api/v1/events/{id}` with `{"status":"done"}` and verifies event
+write permission server-side. The bridge sends no other fields and does not
+replay an uncertain write. On uncertainty, pass the original `completion_ref`
+to `todo` for one readback under the same login and event identity. The new
+version after completion does not block readback, and readback never issues
+a new write reference. Without a conditional PATCH
+on the server, another update can still land between the GET and PATCH; the
+client check is not atomic concurrency control.
