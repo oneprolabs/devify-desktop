@@ -2,14 +2,17 @@
 //! owned by the caller: navigating away cannot leave a detached task.
 use crate::{
     diagnostics::HttpAttempt,
-    http_client::{DevifyClient, ProxyUse},
+    http_client::{DevifyClient, ProxyUse, SystemClient},
     network_connection,
 };
 use reqwest::{RequestBuilder, Response, Url};
 use std::{future::Future, path::Path, time::Duration};
 use tokio::sync::Semaphore;
 
-pub(super) const DELAY: Duration = Duration::from_millis(1500);
+// Only accelerate a return to direct after Auto previously chose a proxy.
+pub(super) fn delay(returning_to_direct: bool) -> Duration {
+    Duration::from_millis(if returning_to_direct { 400 } else { 1500 })
+}
 static SLOTS: Semaphore = Semaphore::const_new(2);
 
 pub(crate) fn is_page_read(path: &str) -> bool {
@@ -43,6 +46,13 @@ pub(crate) fn is_page_read(path: &str) -> bool {
     }
 }
 
+pub(super) struct Backup<'a> {
+    pub builder: RequestBuilder,
+    pub attempt: HttpAttempt<'a>,
+    pub pool: Option<SystemClient>,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+
 pub(super) fn backup<'a>(
     profile: &DevifyClient,
     root: &Path,
@@ -50,47 +60,35 @@ pub(super) fn backup<'a>(
     generation: u64,
     fallback: Option<&(RequestBuilder, Url, ProxyUse)>,
     next: &RequestBuilder,
-) -> Option<(
-    RequestBuilder,
-    HttpAttempt<'a>,
-    tokio::sync::SemaphorePermit<'static>,
-)> {
+) -> Option<Backup<'a>> {
     let permit = SLOTS.try_acquire().ok()?;
     if network_connection::load(root).ok()? != first.mode {
         return None;
     }
-    if let Some((builder, _, proxy)) = fallback {
-        let (builder, route) = if *proxy == ProxyUse::None {
-            if !crate::http_client::proxy_generation_matches(generation) {
-                return None;
-            }
-            (builder.try_clone()?, "fallback_direct")
-        } else {
-            (
-                profile.fresh_proxy_read(builder.try_clone()?, generation, *proxy)?,
-                "fallback_system",
-            )
-        };
-        Some((
-            builder,
-            HttpAttempt {
-                route,
-                proxy: *proxy,
-                ..first
-            },
-            permit,
-        ))
+    let (builder, proxy, route) = match fallback {
+        Some((builder, _, ProxyUse::None)) => (builder, ProxyUse::None, "fallback_direct"),
+        Some((builder, _, proxy)) => (builder, *proxy, "fallback_system"),
+        None => (next, first.proxy, "fresh_system"),
+    };
+    let (builder, pool) = if proxy == ProxyUse::None {
+        if !crate::http_client::proxy_generation_matches(generation) {
+            return None;
+        }
+        (builder.try_clone()?, None)
     } else {
-        let builder = profile.fresh_proxy_read(next.try_clone()?, generation, first.proxy)?;
-        Some((
-            builder,
-            HttpAttempt {
-                route: "fresh_system",
-                ..first
-            },
-            permit,
-        ))
-    }
+        let (builder, pool) = profile.fresh_proxy_read(builder.try_clone()?, generation, proxy)?;
+        (builder, Some(pool))
+    };
+    Some(Backup {
+        builder,
+        attempt: HttpAttempt {
+            route,
+            proxy,
+            ..first
+        },
+        pool,
+        _permit: permit,
+    })
 }
 
 type Outcome = Result<Response, reqwest::Error>;

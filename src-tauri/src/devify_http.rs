@@ -466,20 +466,21 @@ async fn send_attempts(
                 tokio::select! {
                     biased;
                     result = &mut primary => Ok(result),
-                    _ = tokio::time::sleep(page_read::DELAY) => {
-                        if let Some((builder, route, _permit)) = page_read::backup(
+                    _ = tokio::time::sleep(page_read::delay(system_first && fallback.is_some())) => {
+                        if let Some(backup) = page_read::backup(
                             profile, root, http_attempt, generation, fallback.as_ref(), &retry,
                         ) {
                             let remaining = budget.saturating_sub(started.elapsed());
                             let second = traced_send(
-                                builder.timeout(remaining), root, module, None, &flow_id, 2, Some(route),
+                                backup.builder.timeout(remaining), root, module, None, &flow_id, 2, Some(backup.attempt),
                             );
                             let (outcome, won) = page_read::race(primary, second).await;
-                            if won && fallback.is_some() {
-                                if system_first {
-                                    http_client::forget_proxy_route(root, generation);
-                                } else {
-                                    http_client::remember_proxy_route(root, generation);
+                            if won {
+                                if let Some(pool) = backup.pool {
+                                    profile.promote_proxy(pool, started);
+                                }
+                                if fallback.is_some() {
+                                    http_client::remember_route(root, generation, started, !system_first);
                                 }
                             }
                             return outcome;
@@ -517,7 +518,7 @@ async fn send_attempts(
                     })
                 {
                     if let Some(generation) = proxy_generation {
-                        http_client::forget_proxy_route(root, generation);
+                        http_client::remember_route(root, generation, started, false);
                     }
                 }
             }
@@ -531,11 +532,7 @@ async fn send_attempts(
             })
         {
             if let Some(generation) = proxy_generation {
-                if system_first {
-                    http_client::forget_proxy_route(root, generation);
-                } else {
-                    http_client::remember_proxy_route(root, generation);
-                }
+                http_client::remember_route(root, generation, started, !system_first);
             }
         }
         if attempt == attempts {
@@ -1048,6 +1045,38 @@ mod tests {
                 std::io::ErrorKind::WouldBlock
             );
         }
+    }
+
+    #[test]
+    fn auto_returns_to_direct_before_a_slow_remembered_proxy_times_out() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut request, origin, _stalled) = remembered_proxy_request(reqwest::Method::GET);
+        let server = serve(origin, vec![200]);
+        let generation = http_client::api()
+            .get(crate::settings::OFFICIAL_API_BASE)
+            .prepare(root.path())
+            .unwrap()
+            .proxy_generation
+            .unwrap();
+        request.page_profile = Some(http_client::api());
+        request.proxy_generation = Some(generation);
+        http_client::remember_route(root.path(), generation, Instant::now(), true);
+        let response = runtime().block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(1300),
+                send_attempts(request, root.path(), None, Some(RetryPolicy::READ), None),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        });
+        assert!(response.status().is_success());
+        assert_eq!(server.join().unwrap().len(), 1);
+        let next = http_client::api()
+            .get(crate::settings::OFFICIAL_API_BASE)
+            .prepare(root.path())
+            .unwrap();
+        assert!(!next.system_first);
     }
 
     #[test]

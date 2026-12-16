@@ -218,12 +218,8 @@ fn proxy_use(matcher: &Matcher, url: &Url) -> ProxyUse {
     }
 }
 
-// A node switch behind an unchanged proxy port is invisible to macOS.
-// Bound tunnel reuse even when a busy connection never goes idle.
-const PROXY_POOL_MAX_AGE: Duration = Duration::from_secs(30);
-
-struct SystemClient {
-    created: Instant,
+pub(crate) struct SystemClient {
+    installed: Instant,
     generation: u64,
     matcher: Matcher,
     client: Client,
@@ -269,13 +265,7 @@ impl DevifyClient {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let current = system.get_or_insert_with(|| self.build_system_client(state));
-        if current.generation != state.generation
-            || (current.created.elapsed() >= PROXY_POOL_MAX_AGE
-                && matches!(
-                    proxy_use(&current.matcher, url),
-                    ProxyUse::Http | ProxyUse::Https
-                ))
-        {
+        if current.generation != state.generation {
             // Request builders and responses already using the old client keep their own handles.
             *current = self.build_system_client(state);
         }
@@ -288,7 +278,7 @@ impl DevifyClient {
             .as_ref()
             .expect("observe proxy before choosing a pool");
         SystemClient {
-            created: Instant::now(),
+            installed: Instant::now(),
             generation: state.generation,
             matcher: inputs.matcher(),
             client: build(
@@ -307,7 +297,7 @@ impl DevifyClient {
         builder: RequestBuilder,
         generation: u64,
         expected: ProxyUse,
-    ) -> Option<RequestBuilder> {
+    ) -> Option<(RequestBuilder, SystemClient)> {
         let request = builder.build().ok()?;
         let mut state = SYSTEM_PROXY.lock().ok()?;
         state.observe();
@@ -319,8 +309,29 @@ impl DevifyClient {
             return None;
         }
         let builder = RequestBuilder::from_parts(fresh.client.clone(), request);
-        *self.system.lock().ok()? = Some(fresh);
-        Some(builder)
+        Some((builder, fresh))
+    }
+
+    // A losing backup must never evict working sockets. Do not undo a
+    // settings refresh or a concurrent winner from the same generation.
+    pub(crate) fn promote_proxy(&self, mut winner: SystemClient, started: Instant) {
+        let Ok(mut state) = SYSTEM_PROXY.lock() else {
+            return;
+        };
+        state.observe();
+        if state.generation != winner.generation {
+            return;
+        }
+        let Ok(mut pool) = self.system.lock() else {
+            return;
+        };
+        if pool
+            .as_ref()
+            .is_some_and(|current| current.installed <= started)
+        {
+            winner.installed = Instant::now();
+            *pool = Some(winner);
+        }
     }
 
     pub(crate) fn refresh_system_proxy(&self) {
@@ -407,7 +418,9 @@ impl DevifyRequest {
         let recent = state
             .as_ref()
             .and_then(|state| state.recent.as_ref())
-            .is_some_and(|(path, seen)| path == root && seen.elapsed() < PROXY_ROUTE_TTL);
+            .is_some_and(|route| {
+                route.root == root && route.proxy && route.seen.elapsed() < PROXY_ROUTE_TTL
+            });
         let route = choose_route(mode, request.url(), recent);
         let use_direct = matches!(route, Route::Direct | Route::DirectThenSystem);
         let read_only = matches!(*request.method(), Method::GET | Method::HEAD);
@@ -498,10 +511,16 @@ fn choose_route(mode: Mode, url: &Url, recent_proxy: bool) -> Route {
 // during a sequence of calls, and periodically test direct connectivity again.
 const PROXY_ROUTE_TTL: Duration = Duration::from_secs(60);
 
+struct RoutePreference {
+    root: PathBuf,
+    seen: Instant,
+    proxy: bool,
+}
+
 struct SystemProxyState {
     inputs: Option<SystemProxyInputs>,
     generation: u64,
-    recent: Option<(PathBuf, Instant)>,
+    recent: Option<RoutePreference>,
 }
 
 static SYSTEM_PROXY: Mutex<SystemProxyState> = Mutex::new(SystemProxyState {
@@ -529,20 +548,26 @@ pub(crate) fn proxy_generation_matches(generation: u64) -> bool {
     state.generation == generation
 }
 
-pub(crate) fn remember_proxy_route(root: &Path, generation: u64) {
-    if let Ok(mut state) = SYSTEM_PROXY.lock() {
-        if state.inputs.is_some() && state.generation == generation {
-            state.recent = Some((root.to_owned(), Instant::now()));
-        }
-    }
-}
-
-pub(crate) fn forget_proxy_route(root: &Path, generation: u64) {
+/// Direct is the default. Keep a timestamp even for direct wins so a late
+/// proxy response from an older request cannot reverse a successful switch.
+pub(crate) fn remember_route(root: &Path, generation: u64, started: Instant, proxy: bool) {
     let mut state = SYSTEM_PROXY.lock().unwrap_or_else(|e| e.into_inner());
-    if state.generation == generation && state.recent.as_ref().is_some_and(|(path, _)| path == root)
-    {
-        state.recent = None;
+    if state.inputs.is_none() || state.generation != generation {
+        return;
     }
+    if proxy
+        && state
+            .recent
+            .as_ref()
+            .is_some_and(|r| r.root == root && !r.proxy && r.seen > started)
+    {
+        return;
+    }
+    state.recent = Some(RoutePreference {
+        root: root.to_owned(),
+        seen: Instant::now(),
+        proxy,
+    });
 }
 
 static API: OnceLock<DevifyClient> = OnceLock::new();
@@ -688,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn same_port_pool_expires_and_a_late_backup_cannot_follow_a_changed_proxy() {
+    fn healthy_pool_survives_age_and_only_a_current_winner_can_replace_it() {
         let root = test_root("system_proxy");
         let configure = |port| {
             set_proxy(ProxyFixture {
@@ -701,11 +726,28 @@ mod tests {
         let prepared = api().get(url).prepare(root.path()).unwrap();
         let generation = prepared.proxy_generation.unwrap();
         let pool = &api().system;
-        pool.lock().unwrap().as_mut().unwrap().created -= PROXY_POOL_MAX_AGE;
-        let original = pool.lock().unwrap().as_ref().unwrap().created;
+        pool.lock().unwrap().as_mut().unwrap().installed -= Duration::from_secs(90);
+        let original = pool.lock().unwrap().as_ref().unwrap().installed;
         let next = api().get(url).prepare(root.path()).unwrap();
         assert_eq!(next.proxy_generation, Some(generation));
-        assert!(pool.lock().unwrap().as_ref().unwrap().created > original);
+        let installed = || pool.lock().unwrap().as_ref().unwrap().installed;
+        assert_eq!(installed(), original);
+        let started = Instant::now();
+        let candidate = || {
+            api()
+                .fresh_proxy_read(next.first.try_clone().unwrap(), generation, ProxyUse::Http)
+                .unwrap()
+                .1
+        };
+        let late = candidate();
+        let winner = candidate();
+        assert_eq!(installed(), original);
+        api().promote_proxy(winner, started);
+        let promoted = installed();
+        assert!(promoted > original);
+        api().promote_proxy(late, started);
+        assert_eq!(installed(), promoted);
+        let stale = candidate();
         assert!(api()
             .post(url)
             .prepare(root.path())
@@ -720,6 +762,8 @@ mod tests {
             .page_profile
             .is_none());
         configure(7898);
+        api().promote_proxy(stale, Instant::now());
+        assert_eq!(installed(), promoted);
         assert!(api()
             .fresh_proxy_read(next.first, generation, ProxyUse::Http)
             .is_none());
@@ -790,6 +834,45 @@ mod tests {
                     .unwrap();
             assert!(start.elapsed() >= Duration::from_secs(5));
             assert!(response.unwrap().status().is_success());
+        });
+    }
+
+    #[test]
+    fn losing_backup_keeps_the_original_pool() {
+        let root = test_root("system_proxy");
+        runtime().block_on(async {
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            set_proxy(ProxyFixture {
+                http: format!("http://{}", proxy.local_addr().unwrap()),
+                ..Default::default()
+            });
+            let url = "http://service.invalid/api/v1/spaces";
+            let installed = || api().system.lock().unwrap().as_ref().unwrap().installed;
+            let server = async {
+                let expected = format!("GET {url}");
+                let mut first = accept_request(&proxy, &expected).await;
+                let original = installed();
+                let mut backup = accept_request(&proxy, &expected).await;
+                assert_eq!(installed(), original);
+                backup
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                reply_ok(&mut first).await;
+                original
+            };
+            let read = api().get(url).send_traced_retrying(
+                root.path(),
+                diagnostics::Module::App,
+                RetryPolicy::READ,
+            );
+            let (original, response) =
+                tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(server, read) })
+                    .await
+                    .unwrap();
+            assert!(response.unwrap().status().is_success());
+            assert_eq!(installed(), original);
         });
     }
 
@@ -1231,7 +1314,7 @@ mod tests {
         let a = prepare();
         assert!(a.fallback.is_some());
         let old = a.proxy_generation.unwrap();
-        remember_proxy_route(root.path(), old);
+        remember_route(root.path(), old, Instant::now(), true);
         let remembered = prepare();
         assert!(remembered.system_first);
         assert_eq!(remembered.fallback.unwrap().2, ProxyUse::None);
@@ -1241,9 +1324,11 @@ mod tests {
             .unwrap()
             .fallback
             .is_none());
-        forget_proxy_route(root.path(), old);
+        let stale = Instant::now();
+        remember_route(root.path(), old, stale, false);
+        remember_route(root.path(), old, stale, true);
         assert!(!prepare().system_first);
-        remember_proxy_route(root.path(), old);
+        remember_route(root.path(), old, Instant::now(), true);
 
         set_proxy(ProxyFixture {
             https: "http://127.0.0.1:2".into(),
@@ -1252,7 +1337,7 @@ mod tests {
         let b = prepare();
         assert_ne!(b.proxy_generation, Some(old));
         assert!(!b.system_first);
-        remember_proxy_route(root.path(), old);
+        remember_route(root.path(), old, Instant::now(), true);
         assert!(
             !prepare().system_first,
             "late success from the old route is ignored"
