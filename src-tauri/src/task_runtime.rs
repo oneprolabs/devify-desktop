@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 mod wechat_recovery;
+pub(crate) mod wechat_repair;
 pub(crate) mod whatsapp_history_repair;
 
 pub(super) use wechat_recovery::{
@@ -151,7 +152,14 @@ pub(super) async fn wechat_backup_retry(app: AppHandle, account_id: String) -> R
             .sources
             .get_mut(&account_id)
             .ok_or("来源已移除。")?;
-        request_user_retry(source)?;
+        if source.wechat_key_failure.is_none() {
+            if !config_runtime::backup_enabled(value) || value.backup.mode == "manual" {
+                return Err("请先启用自动备份，再核对微信记录。".into());
+            }
+            wechat_repair::request(value, &owner);
+        } else {
+            request_user_retry(source)?;
+        }
         note_recovery_request(&account_id);
         Ok(())
     })?;
@@ -327,12 +335,18 @@ async fn recover_due_wechat_accounts(app: &AppHandle, skips: &mut Skips) {
         skips.executing(&account);
         let expected = (!failure.database.is_empty()).then_some(failure.database.as_str());
         let issue = if let Some(local) = local {
-            let (app, read_data, local) = (app.clone(), data.clone(), local.clone());
+            let (app, read_data, mut local) = (app.clone(), data.clone(), local.clone());
             let database = failure.database.clone();
             let authorization = authorization.clone();
+            let include_attachments = value.backup.attachments != "text";
             match tauri::async_runtime::spawn_blocking(move || {
                 let (store, status) = keys::load_with_status(&keys::store_path(&read_data));
                 let input = recovery_input(&local.id, Some(&local), &database, &store, status, &authorization);
+                if !include_attachments {
+                    local
+                        .dbs
+                        .retain(|db| db.rel != wechat::resource_recovery::DATABASE);
+                }
                 (read_new_wechat_data(&app, &read_data, &local, &store, status, true, true), input, status)
             })
             .await {
@@ -547,7 +561,8 @@ fn source_skip(
     (source.scan_remaining == 0
         && !continuing
         && !source_scan_due(s, source, now, wake_pending)
-        && !whatsapp_history_repair::can_continue(s, owner, now))
+        && !whatsapp_history_repair::can_continue(s, owner, now)
+        && !wechat_repair::due(s, owner, now))
     .then_some(Skip::NotDue)
 }
 
@@ -804,6 +819,7 @@ async fn run_source_tick(
             j.owner.as_ref() == Some(&owner)
                 && j.batch_id.is_none()
                 && !j.legacy_failure_confirmed
+                && (j.create_started != Some(true) || wechat_repair::allowed(&value, &owner, j))
                 && matches!(
                     j.status.as_str(),
                     "queued" | "running" | "failed" | "uploading"
@@ -857,6 +873,8 @@ async fn run_source_tick(
     if source.scan_remaining == 0 && !continuing && !regular_due && !wake_allowed {
         if whatsapp_history_repair::can_continue(&value, &owner, local_now) {
             whatsapp_history_repair::tick(&data, &owner, &token, upload_epoch()).await;
+        } else if wechat_repair::due(&value, &owner, local_now) {
+            wechat_repair::tick(&data, &owner, &token, upload_epoch()).await;
         } else {
             check.skipped = Some(Skip::NotDue);
         }
@@ -896,6 +914,8 @@ async fn run_source_tick(
         }
     };
     check.stage = None;
+    let mut index_read = None;
+    let mut inventory = None;
     // A new scan refreshes changed WeChat databases before planning its first batch.
     if starts_scan && !whatsapp::is_account(account) {
         let _lease = RecoveryLease::begin(account).ok_or(SourceTickError::RecoveryBusy)?;
@@ -903,11 +923,29 @@ async fn run_source_tick(
         let checked = |issue| SourceTickError::WechatCheck { issue, input: None, request };
         let scan = discover::scan();
         check.capture_discovery(&scan, account);
-        let local = scan
+        let mut local = scan
             .accounts
             .into_iter()
             .find(|a| a.id == *account)
             .ok_or_else(|| checked(WechatBackupReadError::new(None, RecoveryKind::TemporaryFile)))?;
+        let mut shards: Vec<_> = local.dbs.iter()
+            .filter(|db| discover::is_message_shard(&db.rel))
+            .map(|db| (&db.rel, &db.salt))
+            .collect();
+        shards.sort_unstable();
+        let pages = local
+            .dbs
+            .iter()
+            .filter(|db| discover::is_message_shard(&db.rel))
+            .map(|db| db.size.div_ceil(4096))
+            .sum();
+        inventory = Some((upload_fingerprint(&serde_json::json!(shards)), pages));
+        let include_attachments = value.backup.attachments != "text";
+        if !include_attachments {
+            local
+                .dbs
+                .retain(|db| db.rel != wechat::resource_recovery::DATABASE);
+        }
         let (store, status) = keys::load_with_status(&keys::store_path(&data));
         check.key_store = Some(status);
         let app = app.clone();
@@ -918,7 +956,18 @@ async fn run_source_tick(
         .await
         .map_err(|error| scan_error(error.to_string()))?
         .map_err(scan_error)?;
-        verify_wechat_backup_read(account, None, &outcomes, Some(check)).map_err(checked)?;
+        let expected_index = source
+            .wechat_attachment_index
+            .is_some_and(|index| index != config_runtime::WechatAttachmentIndexRead::NotFound)
+            .then_some(wechat::resource_recovery::DATABASE);
+        let index = verify_wechat_backup_read(
+            account,
+            expected_index.filter(|_| include_attachments),
+            &outcomes,
+            Some(check),
+        )
+        .map_err(checked)?;
+        index_read = include_attachments.then_some(index);
     }
     let start = scan_index % scan_names.len();
     let remaining = if scan_remaining == 0 {
@@ -978,6 +1027,19 @@ async fn run_source_tick(
             return Err("备份范围或进度已改变，稍后重新读取。".into());
         }
         let source = s.runtime.sources.get_mut(account).ok_or("来源已移除。")?;
+        let index_recovered = index_read
+            == Some(config_runtime::WechatAttachmentIndexRead::Readable)
+            && source
+                .wechat_attachment_index
+                .is_some_and(|old| old != config_runtime::WechatAttachmentIndexRead::Readable);
+        let long_pause = source
+            .last_run_at
+            .as_deref()
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .is_some_and(|t| Utc::now().timestamp() - t.timestamp() >= 86400);
+        if let Some(index) = index_read {
+            source.wechat_attachment_index = Some(index);
+        }
         if recovering && !whatsapp::is_account(account) && !source.full_backup_resumed
             && (source.recovery_hold || source.key_recovery_pending)
         {
@@ -998,6 +1060,14 @@ async fn run_source_tick(
         source.retry_after = None;
         source.failures = 0;
         source.last_error = None;
+        if let Some((signature, pages)) = inventory {
+            let changed = wechat_repair::changed(s, &owner, signature, pages);
+            wechat_repair::on_scan(
+                s,
+                &owner,
+                recovering || changed || long_pause || index_recovered,
+            );
+        }
         if let Some(job) = job.clone() {
             s.upload_queue.push(job);
         }
@@ -1017,6 +1087,7 @@ async fn run_source_tick(
     } else {
         check.stage = Some(Stage::NoMessages);
     }
+    let repair_due = scan_complete && wechat_repair::due(&persisted, &owner, local_now);
     drop(persisted);
     let scanned_after_wake = !finishing && next_wake_scan.is_some_and(|scan| scan.is_scanning());
     if let (Some(scan), Some(mut next)) = (wake_scan, next_wake_scan) {
@@ -1048,6 +1119,8 @@ async fn run_source_tick(
     } else if whatsapp_history_repair::can_continue(&value, &owner, local_now) {
         // Give ordinary backup priority over a bounded page of history.
         whatsapp_history_repair::tick(&data, &owner, &token, epoch).await;
+    } else if repair_due {
+        wechat_repair::tick(&data, &owner, &token, epoch).await;
     }
     Ok(())
 }
@@ -1364,6 +1437,13 @@ async fn run_automatic_job(
     if !config_runtime::ready(&settings::load(&data)?, owner) {
         return Ok(UploadOutcome::Skipped);
     }
+    if !wechat_repair::allowed(&settings::load(&data)?, owner, job) {
+        settings::update(&data, |s| {
+            wechat_repair::defer_unsent(s, owner, &job.id, "补传条件已变化。");
+            Ok(())
+        })?;
+        return Ok(UploadOutcome::Skipped);
+    }
     let result = if job.create_started == Some(true)
         && upload_archive::exists(&data, job.package_digest.as_deref())
     {
@@ -1397,6 +1477,12 @@ async fn run_automatic_job(
             .find(|j| j.id == job.id)
             .ok_or("任务已移除。")?;
         apply_manual_upload_outcome(live, job, &result, "已提交，等待服务端处理")?;
+        if let Err(error) = &result {
+            if wechat_repair::defer_unsent(s, owner, &job.id, error) {
+                retired = true;
+                return Ok(());
+            }
+        }
         retired = retire_stale_plan(s, job, owner);
         Ok(())
     })?;

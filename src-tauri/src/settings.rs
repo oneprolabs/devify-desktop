@@ -237,6 +237,8 @@ pub struct SyncSettings {
     pub cursors: HashMap<String, HashMap<String, SyncCursor>>,
     pub initial_progress: HashMap<String, HashMap<String, InitialChunk>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) wechat_repairs: Vec<crate::task_runtime::wechat_repair::Entry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) whatsapp_history_repair: Vec<crate::task_runtime::whatsapp_history_repair::Repair>,
     pub continuation: HashMap<String, HashMap<String, ContinuationScope>>,
     pub last_run_at: Option<String>,
@@ -329,6 +331,7 @@ impl Default for SyncSettings {
             saved_progress: Vec::new(),
             cursors: HashMap::new(),
             initial_progress: HashMap::new(),
+            wechat_repairs: Vec::new(),
             whatsapp_history_repair: Vec::new(),
             continuation: HashMap::new(),
             last_run_at: None,
@@ -362,6 +365,13 @@ pub struct UploadJob {
     /// This is a last-confirmed state, not proof that the server has not since deleted it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_completion_digest: Option<String>,
+    /// Preserve the exact batch scope for an unresolved image gap, independently of text progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wechat_attachment_gap: Option<crate::config_runtime::WechatRecoveryReason>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) wechat_missing: Vec<crate::task_runtime::wechat_repair::Gap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wechat_repair: Option<crate::task_runtime::wechat_repair::Work>,
     /// A failed job verified against the server to have no batch that can still ingest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub legacy_failure_confirmed: bool,
@@ -497,6 +507,9 @@ impl Default for UploadJob {
             package_digest: None,
             package_client_version: None,
             verified_completion_digest: None,
+            wechat_attachment_gap: None,
+            wechat_missing: Vec::new(),
+            wechat_repair: None,
             legacy_failure_confirmed: false,
             status: "queued".into(),
             message: String::new(),
@@ -950,7 +963,7 @@ fn user_settings_view(settings: &AppSettings) -> Result<serde_json::Value, Strin
     if let Some(root) = value.as_object_mut() {
         root.remove("settings_revision"); root.remove("user_settings_revision"); root.remove("upload_queue"); root.remove("runtime");
         if let Some(sync) = root.get_mut("sync").and_then(serde_json::Value::as_object_mut) {
-            for name in ["saved_progress", "owners", "cursors", "initial_progress", "whatsapp_history_repair", "continuation", "pending_voice", "last_run_at", "last_status", "last_error", "last_message_count"] { sync.remove(name); }
+            for name in ["saved_progress", "owners", "cursors", "initial_progress", "wechat_repairs", "whatsapp_history_repair", "continuation", "pending_voice", "last_run_at", "last_status", "last_error", "last_message_count"] { sync.remove(name); }
         }
         if let Some(automation) = root.get_mut("automation").and_then(serde_json::Value::as_object_mut) {
             for name in ["last_daily_run", "last_daily_status", "last_daily_error", "daily_topic_id", "daily_topic_space_id", "last_schedule_sync_at", "last_schedule_signature", "last_schedule_error"] { automation.remove(name); }

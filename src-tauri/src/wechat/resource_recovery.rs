@@ -187,7 +187,12 @@ mod tests {
                 recovery: Some(RecoveryReject::AuthorizationMissing),
             })
         );
-        assert!(verify_wechat_backup_read(&account.id, Some(rel), &outcomes, None).is_err());
+        use crate::config_runtime::WechatAttachmentIndexRead::{Readable, Unreadable};
+        use crate::task_runtime::RecoveryKind;
+        assert_eq!(
+            verify_wechat_backup_read(&account.id, Some(rel), &outcomes, None).unwrap(),
+            Unreadable(RecoveryKind::PersistentAuth)
+        );
 
         // Keep the database readable while denying writes to the key store.
         let key_dir = key_store.parent().unwrap();
@@ -204,10 +209,10 @@ mod tests {
         fs::set_permissions(key_dir, original_permissions).unwrap();
         assert_eq!(blocked[0].status, "failed");
         assert_eq!(blocked[0].failure, Some(ReadFailure::RecoveryKeyWrite));
-        assert!(matches!(
-            verify_wechat_backup_read(&account.id, Some(rel), &blocked, None),
-            Err(crate::task_runtime::WechatBackupReadError { reason: crate::task_runtime::RecoveryKind::Read, .. })
-        ));
+        assert_eq!(
+            verify_wechat_backup_read(&account.id, Some(rel), &blocked, None).unwrap(),
+            Unreadable(RecoveryKind::Read)
+        );
         assert_eq!(
             keys::lookup(&keys::load(&key_store), &account.id, rel),
             keys::lookup(&store, &account.id, rel)
@@ -222,7 +227,10 @@ mod tests {
             Some(&passphrase_file),
         );
         assert_eq!(outcomes[0].status, "ok");
-        assert!(verify_wechat_backup_read(&account.id, Some(rel), &outcomes, None).is_ok());
+        assert_eq!(
+            verify_wechat_backup_read(&account.id, Some(rel), &outcomes, None).unwrap(),
+            Readable
+        );
 
         let saved = keys::load(&key_store);
         assert_eq!(

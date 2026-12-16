@@ -147,7 +147,8 @@ fn only_nonempty_completion_of_the_new_recovery_job_updates_the_source() {
         let listener = StdListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (data, owner, access) = fixture(&base, Vec::new());
-        let snapshot = job(id, Some(owner.clone()), &base);
+        let mut snapshot = job(id, Some(owner.clone()), &base);
+        snapshot.wechat_attachment_gap = Some(config_runtime::WechatRecoveryReason::Permission);
         settings::update(data.path(), |value| {
             value.upload_queue.push(snapshot.clone());
             value.runtime.sources.insert(owner.account_id.clone(), config_runtime::Source {
@@ -172,6 +173,17 @@ fn only_nonempty_completion_of_the_new_recovery_job_updates_the_source() {
         let source = &saved.runtime.sources[&owner.account_id];
         assert_eq!(source.full_backup_resumed, confirmed, "{id} {status} {count}");
         assert_eq!(source.recovery_hold, !confirmed);
+        assert_eq!(
+            saved.upload_queue[0].wechat_attachment_gap,
+            snapshot.wechat_attachment_gap
+        );
+        let time = saved
+            .sync
+            .cursors
+            .get(&owner.account_id)
+            .and_then(|positions| positions.get("chat"))
+            .map(|position| position.time);
+        assert_eq!(time, (status == "completed").then_some(100));
     }
 }
 

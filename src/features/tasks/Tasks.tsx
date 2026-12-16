@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { dateLocale, getUiLanguage, t, tf } from '../../shared/i18n/locale';
 import { errorText } from '../../shared/i18n/errorText';
 import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
-import { useTaskRuntime, refreshTaskRuntime, type RuntimeJob, type RuntimeSource } from './taskRuntime';
+import { useTaskRuntime, refreshTaskRuntime, type RuntimeJob, type RuntimeSource, type WechatProgress } from './taskRuntime';
 import { WizardActionButton } from '../../shared/ui/WizardActionButton';
 import { BackupRuntimeSwitch } from '../backup/BackupRuntimeSwitch';
 import { wechatRecoveryGuidance } from '../connectors/wechat/refreshIssue';
@@ -17,9 +17,37 @@ function recoveryCopy(source: RuntimeSource, paused: boolean): string {
     case 'checking': return t('正在检查微信数据库并尝试恢复。');
     case 'failed': return `${t('微信备份已暂停。')} ${t(wechatRecoveryGuidance(source.recovery_reason).message)}`;
     case 'recovered': return paused ? t('微信数据库已恢复，自动备份仍处于暂停。') : t('微信数据库已恢复，等待续传。');
-    case 'backup_succeeded': return t('微信备份已恢复，服务端已解析本次续传的消息。');
+    case 'backup_succeeded': return t('微信消息备份已恢复，服务端已解析本次续传的消息。');
     default: return '';
   }
+}
+
+function progressCopy(progress: WechatProgress) {
+  const phase = {
+    idle: '微信备份',
+    paused: '微信备份已暂停。',
+    waiting: '等待核对微信备份',
+    checking: '正在核对微信历史消息',
+    uploading: '微信消息或附件待上传',
+    parsing: '等待服务端解析微信备份',
+    partial: '微信备份尚未补齐',
+    failed: '微信备份仍有未确认的记录',
+    verified: '已核对已知范围内的微信消息',
+  }[progress.phase];
+  const unknown = t('未知');
+  const total = progress.total;
+  return <>
+    <strong>{t(phase)}</strong>
+    {total !== null && <p>{tf('会话已核对 {0} / {1}，剩余 {2}', total - progress.remaining - progress.skipped, total, progress.remaining)}</p>}
+    {progress.limited && <p>{t('部分会话缺少首次备份时的进度，仅核对已知范围。')}</p>}
+    {progress.skipped > 0 && <p>{tf('未能核对 {0} 个会话', progress.skipped)}</p>}
+    <p>{tf('已核对消息 {0} 条，当前页待补 {1} 条，未补齐附件 {2} 个，已补齐 {3} 个',
+      progress.checked ?? unknown, progress.missing ?? unknown, progress.attachments ?? unknown, progress.restored)}</p>
+    {(progress.uploading + progress.parsing + progress.failed > 0) &&
+      <p>{tf('待上传 {0} 条，等待解析 {1} 条，失败 {2} 条', progress.uploading, progress.parsing, progress.failed)}</p>}
+    {progress.last_success && <small>{tf('最近解析成功时间 {0}', new Date(progress.last_success * 1000).toLocaleString(dateLocale()))}</small>}
+    {progress.error && <p role="alert">{errorText(progress.error)}</p>}
+  </>;
 }
 
 function taskMessage(job: RuntimeJob): string {
@@ -122,19 +150,28 @@ export function Tasks({ onContinueSetup, onRecoverWechatKeys }: { onNewUpload: (
     </header>
     {runtime.pending_config > 0 && <p role="status">{t('设置已保存在本地，正在等待同步。同步完成后自动继续备份。')}</p>}
     {[...new Set((runtime.sources ?? []).filter(source => !source.setup_complete).map(source => source.platform))].map(platform => <div key={platform} className="task-setup-notice" role="status"><p>{tf('{0} 配置未完成，备份已暂停。', platform === 'whatsapp' ? 'WhatsApp' : t('微信'))}</p>{onContinueSetup && <button type="button" className="wxv-btn" onClick={() => onContinueSetup(platform)}>{t('继续配置')}</button>}</div>)}
-    {runtime.sources?.filter(source => source.setup_complete && source.backup_enabled && source.recovery_phase && source.recovery_phase !== 'idle').map(source => {
+    {runtime.sources?.filter(source => source.setup_complete && source.backup_enabled && (
+      (source.recovery_phase && source.recovery_phase !== 'idle')
+      || source.attachment_index_issue || source.attachment_backfill_needed || source.wechat_progress
+    )).map(source => {
       const failed = source.recovery_phase === 'failed';
+      const message = source.wechat_progress && source.recovery_phase === 'backup_succeeded'
+        ? '' : recoveryCopy(source, runtime.paused);
       return (
       <div key={source.account_id} className="task-setup-notice">
-        <p role={failed ? 'alert' : 'status'}>{recoveryCopy(source, runtime.paused)}</p>
-        {failed && <WizardActionButton className="wxv-btn" onAction={async () => {
+        {source.wechat_progress && progressCopy(source.wechat_progress)}
+        {message && <p role={failed ? 'alert' : 'status'}>{message}</p>}
+        {source.attachment_index_issue && <p role="status">{t('微信附件索引暂不可用，不会因此暂停文本备份。')} {t(wechatRecoveryGuidance(source.attachment_index_issue).message)}</p>}
+        {!source.wechat_progress && source.attachment_backfill_needed && <p role="status">{t('有图片未随消息上传，尚未确认补齐。')}</p>}
+        {(failed || source.wechat_progress) && <WizardActionButton className="wxv-btn"
+          disabled={!failed && (runtime.paused || source.wechat_progress?.phase === 'waiting')} onAction={async () => {
           setError('');
           try {
             await invoke('wechat_backup_retry', { accountId: source.account_id });
             await refreshTaskRuntime();
           } catch (reason) { setError(errorText(reason)); }
-        }}>{t('重新检查')}</WizardActionButton>}
-        {failed && source.recovery_reason === 'authorization' && <button type="button" className="wxv-btn" onClick={() => onRecoverWechatKeys(source.account_id)}>{t('更新微信密钥')}</button>}
+        }}>{failed ? t('重新检查') : t('核对微信备份')}</WizardActionButton>}
+        {((failed && source.recovery_reason === 'authorization') || source.attachment_index_issue === 'authorization') && <button type="button" className="wxv-btn" onClick={() => onRecoverWechatKeys(source.account_id)}>{t('更新微信密钥')}</button>}
       </div>
       );
     })}

@@ -1,5 +1,6 @@
 //! Verify local WeChat backup reads and resume the affected source.
 
+use crate::config_runtime::WechatAttachmentIndexRead;
 pub(crate) use crate::config_runtime::WechatRecoveryReason as RecoveryKind;
 use crate::diagnostics::wechat_backup::{Blocker, Check, Database, Read, Retry, StateWrite};
 use crate::wechat::decrypt::ReadFailure;
@@ -64,10 +65,10 @@ pub(crate) fn verify_wechat_backup_read(
     expected_database: Option<&str>,
     outcomes: &[DecryptOutcome],
     check: Option<&mut Check>,
-) -> Result<(), WechatBackupReadError> {
+) -> Result<WechatAttachmentIndexRead, WechatBackupReadError> {
     let result = backup_read_result(account, expected_database, outcomes);
     let (result, blocker) = match result {
-        Ok(()) => (Ok(()), None),
+        Ok(index) => (Ok(index), None),
         Err((error, blocker)) => (Err(error), Some(blocker)),
     };
     if let Some(check) = check {
@@ -81,12 +82,11 @@ fn backup_read_result(
     account: &str,
     expected_database: Option<&str>,
     outcomes: &[DecryptOutcome],
-) -> Result<(), (WechatBackupReadError, Blocker)> {
-    // Avatars are best-effort upload metadata. The attachment index stays required.
+) -> Result<WechatAttachmentIndexRead, (WechatBackupReadError, Blocker)> {
     let required = || {
         outcomes
             .iter()
-            .filter(|o| !o.rel.starts_with("head_image/"))
+            .filter(|o| !o.rel.starts_with("head_image/") && o.rel != resource_recovery::DATABASE)
     };
     if outcomes.iter().any(|o| o.account != account) {
         return Err((
@@ -94,7 +94,9 @@ fn backup_read_result(
             Blocker::UnexpectedAccount,
         ));
     }
-    if let Some(database) = expected_database.filter(|database| !database.is_empty()) {
+    if let Some(database) = expected_database
+        .filter(|database| !database.is_empty() && *database != resource_recovery::DATABASE)
+    {
         let Some(previous) = required().find(|o| o.rel == database) else {
             let mut error = WechatBackupReadError::new(Some(database), RecoveryKind::TemporaryFile);
             error.detail = "上次读取失败的微信数据库暂未找到。";
@@ -135,7 +137,21 @@ fn backup_read_result(
             Blocker::unreadable(failure),
         ));
     }
-    Ok(())
+    Ok(
+        match outcomes
+            .iter()
+            .find(|o| o.rel == resource_recovery::DATABASE)
+        {
+            Some(outcome) if outcome.readable() => WechatAttachmentIndexRead::Readable,
+            Some(outcome) => WechatAttachmentIndexRead::Unreadable(
+                WechatBackupReadError::from_outcome(outcome).reason,
+            ),
+            None if expected_database == Some(resource_recovery::DATABASE) => {
+                WechatAttachmentIndexRead::Unreadable(RecoveryKind::TemporaryFile)
+            }
+            None => WechatAttachmentIndexRead::NotFound,
+        },
+    )
 }
 
 pub(crate) fn wechat_backup_needs_keys(account: &str, source: &config_runtime::Source) -> bool {
@@ -158,11 +174,15 @@ pub(crate) fn recovery_reason(
 }
 
 pub(crate) const RECOVERY_REVIEW: u32 = 2;
+const ATTACHMENT_PAUSE_REVIEW: u32 = 3;
 
 pub(crate) fn legacy_review_due(account: &str, source: &config_runtime::Source) -> bool {
     !whatsapp::is_account(account)
-        && source.wechat_key_failure.is_some()
-        && source.recovery_review < RECOVERY_REVIEW
+        && source.wechat_key_failure.as_ref().is_some_and(|failure| {
+            source.recovery_review < RECOVERY_REVIEW
+                || (failure.database == resource_recovery::DATABASE
+                    && source.recovery_review < ATTACHMENT_PAUSE_REVIEW)
+        })
 }
 
 /// Separate a file that is still being replaced from a key that cannot be recovered.
@@ -549,7 +569,7 @@ pub(crate) fn save_check_failure(
     source.recovery_hold = false;
     source.full_backup_resumed = false;
     source.recovery_job_id = None;
-    source.recovery_review = RECOVERY_REVIEW;
+    source.recovery_review = ATTACHMENT_PAUSE_REVIEW;
     source.last_error = Some(issue.detail.into());
 }
 
@@ -618,21 +638,25 @@ pub(crate) fn resume_wechat_backup(
         let Some(failure) = pending_wechat_key_failure(data, value, owner) else {
             return Ok(());
         };
-        if let Err(error) = verify_wechat_backup_read(
+        let index = match verify_wechat_backup_read(
             &owner.account_id,
             Some(&failure.database),
             outcomes,
             check.as_deref_mut(),
         ) {
-            recovery = WechatBackupRecovery::Blocked(error);
-            return Ok(());
-        }
+            Ok(index) => index,
+            Err(error) => {
+                recovery = WechatBackupRecovery::Blocked(error);
+                return Ok(());
+            }
+        };
         let source = value
             .runtime
             .sources
             .get_mut(&owner.account_id)
             .ok_or("来源已移除。")?;
         source.wechat_key_failure = None;
+        source.wechat_attachment_index = Some(index);
         source.key_recovery_pending = true;
         source.recovery_requested = false;
         source.recovery_hold = true;

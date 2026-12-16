@@ -187,6 +187,9 @@ pub fn idle_maintenance(data: &Path) -> Result<(), String> {
             j.status == "completed"
                 && crate::upload_completion_is_verified(j)
                 && !crate::upload_job_has_pending_sync(j)
+                && j.wechat_attachment_gap.is_none()
+                && j.wechat_missing.is_empty()
+                && !crate::task_runtime::wechat_repair::needs_receipt(&state.sync, &j.id)
         })
         .collect();
     terminal.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -208,6 +211,9 @@ pub fn idle_maintenance(data: &Path) -> Result<(), String> {
                 || j.status != "completed"
                 || !crate::upload_completion_is_verified(j)
                 || crate::upload_job_has_pending_sync(j)
+                || j.wechat_attachment_gap.is_some()
+                || !j.wechat_missing.is_empty()
+                || crate::task_runtime::wechat_repair::needs_receipt(&s.sync, &j.id)
         });
         s.runtime.last_cleanup = Some(chrono::Utc::now().to_rfc3339());
         Ok(())
@@ -414,6 +420,62 @@ mod maintenance_tests {
                 .upload_queue
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn idle_cleanup_keeps_the_scope_of_an_unrepaired_attachment_gap() {
+        use crate::settings::{UploadJob, UploadOwner, UploadScope};
+        let temp = tempfile::tempdir().unwrap();
+        let owner = UploadOwner {
+            base_url: "https://example.test".into(),
+            space_id: "7".into(),
+            account_id: "wechat-fixture".into(),
+            user_id: 1,
+            device_id: "fixture-device".into(),
+        };
+        let mut old_jobs = Vec::new();
+        for id in ["ordinary", "attachment-gap"] {
+            let mut job = UploadJob {
+                id: id.into(),
+                account_id: owner.account_id.clone(),
+                space_id: owner.space_id.clone(),
+                owner: Some(owner.clone()),
+                batch_id: Some(1 + old_jobs.len() as i64),
+                status: "completed".into(),
+                created_at: "2020-01-01T00:00:00Z".into(),
+                updated_at: "2020-01-01T00:00:00Z".into(),
+                scope: Some(UploadScope {
+                    usernames: vec!["fixture-chat".into()],
+                    since: None,
+                    until: None,
+                    base_url: owner.base_url.clone(),
+                    message_selection: Default::default(),
+                }),
+                ..Default::default()
+            };
+            if id == "attachment-gap" {
+                let mut saved = serde_json::to_value(&job).unwrap();
+                saved["wechat_attachment_gap"] = serde_json::json!("authorization");
+                job = serde_json::from_value(saved).unwrap();
+            }
+            job.verified_completion_digest = crate::upload_completion_digest(&job);
+            assert!(job.verified_completion_digest.is_some());
+            old_jobs.push(job);
+        }
+        crate::settings::update(temp.path(), |state| {
+            state.upload_queue = old_jobs;
+            Ok(())
+        })
+        .unwrap();
+
+        idle_maintenance(temp.path()).unwrap();
+        let state = crate::settings::load(temp.path()).unwrap();
+        assert_eq!(state.upload_queue.len(), 1);
+        assert_eq!(state.upload_queue[0].id, "attachment-gap");
+        assert_eq!(
+            state.upload_queue[0].scope.as_ref().unwrap().usernames,
+            ["fixture-chat"]
         );
     }
 }

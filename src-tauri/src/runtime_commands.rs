@@ -224,6 +224,8 @@ pub(super) fn task_runtime_status(app: AppHandle) -> Result<serde_json::Value, S
         if let Some(scope) = job.scope.as_mut() {
             scope.message_selection.clear();
         }
+        job.wechat_missing.clear();
+        job.wechat_repair = None;
         job.covered.clear();
         job.voice_pending.clear();
         job.voice_processed.clear();
@@ -302,10 +304,16 @@ pub(super) fn task_runtime_status(app: AppHandle) -> Result<serde_json::Value, S
 }
 
 fn source_snapshots(s: &settings::AppSettings, owners: &HashMap<String, settings::UploadOwner>) -> Vec<serde_json::Value> {
+    let show_attachments = s.backup.attachments != "text";
     s.runtime.sources.iter().filter(|(account, source)| {
         owners.get(*account).is_some_and(|owner| source.owner.as_ref()
             .is_some_and(|old| config_runtime::same_principal(old, owner)))
-    }).map(|(account, source)| serde_json::json!({
+    }).map(|(account, source)| {
+        let progress = task_runtime::wechat_repair::snapshot(s, &owners[account]);
+        let needs_backfill = progress.as_ref().is_some_and(|p| {
+            p["attachments"].as_u64().is_none_or(|count| count > 0)
+        });
+        serde_json::json!({
         "account_id": account,
         "platform": crate::expected_source_type(account),
         "setup_complete": source.completed && !source.draft,
@@ -313,8 +321,13 @@ fn source_snapshots(s: &settings::AppSettings, owners: &HashMap<String, settings
         "backup_needs_keys": task_runtime::wechat_backup_needs_keys(account, source),
         "recovery_reason": task_runtime::recovery_reason(account, source),
         "recovery_phase": task_runtime::recovery_phase(account, source),
+        "attachment_index_issue": source.wechat_attachment_index
+            .filter(|_| show_attachments)
+            .and_then(config_runtime::WechatAttachmentIndexRead::issue),
+        "attachment_backfill_needed": needs_backfill,
+        "wechat_progress": progress,
         "wizard_step": if source.completed && !source.draft { None } else { Some(resume_step(source)) },
-    })).collect()
+    })}).collect()
 }
 
 fn resume_step(source: &config_runtime::Source) -> &str {
@@ -331,6 +344,68 @@ fn resume_step(source: &config_runtime::Source) -> &str {
 #[cfg(test)]
 mod source_snapshot_tests {
     use super::*;
+
+    #[test]
+    fn a_confirmed_text_batch_does_not_hide_its_attachment_gap() {
+        use config_runtime::{WechatAttachmentIndexRead, WechatRecoveryReason};
+        let owner = settings::UploadOwner {
+            account_id: "wechat-fixture".into(),
+            user_id: 1,
+            device_id: "device".into(),
+            space_id: "space".into(),
+            base_url: "https://example.invalid".into(),
+        };
+        let account = &owner.account_id;
+        let owners = HashMap::from([(account.clone(), owner.clone())]);
+        let mut value = settings::AppSettings::default();
+        value.runtime.sources.insert(
+            account.clone(),
+            config_runtime::Source {
+                owner: Some(owner.clone()),
+                completed: true,
+                full_backup_resumed: true,
+                recovery_job_id: Some("after-recovery".into()),
+                wechat_attachment_index: Some(WechatAttachmentIndexRead::Unreadable(
+                    WechatRecoveryReason::Permission,
+                )),
+                ..Default::default()
+            },
+        );
+        let row = &source_snapshots(&value, &owners)[0];
+        assert_eq!(row["recovery_phase"], "backup_succeeded");
+        assert_eq!(row["attachment_index_issue"], "permission");
+
+        value
+            .runtime
+            .sources
+            .get_mut(account)
+            .unwrap()
+            .wechat_attachment_index = Some(WechatAttachmentIndexRead::Readable);
+        value.upload_queue.push(settings::UploadJob {
+            owner: Some(settings::UploadOwner {
+                user_id: 2,
+                ..owner.clone()
+            }),
+            status: "completed".into(),
+            wechat_attachment_gap: Some(WechatRecoveryReason::Permission),
+            account_id: account.clone(),
+            ..Default::default()
+        });
+        assert_eq!(
+            source_snapshots(&value, &owners)[0]["attachment_backfill_needed"],
+            false
+        );
+        value.upload_queue[0].owner = Some(owner.clone());
+        let row = &source_snapshots(&value, &owners)[0];
+        assert!(row["attachment_index_issue"].is_null());
+        assert_eq!(row["attachment_backfill_needed"], true);
+
+        value.backup.attachments = "text".into();
+        assert_eq!(
+            source_snapshots(&value, &owners)[0]["attachment_backfill_needed"],
+            false
+        );
+    }
 
     #[test]
     fn resume_uses_saved_step_and_only_migrates_confirmed_legacy_selections() {
