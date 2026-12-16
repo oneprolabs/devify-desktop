@@ -332,3 +332,44 @@
 .auth-login-modal:has(.auth-browser-option .auth-error) .auth-login-fields {
   gap: 10px;
 }
+
+.network-check {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 8px;
+  margin-top: 8px;
+  padding-top: 14px;
+  border-top: 1px solid #e7e7e4;
+  font-size: 13px;
+}
+
+.network-check button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid #dededb;
+  border-radius: 6px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+}
+
+.network-check button svg { width: 14px; height: 14px; }
+.network-check button:disabled { opacity: .55; }
+.network-check button:enabled:hover { background: #f6f6f4; }
+.network-check p { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.network-check p::before {
+  content: '';
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-inline-end: 7px;
+  border-radius: 50%;
+  background: #999;
+}
+.network-check [data-state="ok"]::before { background: #299745; }
+.network-check [data-state="slow"]::before { background: #ca7915; }
+.network-check [data-state="error"]::before { background: #c53c33; }

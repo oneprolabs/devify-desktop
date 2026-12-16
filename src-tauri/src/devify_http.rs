@@ -1,12 +1,13 @@
 //! Correlate Devify requests using content-free local diagnostics, and retry the
 //! failures that are safe to repeat.
-use crate::diagnostics::{self, AuthHttpAttempt, Code, EventInput, Module, Operation};
-use crate::http_client::{self, DevifyRequest, PreparedRequest, REQUEST_TIMEOUT};
-#[cfg(test)]
-use crate::http_client::ProxyUse;
+use crate::diagnostics::{self, Code, EventInput, HttpAttempt, Module, Operation};
+use crate::http_client::{self, DevifyRequest, PreparedRequest, ProxyUse, REQUEST_TIMEOUT};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+mod page_read;
+pub(crate) use page_read::is_page_read;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(try_from = "String", into = "String")]
@@ -55,48 +56,46 @@ pub(crate) fn new_request_id() -> RequestId {
 
 /// How hard one request tries before its failure is reported.
 ///
-/// Only idempotent reads may be repeated after a timeout or a 5xx: the server may
-/// already have applied a write, and repeating it would duplicate a device, topic
-/// or upload. For writes, a connect failure is the only proof that nothing arrived.
+/// Only reads may be repeated after a response timeout or a retryable status:
+/// the server may already have applied a write.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryPolicy {
-    /// Total attempts, including the first one.
-    attempts: u32,
     /// Reads are safe to repeat; writes are only repeated when nothing was sent.
     idempotent: bool,
-    /// Upper bound for one attempt, so `attempts` cannot stretch the deadline.
+    retry_status: bool,
+    /// Upper bound for one attempt within the shared deadline.
     attempt_timeout: Duration,
     budget: Duration,
-    /// Browser config reads can switch routes even after the request was sent.
-    proxy_fallback_on_timeout: bool,
 }
 
 impl RetryPolicy {
-    /// Reads: retry connect failures, timeouts and transient gateway statuses.
+    /// A read can change routes on a transport failure, or retry a transient HTTP response.
     pub const READ: Self = Self {
-        attempts: 3,
         idempotent: true,
+        retry_status: true,
         attempt_timeout: REQUEST_TIMEOUT,
-        budget: RETRY_BUDGET,
-        proxy_fallback_on_timeout: false,
+        budget: Duration::from_secs(25),
+    };
+
+    pub(crate) const PROBE: Self = Self {
+        idempotent: true,
+        retry_status: false,
+        attempt_timeout: Duration::from_secs(5),
+        budget: Duration::from_secs(5),
+    };
+
+    // Leave a small margin to report the diagnostic result before the UI deadline.
+    pub(crate) const PROXY_PROBE: Self = Self {
+        attempt_timeout: Duration::from_millis(4900),
+        ..Self::PROBE
     };
 
     /// Writes: retry only when the connection could not be established at all.
     pub const WRITE: Self = Self {
-        attempts: 2,
         idempotent: false,
+        retry_status: false,
         attempt_timeout: REQUEST_TIMEOUT,
         budget: RETRY_BUDGET,
-        proxy_fallback_on_timeout: false,
-    };
-
-    /// Leave time for a second connection before giving the login dialog back.
-    pub(crate) const BROWSER_CONFIG: Self = Self {
-        attempts: 2,
-        attempt_timeout: Duration::from_secs(12),
-        budget: Duration::from_secs(25),
-        proxy_fallback_on_timeout: true,
-        ..Self::READ
     };
 
     pub fn for_method(method: &reqwest::Method) -> Self {
@@ -111,6 +110,7 @@ impl RetryPolicy {
 /// All attempts of one request share this deadline, so retrying an unresponsive
 /// server never makes the UI wait much longer than a single request would.
 const RETRY_BUDGET: Duration = Duration::from_secs(45);
+const FIRST_READ_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_BASE_DELAY: Duration = Duration::from_millis(300);
 /// Do not start an attempt with less time than this left in the budget.
 const RETRY_MIN_WINDOW: Duration = Duration::from_secs(2);
@@ -118,10 +118,6 @@ const RETRY_MIN_WINDOW: Duration = Duration::from_secs(2);
 /// Gateway and rate-limit answers that mean "try again", not "the request is wrong".
 fn transient_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504)
-}
-
-fn retry_delay(attempt: u32) -> Duration {
-    RETRY_BASE_DELAY * 2u32.pow(attempt.saturating_sub(1).min(3))
 }
 
 /// Return fixed labels, never the URL or text of an upstream error.
@@ -242,7 +238,7 @@ async fn traced_send(
     hint: Option<diagnostics::RequestInfo>,
     flow_id: &RequestId,
     attempt: u32,
-    auth_attempt: Option<AuthHttpAttempt<'_>>,
+    http_attempt: Option<HttpAttempt<'_>>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let id = new_request_id();
     let started = std::time::Instant::now();
@@ -258,7 +254,7 @@ async fn traced_send(
         http_status: None,
         request,
     };
-    let _ = diagnostics::record_http(root, event.clone(), flow_id, attempt, auth_attempt, None);
+    let _ = diagnostics::record_http(root, event.clone(), flow_id, attempt, http_attempt, None);
     let result = builder.header("X-Request-ID", id.0.as_str()).send().await;
     let mut completed = event;
     completed.duration_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
@@ -292,7 +288,7 @@ async fn traced_send(
             Some(transport_reason(error))
         }
     };
-    let _ = diagnostics::record_http(root, completed, flow_id, attempt, auth_attempt, reason);
+    let _ = diagnostics::record_http(root, completed, flow_id, attempt, http_attempt, reason);
     result
 }
 
@@ -384,16 +380,31 @@ async fn send_attempts(
 ) -> Result<reqwest::Response, reqwest::Error> {
     let started = Instant::now();
     let PreparedRequest {
+        page_profile,
         first: mut pending,
         first_proxy: mut proxy,
         mut fallback,
         mode,
         system_first,
+        proxy_generation,
+        read_only,
+        follows_redirects,
     } = prepared;
-    let attempts = policy.map_or(1 + u32::from(fallback.is_some()), |policy| {
-        policy.attempts.max(1)
-    });
+    let attempts = 1 + u32::from(policy.is_some() || fallback.is_some());
     let budget = policy.map_or(RETRY_BUDGET, |policy| policy.budget);
+    let retry_read = read_only && policy.is_some_and(|policy| policy.idempotent);
+    // An explicit proxy must stay on that route. Only repeat safe reads,
+    // and leave the short public probe to its own staged retry.
+    let retry_proxy_read = retry_read
+        && mode == crate::network_connection::Mode::SystemProxy
+        && matches!(proxy, ProxyUse::Http | ProxyUse::Https)
+        && policy.is_some_and(|p| p.retry_status);
+    let page = page_profile.filter(|_| {
+        retry_read
+            && policy.is_some_and(|p| p.retry_status)
+            && (fallback.is_some() || matches!(proxy, ProxyUse::Http | ProxyUse::Https))
+    });
+    let retry_write_connect = !read_only && !follows_redirects;
     let mut using_fallback = false;
     let (flow_id, browser_flow_id) = match auth_flow {
         Some(AuthFlow::Browser(id)) => (new_request_id(), Some(id)),
@@ -403,64 +414,178 @@ async fn send_attempts(
 
     for attempt in 1..=attempts {
         // A multipart or streamed body cannot be replayed.
-        let next = policy
+        let mut next = policy
             .filter(|_| attempt < attempts)
             .and_then(|_| pending.try_clone());
+        // reqwest's request timeout also covers the response body. Apply the
+        // route deadline only while waiting for headers on replayable reads.
+        let switch_on_delay = attempt == 1
+            && retry_read
+            && policy.is_some_and(|p| p.retry_status)
+            && (fallback.is_some() || retry_proxy_read);
         if let Some(policy) = policy {
             let remaining = budget.saturating_sub(started.elapsed());
-            pending = pending.timeout(remaining.min(policy.attempt_timeout));
+            let timeout = if retry_read && fallback.is_some() && !policy.retry_status {
+                policy.attempt_timeout.min(budget / 2)
+            } else {
+                policy.attempt_timeout
+            };
+            pending = pending.timeout(remaining.min(timeout));
         }
         let (module, hint) = trace.clone().unwrap_or((Module::Api, None));
-        let auth_attempt = auth_flow.map(|_| AuthHttpAttempt {
+        let http_attempt = HttpAttempt {
             browser_flow_id,
             mode,
             proxy,
+            proxy_generation,
             route: if using_fallback {
-                "fallback_system"
+                if system_first {
+                    "fallback_direct"
+                } else {
+                    "fallback_system"
+                }
             } else if system_first {
                 "system"
             } else {
                 "direct"
             },
-        });
-        let result = traced_send(pending, root, module, hint, &flow_id, attempt, auth_attempt).await;
+        };
+        let primary = traced_send(
+            pending,
+            root,
+            module.clone(),
+            hint,
+            &flow_id,
+            attempt,
+            Some(http_attempt),
+        );
+        let result = if let Some(retry) = next.take_if(|_| switch_on_delay) {
+            let deadline = tokio::time::Instant::now() + FIRST_READ_HEADER_TIMEOUT;
+            tokio::pin!(primary);
+            let headers = if let (Some(profile), Some(generation)) = (page, proxy_generation) {
+                tokio::select! {
+                    biased;
+                    result = &mut primary => Ok(result),
+                    _ = tokio::time::sleep(page_read::delay(system_first && fallback.is_some())) => {
+                        if let Some(backup) = page_read::backup(
+                            profile, root, http_attempt, generation, fallback.as_ref(), &retry,
+                        ) {
+                            let remaining = budget.saturating_sub(started.elapsed());
+                            let second = traced_send(
+                                backup.builder.timeout(remaining), root, module, None, &flow_id, 2, Some(backup.attempt),
+                            );
+                            let (outcome, won) = page_read::race(primary, second).await;
+                            if won {
+                                if let Some(pool) = backup.pool {
+                                    profile.promote_proxy(pool, started);
+                                }
+                                if fallback.is_some() {
+                                    http_client::remember_route(root, generation, started, !system_first);
+                                }
+                            }
+                            return outcome;
+                        }
+                        tokio::time::timeout_at(deadline, primary).await
+                    }
+                }
+            } else {
+                tokio::time::timeout_at(deadline, primary).await
+            };
+            match headers {
+                Ok(result) => {
+                    next = Some(retry);
+                    result
+                }
+                Err(_) => {
+                    if let Some((builder, _, fallback_proxy)) = fallback.take() {
+                        using_fallback = true;
+                        pending = builder;
+                        proxy = fallback_proxy;
+                    } else {
+                        pending = retry;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            primary.await
+        };
+        if system_first && !using_fallback && mode == crate::network_connection::Mode::Auto {
+            if let Err(error) = &result {
+                if (error.is_timeout() || error.is_connect())
+                    && error.url().is_some_and(|url| {
+                        url[..url::Position::BeforePath] == *crate::settings::OFFICIAL_API_BASE
+                    })
+                {
+                    if let Some(generation) = proxy_generation {
+                        http_client::remember_route(root, generation, started, false);
+                    }
+                }
+            }
+        }
+        // A gateway response can also come from the service. Change the
+        // remembered route only after the alternate path has actually worked.
         if using_fallback
             && result.as_ref().is_ok_and(|response| {
                 response.status().is_success()
                     || response.status() == reqwest::StatusCode::NOT_MODIFIED
             })
         {
-            http_client::remember_proxy_route(root);
+            if let Some(generation) = proxy_generation {
+                http_client::remember_route(root, generation, started, !system_first);
+            }
         }
         if attempt == attempts {
             return result;
         }
-        let delay = retry_delay(attempt);
-        if budget.saturating_sub(started.elapsed()) <= delay + RETRY_MIN_WINDOW {
+        if budget.saturating_sub(started.elapsed()) <= RETRY_BASE_DELAY + RETRY_MIN_WINDOW {
             return result;
         }
         if let Some((builder, _, fallback_proxy)) = fallback.take_if(|(_, original, _)| {
-            result.as_ref().is_err_and(|error| {
-                error.url() == Some(original)
-                    && (error.is_connect()
-                        || (error.is_timeout()
-                            && policy.is_some_and(|policy| policy.proxy_fallback_on_timeout)))
-            })
+            match &result {
+                // Only an official-origin Auto read can have a direct fallback.
+                // Respect redirects and explicit server backoff instructions.
+                Ok(response) => {
+                    system_first
+                        && mode == crate::network_connection::Mode::Auto
+                        && retry_read
+                        && response.url() == original
+                        && matches!(response.status().as_u16(), 502 | 504)
+                        && !response
+                            .headers()
+                            .contains_key(reqwest::header::RETRY_AFTER)
+                }
+                Err(error) => {
+                    error.url() == Some(original)
+                        && (retry_read && error.is_timeout()
+                            || (read_only || retry_write_connect) && error.is_connect())
+                }
+            }
         }) {
             using_fallback = true;
             pending = builder;
             proxy = fallback_proxy;
             continue;
         }
-        let retryable = policy.is_some_and(|policy| match &result {
-            Ok(response) => policy.idempotent && transient_status(response.status()),
-            Err(error) => error.is_connect() || (policy.idempotent && error.is_timeout()),
-        });
+        let retryable = match &result {
+            Ok(response) => {
+                retry_read
+                    && policy.is_some_and(|p| p.retry_status)
+                    && transient_status(response.status())
+                    && !response
+                        .headers()
+                        .contains_key(reqwest::header::RETRY_AFTER)
+            }
+            Err(error) => {
+                (retry_write_connect && error.is_connect())
+                    || (retry_proxy_read && error.is_timeout())
+            }
+        };
         let Some(next) = next.filter(|_| retryable) else {
             return result;
         };
         drop(result);
-        tokio::time::sleep(delay).await;
+        tokio::time::sleep(RETRY_BASE_DELAY).await;
         pending = next;
     }
     unreachable!("at least one request attempt always runs")
@@ -491,12 +616,22 @@ impl RequestTrace for reqwest::RequestBuilder {
         module: Module,
         policy: RetryPolicy,
     ) -> Result<reqwest::Response, reqwest::Error> {
+        let (client, request) = self.build_split();
+        let request = request?;
+        let read_only = matches!(
+            *request.method(),
+            reqwest::Method::GET | reqwest::Method::HEAD
+        );
         let prepared = PreparedRequest {
-            first: self,
+            page_profile: None,
+            first: reqwest::RequestBuilder::from_parts(client, request),
             first_proxy: ProxyUse::Unknown,
             fallback: None,
             mode: crate::network_connection::Mode::default(),
             system_first: false,
+            proxy_generation: None,
+            read_only,
+            follows_redirects: false,
         };
         send_attempts(prepared, root, Some((module, None)), Some(policy), None).await
     }
@@ -740,6 +875,14 @@ mod tests {
         listener: std::net::TcpListener,
         statuses: Vec<u16>,
     ) -> std::thread::JoinHandle<Vec<String>> {
+        serve_with_headers(listener, statuses, "")
+    }
+
+    fn serve_with_headers(
+        listener: std::net::TcpListener,
+        statuses: Vec<u16>,
+        headers: &'static str,
+    ) -> std::thread::JoinHandle<Vec<String>> {
         std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -782,7 +925,7 @@ mod tests {
                 ids.push(id);
                 write!(
                     stream,
-                    "HTTP/1.1 {status} Test\r\nX-Request-ID: attempt\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    "HTTP/1.1 {status} Test\r\n{headers}X-Request-ID: attempt\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
                 )
                 .unwrap();
             }
@@ -802,6 +945,7 @@ mod tests {
         url: reqwest::Url,
         proxy: std::net::SocketAddr,
     ) -> PreparedRequest {
+        let read_only = matches!(method, reqwest::Method::GET | reqwest::Method::HEAD);
         let first = reqwest::Client::builder()
             .no_proxy()
             .build()
@@ -813,12 +957,149 @@ mod tests {
             .unwrap()
             .request(method, url.clone());
         PreparedRequest {
+            page_profile: None,
             first,
             first_proxy: ProxyUse::None,
             fallback: Some((fallback, url, ProxyUse::Http)),
             mode: Mode::Auto,
             system_first: false,
+            proxy_generation: None,
+            read_only,
+            follows_redirects: false,
         }
+    }
+
+    fn remembered_proxy_request(
+        method: reqwest::Method,
+    ) -> (
+        PreparedRequest,
+        std::net::TcpListener,
+        std::net::TcpListener,
+    ) {
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = reqwest::Url::parse(&format!("http://{}/config", origin.local_addr().unwrap()))
+            .unwrap();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut request = request_with_proxy_fallback(method, url, proxy.local_addr().unwrap());
+        let (proxied, url, proxy_use) = request.fallback.take().unwrap();
+        request.fallback = Some((request.first, url, ProxyUse::None));
+        request.first = proxied;
+        request.first_proxy = proxy_use;
+        request.system_first = true;
+        (request, origin, proxy)
+    }
+
+    #[test]
+    fn remembered_proxy_gateway_errors_try_direct_once_for_safe_reads_only() {
+        for (status, policy) in [
+            (502, RetryPolicy::PROBE),
+            (502, RetryPolicy::READ),
+            (504, RetryPolicy::READ),
+        ] {
+            let (request, origin, proxy) = remembered_proxy_request(reqwest::Method::GET);
+            let server = serve(origin, vec![200]);
+            let gateway = serve(proxy, vec![status]);
+            let root = tempfile::tempdir().unwrap();
+            let response = runtime()
+                .block_on(send_attempts(
+                    request,
+                    root.path(),
+                    None,
+                    Some(policy),
+                    None,
+                ))
+                .unwrap();
+            assert!(response.status().is_success(), "gateway {status}");
+            assert_eq!(gateway.join().unwrap().len(), 1);
+            assert_eq!(server.join().unwrap().len(), 1);
+            let logs = diagnostics::snapshot(root.path(), 0);
+            assert!(logs
+                .to_string()
+                .contains("route=fallback_direct proxy=none"));
+        }
+    }
+
+    #[test]
+    fn gateway_errors_do_not_replay_writes_or_ignore_retry_after() {
+        for (method, headers) in [
+            (reqwest::Method::POST, ""),
+            (reqwest::Method::GET, "Retry-After: 30\r\n"),
+        ] {
+            let (request, origin, proxy) = remembered_proxy_request(method);
+            let gateway = serve_with_headers(proxy, vec![502], headers);
+            let root = tempfile::tempdir().unwrap();
+            let response = runtime()
+                .block_on(send_attempts(
+                    request,
+                    root.path(),
+                    None,
+                    Some(RetryPolicy::READ),
+                    None,
+                ))
+                .unwrap();
+            assert_eq!(response.status(), 502);
+            assert_eq!(gateway.join().unwrap().len(), 1);
+            origin.set_nonblocking(true).unwrap();
+            assert_eq!(
+                origin.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn auto_returns_to_direct_before_a_slow_remembered_proxy_times_out() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut request, origin, _stalled) = remembered_proxy_request(reqwest::Method::GET);
+        let server = serve(origin, vec![200]);
+        let generation = http_client::api()
+            .get(crate::settings::OFFICIAL_API_BASE)
+            .prepare(root.path())
+            .unwrap()
+            .proxy_generation
+            .unwrap();
+        request.page_profile = Some(http_client::api());
+        request.proxy_generation = Some(generation);
+        http_client::remember_route(root.path(), generation, Instant::now(), true);
+        let response = runtime().block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(1300),
+                send_attempts(request, root.path(), None, Some(RetryPolicy::READ), None),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        });
+        assert!(response.status().is_success());
+        assert_eq!(server.join().unwrap().len(), 1);
+        let next = http_client::api()
+            .get(crate::settings::OFFICIAL_API_BASE)
+            .prepare(root.path())
+            .unwrap();
+        assert!(!next.system_first);
+    }
+
+    #[test]
+    fn auto_read_recovers_from_a_dead_remembered_proxy() {
+        let (request, origin, proxy) = remembered_proxy_request(reqwest::Method::GET);
+        drop(proxy);
+        let server = serve(origin, vec![200]);
+        let root = tempfile::tempdir().unwrap();
+        let response = runtime()
+            .block_on(send_attempts(
+                request,
+                root.path(),
+                None,
+                Some(RetryPolicy::READ),
+                None,
+            ))
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(server.join().unwrap().len(), 1);
+        let logs = diagnostics::snapshot(root.path(), 0);
+        assert!(logs
+            .to_string()
+            .contains("route=fallback_direct proxy=none"));
     }
 
     #[test]
@@ -839,7 +1120,7 @@ mod tests {
                 request,
                 root.path(),
                 Some((Module::Auth, None)),
-                Some(RetryPolicy::BROWSER_CONFIG),
+                Some(RetryPolicy::READ),
                 Some(AuthFlow::Browser(&browser_flow)),
             ))
             .unwrap();
@@ -859,11 +1140,10 @@ mod tests {
             request_id_of(lines[0].as_str().unwrap()),
             request_id_of(lines[2].as_str().unwrap())
         );
-        http_client::forget_proxy_route(root.path());
     }
 
     #[test]
-    fn browser_config_auto_falls_back_after_direct_response_timeout() {
+    fn ordinary_read_auto_falls_back_after_direct_response_timeout() {
         runtime().block_on(async {
             use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -904,16 +1184,15 @@ mod tests {
             });
 
             let root = tempfile::tempdir().unwrap();
-            let browser_flow = diagnostics::flow::id();
             let result = send_attempts(
                 request,
                 root.path(),
-                Some((Module::Auth, None)),
+                Some((Module::Api, None)),
                 Some(RetryPolicy {
                     attempt_timeout: Duration::from_millis(400),
-                    ..RetryPolicy::BROWSER_CONFIG
+                    ..RetryPolicy::READ
                 }),
-                Some(AuthFlow::Browser(&browser_flow)),
+                None,
             )
             .await;
             direct_server.abort();
@@ -922,7 +1201,6 @@ mod tests {
                 .status();
             assert_eq!(status, reqwest::StatusCode::OK);
             proxy_server.await.unwrap();
-            http_client::forget_proxy_route(root.path());
 
             let logs = diagnostics::snapshot(root.path(), 0);
             let lines = logs["lines"].as_array().unwrap();
@@ -1014,11 +1292,54 @@ mod tests {
     }
 
     #[test]
+    fn explicit_proxy_read_retries_a_stalled_connection_on_the_same_route() {
+        use tokio::io::AsyncWriteExt;
+        let root = tempfile::tempdir().unwrap();
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(format!("http://{address}")).unwrap())
+                .build()
+                .unwrap();
+            let request = PreparedRequest {
+                page_profile: None,
+                first: client.get("http://example.invalid/config"),
+                first_proxy: ProxyUse::Http,
+                fallback: None,
+                mode: Mode::SystemProxy,
+                system_first: true,
+                proxy_generation: None,
+                read_only: true,
+                follows_redirects: false,
+            };
+            let server = tokio::spawn(async move {
+                let (_stalled, _) = listener.accept().await.unwrap();
+                let (mut next, _) = listener.accept().await.unwrap();
+                let mut data = [0; 2048];
+                let n = next.read(&mut data).await.unwrap();
+                assert!(data[..n].starts_with(b"GET http://example.invalid/config "));
+                next.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+            let policy = RetryPolicy {
+                attempt_timeout: Duration::from_millis(350),
+                budget: Duration::from_secs(4),
+                ..RetryPolicy::READ
+            };
+            let result = send_attempts(request, root.path(), None, Some(policy), None).await;
+            assert_eq!(result.unwrap().status(), 200);
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
     fn browser_config_distinguishes_a_stalled_proxy_tunnel_from_a_stalled_response() {
         let root = tempfile::tempdir().unwrap();
         let browser_flow = diagnostics::flow::id();
         let config_path = "/api/v1/auth/desktop/config";
-        assert_eq!(RetryPolicy::BROWSER_CONFIG.budget, Duration::from_secs(25));
+        assert_eq!(RetryPolicy::READ.budget, Duration::from_secs(25));
         runtime().block_on(async {
             for tunnel in [true, false] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1047,11 +1368,15 @@ mod tests {
                     std::future::pending::<()>().await;
                 });
                 let prepared = PreparedRequest {
+                    page_profile: None,
                     first: builder.connect_timeout(Duration::from_millis(150)).build().unwrap().get(url),
                     first_proxy: if tunnel { ProxyUse::Http } else { ProxyUse::None },
                     fallback: None,
                     mode: if tunnel { Mode::SystemProxy } else { Mode::Direct },
                     system_first: tunnel,
+                    proxy_generation: None,
+                    read_only: true,
+                    follows_redirects: false,
                 };
                 let result = tokio::time::timeout(
                     Duration::from_secs(2),
@@ -1059,14 +1384,25 @@ mod tests {
                         prepared,
                         root.path(),
                         Some((Module::Auth, None)),
-                        Some(RetryPolicy { budget: Duration::from_millis(500), ..RetryPolicy::BROWSER_CONFIG }),
+                        Some(RetryPolicy {
+                            attempt_timeout: Duration::from_millis(400),
+                            ..RetryPolicy::READ
+                        }),
                         Some(AuthFlow::Browser(&browser_flow)),
                     ),
-                ).await;
-                mock_saw_request.try_recv().expect("the mock received the request");
+                )
+                .await;
+                mock_saw_request
+                    .try_recv()
+                    .expect("the mock received the request");
                 server.abort();
-                assert!(server.await.unwrap_err().is_cancelled(), "the mock never responded");
-                let error = result.expect("the request must respect its retry budget").unwrap_err();
+                assert!(
+                    server.await.unwrap_err().is_cancelled(),
+                    "the mock never responded"
+                );
+                let error = result
+                    .expect("the request must respect its retry budget")
+                    .unwrap_err();
                 assert!(error.is_timeout());
                 assert_eq!(error.is_connect(), tunnel);
                 assert_eq!(
@@ -1089,11 +1425,15 @@ mod tests {
         });
         let snapshot = diagnostics::snapshot(root.path(), 0);
         let lines = snapshot["lines"].as_array().unwrap();
-        assert_eq!(lines.len(), 4);
-        let connect = lines[1].as_str().unwrap();
-        let response = lines[3].as_str().unwrap();
-        assert!(connect.contains("code=NETWORK_CONNECT_TIMEOUT"));
-        assert!(connect.contains("mode=system_proxy route=system proxy=http"));
+        // Each proxy attempt must stay on the explicit route. Direct has one attempt.
+        assert_eq!(lines.len(), 6);
+        for (attempt, index) in [(1, 1), (2, 3)] {
+            let connect = lines[index].as_str().unwrap();
+            assert!(connect.contains("code=NETWORK_CONNECT_TIMEOUT"));
+            assert!(connect.contains("mode=system_proxy route=system proxy=http"));
+            assert!(connect.contains(&format!("attempt={attempt}")));
+        }
+        let response = lines[5].as_str().unwrap();
         assert!(response.contains("code=NETWORK_TIMEOUT"));
         assert!(response.contains("mode=direct route=direct proxy=none"));
         for line in lines {
