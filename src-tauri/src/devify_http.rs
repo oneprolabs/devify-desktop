@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+mod page_read;
+pub(crate) use page_read::is_page_read;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(try_from = "String", into = "String")]
 pub struct RequestId(String);
@@ -107,7 +110,7 @@ impl RetryPolicy {
 /// All attempts of one request share this deadline, so retrying an unresponsive
 /// server never makes the UI wait much longer than a single request would.
 const RETRY_BUDGET: Duration = Duration::from_secs(45);
-const FIRST_READ_ROUTE_TIMEOUT: Duration = Duration::from_secs(12);
+const FIRST_READ_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_BASE_DELAY: Duration = Duration::from_millis(300);
 /// Do not start an attempt with less time than this left in the budget.
 const RETRY_MIN_WINDOW: Duration = Duration::from_secs(2);
@@ -377,6 +380,7 @@ async fn send_attempts(
 ) -> Result<reqwest::Response, reqwest::Error> {
     let started = Instant::now();
     let PreparedRequest {
+        page_profile,
         first: mut pending,
         first_proxy: mut proxy,
         mut fallback,
@@ -395,6 +399,11 @@ async fn send_attempts(
         && mode == crate::network_connection::Mode::SystemProxy
         && matches!(proxy, ProxyUse::Http | ProxyUse::Https)
         && policy.is_some_and(|p| p.retry_status);
+    let page = page_profile.filter(|_| {
+        retry_read
+            && policy.is_some_and(|p| p.retry_status)
+            && (fallback.is_some() || matches!(proxy, ProxyUse::Http | ProxyUse::Https))
+    });
     let retry_write_connect = !read_only && !follows_redirects;
     let mut using_fallback = false;
     let (flow_id, browser_flow_id) = match auth_flow {
@@ -405,24 +414,26 @@ async fn send_attempts(
 
     for attempt in 1..=attempts {
         // A multipart or streamed body cannot be replayed.
-        let next = policy
+        let mut next = policy
             .filter(|_| attempt < attempts)
             .and_then(|_| pending.try_clone());
+        // reqwest's request timeout also covers the response body. Apply the
+        // route deadline only while waiting for headers on replayable reads.
+        let switch_on_delay = attempt == 1
+            && retry_read
+            && policy.is_some_and(|p| p.retry_status)
+            && (fallback.is_some() || retry_proxy_read);
         if let Some(policy) = policy {
             let remaining = budget.saturating_sub(started.elapsed());
-            let timeout =
-                if retry_read && (fallback.is_some() || (attempt == 1 && retry_proxy_read)) {
-                    policy
-                        .attempt_timeout
-                        .min(FIRST_READ_ROUTE_TIMEOUT)
-                        .min(budget / 2)
-                } else {
-                    policy.attempt_timeout
-                };
+            let timeout = if retry_read && fallback.is_some() && !policy.retry_status {
+                policy.attempt_timeout.min(budget / 2)
+            } else {
+                policy.attempt_timeout
+            };
             pending = pending.timeout(remaining.min(timeout));
         }
         let (module, hint) = trace.clone().unwrap_or((Module::Api, None));
-        let http_attempt = Some(HttpAttempt {
+        let http_attempt = HttpAttempt {
             browser_flow_id,
             mode,
             proxy,
@@ -438,9 +449,66 @@ async fn send_attempts(
             } else {
                 "direct"
             },
-        });
-        let result =
-            traced_send(pending, root, module, hint, &flow_id, attempt, http_attempt).await;
+        };
+        let primary = traced_send(
+            pending,
+            root,
+            module.clone(),
+            hint,
+            &flow_id,
+            attempt,
+            Some(http_attempt),
+        );
+        let result = if let Some(retry) = next.take_if(|_| switch_on_delay) {
+            let deadline = tokio::time::Instant::now() + FIRST_READ_HEADER_TIMEOUT;
+            tokio::pin!(primary);
+            let headers = if let (Some(profile), Some(generation)) = (page, proxy_generation) {
+                tokio::select! {
+                    biased;
+                    result = &mut primary => Ok(result),
+                    _ = tokio::time::sleep(page_read::DELAY) => {
+                        if let Some((builder, route, _permit)) = page_read::backup(
+                            profile, root, http_attempt, generation, fallback.as_ref(), &retry,
+                        ) {
+                            let remaining = budget.saturating_sub(started.elapsed());
+                            let second = traced_send(
+                                builder.timeout(remaining), root, module, None, &flow_id, 2, Some(route),
+                            );
+                            let (outcome, won) = page_read::race(primary, second).await;
+                            if won && fallback.is_some() {
+                                if system_first {
+                                    http_client::forget_proxy_route(root, generation);
+                                } else {
+                                    http_client::remember_proxy_route(root, generation);
+                                }
+                            }
+                            return outcome;
+                        }
+                        tokio::time::timeout_at(deadline, primary).await
+                    }
+                }
+            } else {
+                tokio::time::timeout_at(deadline, primary).await
+            };
+            match headers {
+                Ok(result) => {
+                    next = Some(retry);
+                    result
+                }
+                Err(_) => {
+                    if let Some((builder, _, fallback_proxy)) = fallback.take() {
+                        using_fallback = true;
+                        pending = builder;
+                        proxy = fallback_proxy;
+                    } else {
+                        pending = retry;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            primary.await
+        };
         if system_first && !using_fallback && mode == crate::network_connection::Mode::Auto {
             if let Err(error) = &result {
                 if (error.is_timeout() || error.is_connect())
@@ -558,6 +626,7 @@ impl RequestTrace for reqwest::RequestBuilder {
             reqwest::Method::GET | reqwest::Method::HEAD
         );
         let prepared = PreparedRequest {
+            page_profile: None,
             first: reqwest::RequestBuilder::from_parts(client, request),
             first_proxy: ProxyUse::Unknown,
             fallback: None,
@@ -891,6 +960,7 @@ mod tests {
             .unwrap()
             .request(method, url.clone());
         PreparedRequest {
+            page_profile: None,
             first,
             first_proxy: ProxyUse::None,
             fallback: Some((fallback, url, ProxyUse::Http)),
@@ -1204,6 +1274,7 @@ mod tests {
                 .build()
                 .unwrap();
             let request = PreparedRequest {
+                page_profile: None,
                 first: client.get("http://example.invalid/config"),
                 first_proxy: ProxyUse::Http,
                 fallback: None,
@@ -1268,6 +1339,7 @@ mod tests {
                     std::future::pending::<()>().await;
                 });
                 let prepared = PreparedRequest {
+                    page_profile: None,
                     first: builder.connect_timeout(Duration::from_millis(150)).build().unwrap().get(url),
                     first_proxy: if tunnel { ProxyUse::Http } else { ProxyUse::None },
                     fallback: None,

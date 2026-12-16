@@ -218,7 +218,12 @@ fn proxy_use(matcher: &Matcher, url: &Url) -> ProxyUse {
     }
 }
 
+// A node switch behind an unchanged proxy port is invisible to macOS.
+// Bound tunnel reuse even when a busy connection never goes idle.
+const PROXY_POOL_MAX_AGE: Duration = Duration::from_secs(30);
+
 struct SystemClient {
+    created: Instant,
     generation: u64,
     matcher: Matcher,
     client: Client,
@@ -264,7 +269,13 @@ impl DevifyClient {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let current = system.get_or_insert_with(|| self.build_system_client(state));
-        if current.generation != state.generation {
+        if current.generation != state.generation
+            || (current.created.elapsed() >= PROXY_POOL_MAX_AGE
+                && matches!(
+                    proxy_use(&current.matcher, url),
+                    ProxyUse::Http | ProxyUse::Https
+                ))
+        {
             // Request builders and responses already using the old client keep their own handles.
             *current = self.build_system_client(state);
         }
@@ -277,6 +288,7 @@ impl DevifyClient {
             .as_ref()
             .expect("observe proxy before choosing a pool");
         SystemClient {
+            created: Instant::now(),
             generation: state.generation,
             matcher: inputs.matcher(),
             client: build(
@@ -286,6 +298,29 @@ impl DevifyClient {
                 Some(inputs),
             ),
         }
+    }
+
+    /// A delayed read must not reuse the socket that triggered it or send
+    /// credentials through a proxy selected after the original request.
+    pub(crate) fn fresh_proxy_read(
+        &self,
+        builder: RequestBuilder,
+        generation: u64,
+        expected: ProxyUse,
+    ) -> Option<RequestBuilder> {
+        let request = builder.build().ok()?;
+        let mut state = SYSTEM_PROXY.lock().ok()?;
+        state.observe();
+        if state.generation != generation {
+            return None;
+        }
+        let fresh = self.build_system_client(&state);
+        if proxy_use(&fresh.matcher, request.url()) != expected {
+            return None;
+        }
+        let builder = RequestBuilder::from_parts(fresh.client.clone(), request);
+        *self.system.lock().ok()? = Some(fresh);
+        Some(builder)
     }
 
     pub(crate) fn refresh_system_proxy(&self) {
@@ -407,7 +442,12 @@ impl DevifyRequest {
             self.client
                 .system_client(request.url(), state.as_ref().expect("system route"))
         };
+        let page_profile = (request.method() == Method::GET
+            && request.body().is_none()
+            && crate::devify_http::is_page_read(request.url().path()))
+        .then_some(self.client);
         Ok(PreparedRequest {
+            page_profile,
             first: RequestBuilder::from_parts(client, request),
             first_proxy,
             fallback,
@@ -421,6 +461,7 @@ impl DevifyRequest {
 }
 
 pub(crate) struct PreparedRequest {
+    pub page_profile: Option<&'static DevifyClient>,
     pub first: RequestBuilder,
     pub first_proxy: ProxyUse,
     pub fallback: Option<(RequestBuilder, Url, ProxyUse)>,
@@ -478,6 +519,14 @@ impl SystemProxyState {
             self.recent = None;
         }
     }
+}
+
+pub(crate) fn proxy_generation_matches(generation: u64) -> bool {
+    let Ok(mut state) = SYSTEM_PROXY.lock() else {
+        return false;
+    };
+    state.observe();
+    state.generation == generation
 }
 
 pub(crate) fn remember_proxy_route(root: &Path, generation: u64) {
@@ -635,6 +684,146 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(result, ConnectionCheck::TlsTimeout);
+        });
+    }
+
+    #[test]
+    fn same_port_pool_expires_and_a_late_backup_cannot_follow_a_changed_proxy() {
+        let root = test_root("system_proxy");
+        let configure = |port| {
+            set_proxy(ProxyFixture {
+                http: format!("http://127.0.0.1:{port}"),
+                ..Default::default()
+            })
+        };
+        configure(7897);
+        let url = "http://service.invalid/api/v1/spaces";
+        let prepared = api().get(url).prepare(root.path()).unwrap();
+        let generation = prepared.proxy_generation.unwrap();
+        let pool = &api().system;
+        pool.lock().unwrap().as_mut().unwrap().created -= PROXY_POOL_MAX_AGE;
+        let original = pool.lock().unwrap().as_ref().unwrap().created;
+        let next = api().get(url).prepare(root.path()).unwrap();
+        assert_eq!(next.proxy_generation, Some(generation));
+        assert!(pool.lock().unwrap().as_ref().unwrap().created > original);
+        assert!(api()
+            .post(url)
+            .prepare(root.path())
+            .unwrap()
+            .page_profile
+            .is_none());
+        assert!(api()
+            .get(url)
+            .json(&true)
+            .prepare(root.path())
+            .unwrap()
+            .page_profile
+            .is_none());
+        configure(7898);
+        assert!(api()
+            .fresh_proxy_read(next.first, generation, ProxyUse::Http)
+            .is_none());
+    }
+
+    #[test]
+    fn report_body_can_finish_after_first_route_header_deadline() {
+        let root = test_root("system_proxy");
+        runtime().block_on(async {
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            set_proxy(ProxyFixture {
+                http: format!("http://{}", proxy.local_addr().unwrap()),
+                ..Default::default()
+            });
+            let url = "http://service.invalid/api/v1/spaces/7/reports";
+            let server = async {
+                let mut stream = accept_request(&proxy, &format!("GET {url}")).await;
+                stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(5200)).await;
+                stream.get_mut().write_all(b"]").await.unwrap();
+            };
+            let read = async {
+                api()
+                    .get(url)
+                    .send_traced_retrying(root.path(), diagnostics::Module::App, RetryPolicy::READ)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+            };
+            let (_, body) = tokio::join!(server, read);
+            assert_eq!(&body.unwrap()[..], b"[]");
+            assert!(!diagnostics::snapshot(root.path(), 0)
+                .to_string()
+                .contains("attempt=2"));
+        });
+    }
+
+    #[test]
+    fn non_page_read_switches_only_after_header_deadline() {
+        let root = test_root("system_proxy");
+        runtime().block_on(async {
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            set_proxy(ProxyFixture {
+                http: format!("http://{}", proxy.local_addr().unwrap()),
+                ..Default::default()
+            });
+            let url = "http://service.invalid/ordinary";
+            let server = async {
+                let expected = format!("GET {url}");
+                let _stalled = accept_request(&proxy, &expected).await;
+                let mut second = accept_request(&proxy, &expected).await;
+                reply_ok(&mut second).await;
+            };
+            let read = api().get(url).send_traced_retrying(
+                root.path(),
+                diagnostics::Module::App,
+                RetryPolicy::READ,
+            );
+            let start = Instant::now();
+            let (_, response) =
+                tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(server, read) })
+                    .await
+                    .unwrap();
+            assert!(start.elapsed() >= Duration::from_secs(5));
+            assert!(response.unwrap().status().is_success());
+        });
+    }
+
+    #[test]
+    fn slow_page_read_uses_another_connection_at_the_same_proxy_port() {
+        let root = test_root("system_proxy");
+        runtime().block_on(async {
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            set_proxy(ProxyFixture {
+                http: format!("http://{}", proxy.local_addr().unwrap()),
+                ..Default::default()
+            });
+            let url = "http://service.invalid/api/v1/spaces/7/events";
+            let server = async {
+                let _stalled =
+                    accept_request(&proxy, "GET http://service.invalid/api/v1/spaces/7/events")
+                        .await;
+                let mut fresh =
+                    accept_request(&proxy, "GET http://service.invalid/api/v1/spaces/7/events")
+                        .await;
+                reply_ok(&mut fresh).await;
+            };
+            let read = api().get(url).send_traced_retrying(
+                root.path(),
+                diagnostics::Module::App,
+                RetryPolicy::READ,
+            );
+            let (_, response) =
+                tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(server, read) })
+                    .await
+                    .expect("a stalled connection should not block the page");
+            assert!(response.unwrap().status().is_success());
+            let logs = diagnostics::snapshot(root.path(), 0).to_string();
+            assert!(logs.contains("attempt=2") && logs.contains("route=fresh_system"));
         });
     }
 
