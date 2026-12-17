@@ -1137,6 +1137,21 @@ pub struct UploadConversation {
     pub session: SessionItem,
     /// `(stable message key, message)` in upload order.
     pub entries: Vec<(String, MessageItem)>,
+    attachments: HashMap<i64, attachments::Attachment>,
+    media_root: Option<PathBuf>,
+}
+
+impl UploadConversation {
+    pub(crate) fn archive_part(
+        &self, message: &MessageItem, mode: &str,
+    ) -> Option<attachments::ArchivePart> {
+        let kind = attachments::archive_kind(message.kind, mode)?;
+        let attachment = self.attachments.get(&message.local_id)
+            .filter(|attachment| attachment.time == message.time);
+        Some(attachments::archive_part(
+            attachment, self.media_root.as_deref(), kind,
+        ))
+    }
 }
 
 const UPLOAD_PAGE: usize = 500;
@@ -1152,6 +1167,7 @@ pub fn upload_conversations(
     since: Option<i64>,
     until: Option<i64>,
     selection: &BTreeMap<String, Vec<settings::MessageRef>>,
+    attachment_mode: &str,
 ) -> Result<Vec<UploadConversation>, String> {
     if usernames.is_empty() {
         return Err("请至少选择一个会话。".into());
@@ -1159,6 +1175,7 @@ pub fn upload_conversations(
     if since.zip(until).is_some_and(|(start, end)| start >= end) {
         return Err("上传日期范围无效。".into());
     }
+    let media_root = source_db()?.parent().map(Path::to_path_buf);
     let conn = open(app_data)?;
     let all = sessions_from(&conn)?;
     let mut result = Vec::new();
@@ -1191,12 +1208,21 @@ pub fn upload_conversations(
             messages.retain(|message| refs.iter().any(|item| item.local_id == message.local_id && item.time == message.time));
         }
         messages.sort_by(|a, b| a.time.cmp(&b.time).then(a.local_id.cmp(&b.local_id)));
+        let ids: Vec<_> = messages.iter()
+            .filter(|message| attachments::archive_kind(message.kind, attachment_mode).is_some())
+            .map(|message| message.local_id)
+            .collect();
+        let mut attachments = HashMap::new();
+        for chunk in ids.chunks(100) {
+            attachments.extend(self::attachments::lookup(&conn, username, chunk)
+                .unwrap_or_default());
+        }
         let keys = stanza_keys(&conn, &messages);
         let entries = messages.into_iter().map(|message| {
             let key = upload_message_key(&keys, &message);
             (key, message)
         }).collect();
-        result.push(UploadConversation { session, entries });
+        result.push(UploadConversation { session, entries, attachments, media_root: media_root.clone() });
     }
     Ok(result)
 }
@@ -1376,6 +1402,51 @@ mod tests {
         assert_eq!(find(6).sender, None);
         assert_eq!(find(7).sender_name.as_deref(), Some("群成员"));
         assert_eq!(find(4).sender, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_modes_match_legacy_keys_and_backfill_the_same_message() {
+        let (root, conn) = fixture();
+        let chat = "120363000000000001@g.us";
+        conn.execute_batch(
+            "ALTER TABLE ZWAMESSAGE ADD COLUMN ZSTANZAID TEXT;
+             ALTER TABLE ZWAMEDIAITEM ADD COLUMN ZMEDIALOCALPATH TEXT;
+             INSERT INTO ZWAMEDIAITEM VALUES (2, 'Voice.opus', NULL, 0, 0, 'Media/voice.opus');
+             INSERT INTO ZWAMEDIAITEM VALUES (3, 'Unsafe.pdf', NULL, 0, 0, '../unsafe.pdf');
+             INSERT INTO ZWAMESSAGE VALUES (5, 2, 0, 3, 816590733, NULL, NULL, 2, 'a-voice');
+             INSERT INTO ZWAMESSAGE VALUES (6, 2, 1, 3, 816590734, NULL, NULL, 2, 'a-voice');
+             INSERT INTO ZWAMESSAGE VALUES (7, 2, 0, 8, 816590735, NULL, NULL, 3, NULL);",
+        ).unwrap();
+        let media = root.path().join("Message/Media");
+        fs::create_dir_all(&media).unwrap();
+        let rows = attachments::lookup(&conn, chat, &[5, 6, 7]).unwrap();
+        let messages = messages_from(&conn, chat, 10, None, None, None).unwrap();
+        let key = |id| {
+            let message = messages.iter().find(|item| item.local_id == id).unwrap();
+            upload_message_key(&stanza_keys(&conn, &messages), message)
+        };
+        let before_key = key(5);
+        assert_eq!(before_key, "srv:a-voice");
+        assert_ne!(before_key, key(6));
+        assert_eq!(attachments::archive_kind(1, "text"), None);
+        assert_eq!(attachments::archive_kind(1, "images"), Some("image"));
+        assert_eq!(attachments::archive_kind(2, "images"), None);
+        assert_eq!(attachments::archive_kind(2, "all"), Some("video"));
+        assert_eq!(attachments::archive_kind(3, "all"), Some("audio"));
+        assert_eq!(attachments::archive_kind(8, "all"), Some("file"));
+        let part = |id, kind| attachments::archive_part(rows.get(&id), Some(root.path()), kind);
+        assert_eq!(part(5, "audio").binding_state, "missing");
+        assert_eq!(part(7, "file").binding_state, "omitted");
+        assert!(attachments::lookup(&conn, "8613800000000@s.whatsapp.net", &[5])
+            .unwrap().is_empty());
+        fs::write(media.join("voice.opus"), b"synthetic audio").unwrap();
+        assert_eq!(key(5), before_key);
+        let (member, bytes) = part(5, "audio").file.unwrap();
+        assert!(member.starts_with("media/whatsapp/"));
+        assert!(member.ends_with(".opus"));
+        assert_eq!(bytes, b"synthetic audio");
+        assert_eq!(part(6, "audio").file.unwrap().0, member);
     }
 
     #[cfg(unix)]

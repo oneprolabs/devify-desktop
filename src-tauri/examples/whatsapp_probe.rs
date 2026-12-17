@@ -65,7 +65,7 @@ fn main() {
     }
 
     let names: Vec<String> = sessions.iter().map(|session| session.username.clone()).collect();
-    match whatsapp::upload_conversations(&temp, &names, None, None, &Default::default()) {
+    match whatsapp::upload_conversations(&temp, &names, None, None, &Default::default(), "text") {
         Ok(list) => {
             println!("\n上传打包预览：");
             for conversation in list {

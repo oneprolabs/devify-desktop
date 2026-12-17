@@ -2137,10 +2137,7 @@ fn prepare_upload_scoped(
 
 /// WhatsApp counterpart of [`prepare_upload_with_voice`]'s data-collection half.
 ///
-/// Only the collection step differs: the archive envelope is the same JSONL set, so batch
-/// creation, chunking, retry, coverage and the preview UI stay shared. WhatsApp media and
-/// voice are not packaged yet; a text label ("[图片] 报价.png") is uploaded instead, which
-/// keeps the transcript readable until attachment mapping lands.
+/// Uses the same archive, mode, and byte limits as WeChat.
 fn prepare_whatsapp_upload(
     app_data: &Path,
     account_id: &str,
@@ -2150,6 +2147,7 @@ fn prepare_whatsapp_upload(
     since: Option<i64>,
     until: Option<i64>,
     message_selection: &BTreeMap<String, Vec<settings::MessageRef>>,
+    attachment_mode: &str,
 ) -> Result<PreparedUpload, String> {
     let unique: HashSet<&String> = usernames.iter().collect();
     if unique.len() != usernames.len() {
@@ -2158,11 +2156,14 @@ fn prepare_whatsapp_upload(
     if message_selection.keys().any(|name| !unique.contains(name)) {
         return Err("消息选择包含未选择的会话。".into());
     }
-    let selected = whatsapp::upload_conversations(app_data, usernames, since, until, message_selection)?;
+    let selected = whatsapp::upload_conversations(app_data, usernames, since, until, message_selection, attachment_mode)?;
     let mut conversations = Vec::new();
     let mut messages = Vec::new();
     let mut parts = Vec::new();
     let mut summary = Vec::new();
+    let mut media_files = Vec::new();
+    let mut media_paths = HashSet::new();
+    let mut media_budget = ATTACHMENT_TOTAL_LIMIT_BYTES;
     let mut latest_position: Option<(i64, i64)> = None;
     let mut covered: BTreeMap<String, settings::SyncCursor> = BTreeMap::new();
     for conversation in &selected {
@@ -2219,13 +2220,40 @@ fn prepare_whatsapp_upload(
                 "kind": "text",
                 "text": message.text,
             }));
+            if let Some(attachment) = conversation.archive_part(
+                message, attachment_mode,
+            ) {
+                let mut part = serde_json::json!({
+                    "conversation_id": session.username,
+                    "message_key": message_key,
+                    "part_key": format!("{}-{}", attachment.kind, message.local_id),
+                    "ordinal": 1,
+                    "kind": attachment.kind,
+                    "source_locator": {"source":"whatsapp", "local_id":message.local_id},
+                });
+                if let Some((path, bytes)) = attachment.file {
+                    if media_paths.contains(&path) {
+                        part["upload_item_path"] = serde_json::json!(path);
+                    } else if bytes.len() as u64 <= media_budget {
+                        media_budget -= bytes.len() as u64;
+                        part["upload_item_path"] = serde_json::json!(path);
+                        media_paths.insert(path.clone());
+                        media_files.push((path, bytes));
+                    } else {
+                        part["binding_state"] = serde_json::json!("omitted");
+                    }
+                } else {
+                    part["binding_state"] = serde_json::json!(attachment.binding_state);
+                }
+                parts.push(part);
+            }
         }
     }
     if messages.is_empty() {
         return Err("所选会话在时间范围内没有可上传的消息。".into());
     }
     let fingerprint = upload_fingerprint(
-        &serde_json::json!({"account":account_id,"space":space_id,"base_url":base_url.trim_end_matches('/'),"since":since,"until":until,"conversations":conversations,"messages":messages,"parts":parts,"avatars":Vec::<serde_json::Value>::new(),"media_files":Vec::<serde_json::Value>::new()}),
+        &serde_json::json!({"account":account_id,"space":space_id,"base_url":base_url.trim_end_matches('/'),"since":since,"until":until,"conversations":conversations,"messages":messages,"parts":parts,"avatars":Vec::<serde_json::Value>::new(),"media_files":media_files.iter().map(|(path,_)|path).collect::<Vec<_>>()}),
     );
     let preview = UploadPreview {
         fingerprint,
@@ -2239,7 +2267,7 @@ fn prepare_whatsapp_upload(
         parts,
         avatars: Vec::new(),
         avatar_files: Vec::new(),
-        media_files: Vec::new(),
+        media_files,
         wechat_attachment_gap: None,
         wechat_missing: Vec::new(),
         voice_pending: BTreeMap::new(),
@@ -2296,6 +2324,7 @@ async fn devify_upload_preview(
     let selection = message_selection.unwrap_or_default();
     let data_for_prepare = data.clone();
     let whatsapp_source = whatsapp::is_account(&account_id);
+    let whatsapp_mode = latest.backup.attachments.clone();
     let preview = if whatsapp_source {
         tauri::async_runtime::spawn_blocking(move || {
             prepare_whatsapp_upload(
@@ -2307,6 +2336,7 @@ async fn devify_upload_preview(
                 since,
                 until,
                 &selection,
+                &whatsapp_mode,
             )
             .map(|prepared| prepared.preview)
         })
@@ -2519,7 +2549,7 @@ async fn devify_upload_selected(
                 .get(username)
                 .map(|refs| BTreeMap::from([(username.clone(), refs.clone())]))
                 .unwrap_or_default();
-            let conversations = whatsapp::upload_conversations(&data, std::slice::from_ref(username), since, until, &scope)?;
+            let conversations = whatsapp::upload_conversations(&data, std::slice::from_ref(username), since, until, &scope, "text")?;
             let messages = conversations.into_iter().next().map(|item| item.entries).unwrap_or_default();
             selected_refs.insert(username.clone(), messages.into_iter().map(|(_, message)| settings::MessageRef {
                 local_id: message.local_id,
@@ -2688,6 +2718,7 @@ async fn devify_upload_retry_preview(
     let data_for_prepare = data.clone();
     let scope_for_prepare = scope.clone();
     let space_id = job.space_id.clone();
+    let whatsapp_mode = latest.backup.attachments.clone();
     let preview = if whatsapp::is_account(&account_id) {
         tauri::async_runtime::spawn_blocking(move || {
             prepare_whatsapp_upload(
@@ -2699,6 +2730,7 @@ async fn devify_upload_retry_preview(
                 scope_for_prepare.since,
                 scope_for_prepare.until,
                 &scope_for_prepare.message_selection,
+                &whatsapp_mode,
             )
             .map(|prepared| prepared.preview)
         })
@@ -3189,6 +3221,7 @@ async fn devify_upload_wechat(
     let base_url_for_prepare = base_url.clone();
     let space_id_for_prepare = space_id.clone();
     trace.advance(if whatsapp_source { "upload_read_whatsapp" } else { "upload_read_wechat" });
+    let whatsapp_mode = current_settings.backup.attachments.clone();
     let mut prepared = if whatsapp_source {
         let account_wa = account_for_prepare.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -3201,6 +3234,7 @@ async fn devify_upload_wechat(
                 since,
                 until,
                 &selection_for_prepare,
+                &whatsapp_mode,
             )
         })
         .await
