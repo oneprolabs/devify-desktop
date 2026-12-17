@@ -428,6 +428,9 @@ pub(super) async fn backup_tick(
             .collect();
     }
     wake_pending.retain(|(_, scan)| scan.keep(Instant::now()));
+    // Only shorten the next pass after a successful page. Re-enter via the
+    // normal coordinator so live sync, pause, network and ownership gates win.
+    let mut audit_delay = std::time::Duration::from_secs(30);
     for account in accounts {
         let Ok(value) = settings::load(&data) else {
             return std::time::Duration::from_secs(30);
@@ -480,7 +483,7 @@ pub(super) async fn backup_tick(
         skips.executing(&account);
         let mut check = Check::new(Trigger::Background);
         check.state_before = Some(Retry::from(source));
-        let result = run_source_tick(app, &owner, wake_scan, &mut check).await;
+        let result = run_source_tick(app, &owner, wake_scan, &mut check, &mut audit_delay).await;
         if whatsapp::is_account(&account) {
             use diagnostics::flow::{self, Outcome};
             let (outcome, reason) = match (&result, check.upload_outcome, check.stage.as_ref()) {
@@ -503,7 +506,7 @@ pub(super) async fn backup_tick(
     }
     emit_task_runtime(app);
     settings::load(&data)
-        .map(|value| scheduler_delay(&value.runtime.sources, Utc::now()))
+        .map(|value| scheduler_delay(&value.runtime.sources, Utc::now()).min(audit_delay))
         .unwrap_or(std::time::Duration::from_secs(30))
 }
 
@@ -726,6 +729,7 @@ async fn run_source_tick(
     expected: &settings::UploadOwner,
     wake_scan: Option<&mut backup_wake::WakeScan>,
     check: &mut Check,
+    audit_delay: &mut std::time::Duration,
 ) -> Result<(), SourceTickError> {
     let data = app_data(app);
     let account = &expected.account_id;
@@ -874,7 +878,8 @@ async fn run_source_tick(
         if whatsapp_history_repair::can_continue(&value, &owner, local_now) {
             whatsapp_history_repair::tick(&data, &owner, &token, upload_epoch()).await;
         } else if wechat_repair::due(&value, &owner, local_now) {
-            wechat_repair::tick(&data, &owner, &token, upload_epoch()).await;
+            let delay = wechat_repair::tick(&data, &owner, &token, upload_epoch()).await;
+            *audit_delay = (*audit_delay).min(delay);
         } else {
             check.skipped = Some(Skip::NotDue);
         }
@@ -1120,7 +1125,8 @@ async fn run_source_tick(
         // Give ordinary backup priority over a bounded page of history.
         whatsapp_history_repair::tick(&data, &owner, &token, epoch).await;
     } else if repair_due {
-        wechat_repair::tick(&data, &owner, &token, epoch).await;
+        let delay = wechat_repair::tick(&data, &owner, &token, epoch).await;
+        *audit_delay = (*audit_delay).min(delay);
     }
     Ok(())
 }

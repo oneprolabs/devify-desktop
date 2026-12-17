@@ -15,6 +15,8 @@ use chrono::{Local, TimeZone};
 
 use super::app_message::AppMessage;
 
+pub(crate) mod audit;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionItem {
     pub username: String,

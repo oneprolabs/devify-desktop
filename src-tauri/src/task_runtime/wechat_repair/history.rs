@@ -9,7 +9,13 @@ pub(super) struct Audit {
     pub last_job: Option<String>,
     pub failed: usize,
     #[serde(default)]
+    pub unconfirmed: usize,
+    #[serde(default)]
     pub limited: bool,
+    #[serde(default)]
+    pub pace: Pace,
+    #[serde(default)]
+    pub recent: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,7 +93,12 @@ pub(super) fn within_window(s: &AppSettings, owner: &UploadOwner, name: &str, ti
 }
 
 impl Audit {
-    pub(super) fn start(s: &AppSettings, owner: &UploadOwner, now: i64) -> Option<Self> {
+    pub(super) fn start(
+        s: &AppSettings,
+        owner: &UploadOwner,
+        now: i64,
+        recent: bool,
+    ) -> Option<Self> {
         let account = &owner.account_id;
         let cursors = s.sync.cursors_for_owner(owner)?;
         let mut limited = false;
@@ -119,6 +130,18 @@ impl Audit {
                     next_range = Some((w.incremental_from, upper));
                 }
             }
+            // A routine pass after a verified full round only revisits recent days.
+            let mut since = since;
+            if recent {
+                let floor = now - FULL_INTERVAL;
+                if until <= floor {
+                    if let Some((start, end)) = next_range.take() {
+                        since = Some(start);
+                        until = end;
+                    }
+                }
+                since = Some(since.unwrap_or(floor).max(floor));
+            }
             if since.is_some_and(|start| start >= until) {
                 continue;
             }
@@ -132,6 +155,10 @@ impl Audit {
                 next_range,
             });
         }
+        // Check chats with recent activity first, then rotate after each page.
+        pending.make_contiguous().sort_by_key(|chat| {
+            std::cmp::Reverse(cursors.get(&chat.name).map(|cursor| cursor.time))
+        });
         if pending.is_empty() {
             return None;
         }
@@ -142,23 +169,29 @@ impl Audit {
             missing: 0,
             last_job: None,
             failed: 0,
+            unconfirmed: 0,
             limited,
+            pace: Pace::default(),
+            recent,
         })
     }
 }
 
-fn stable(m: &query::MessageItem) -> String {
+fn stable(m: &query::audit::Key) -> String {
     if m.server_id != 0 {
         format!("srv:{}", m.server_id)
     } else {
-        format!("local:{}:{}:{}", m.source_shard, m.local_id, m.time)
+        format!(
+            "local:{}:{}:{}",
+            m.cursor.source_shard, m.cursor.local_id, m.cursor.time
+        )
     }
 }
 
 fn absent(
     response: &serde_json::Value,
     name: &str,
-    rows: &[query::MessageItem],
+    rows: &[query::audit::Key],
     inventory: &HashMap<i64, HashMap<i64, usize>>,
     counts: &HashMap<i64, usize>,
 ) -> Result<Vec<MessageRef>, String> {
@@ -183,11 +216,11 @@ fn absent(
         if keys.stable.contains(&stable(m)) {
             continue;
         }
-        match keys.legacy.get(&m.local_id) {
-            Some(Some(time)) if *time == m.time => {
+        match keys.legacy.get(&m.cursor.local_id) {
+            Some(Some(time)) if *time == m.cursor.time => {
                 if inventory
-                    .get(&m.local_id)
-                    .and_then(|times| times.get(&m.time))
+                    .get(&m.cursor.local_id)
+                    .and_then(|times| times.get(&m.cursor.time))
                     != Some(&1)
                 {
                     return Err("同秒消息标识冲突，无法确认完整性。".into());
@@ -196,9 +229,9 @@ fn absent(
             }
             Some(None) => return Err(invalid.into()),
             _ => missing.push(MessageRef {
-                local_id: m.local_id,
-                time: m.time,
-                source_shard: m.source_shard.clone(),
+                local_id: m.cursor.local_id,
+                time: m.cursor.time,
+                source_shard: m.cursor.source_shard.clone(),
             }),
         }
     }
@@ -234,21 +267,22 @@ pub(super) async fn page(
         return Ok(None);
     }
     let cache = decrypt::cache_dir(data, &owner.account_id);
+    let limit = audit.pace.limit();
     let read = chat.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        if !query::chat_present(&cache, &read.name)? {
-            return Err("核对范围内的消息分库暂时不可用。".to_string());
-        }
-        let rows = query::upload_page(
+        let rows = query::audit::page(
             &cache,
             &read.name,
             read.since,
-            Some(read.until),
-            read.after,
-            PAGE + 1,
+            read.until,
+            read.after.as_ref(),
+            limit + 1,
         )?;
-        let ids: Vec<_> = rows.iter().take(PAGE).map(|m| m.local_id).collect();
-        let servers: Vec<_> = rows.iter().take(PAGE).map(|m| m.server_id).collect();
+        let ids: Vec<_> = rows.iter().take(limit).map(|m| m.cursor.local_id).collect();
+        let servers: Vec<_> = rows.iter().take(limit).map(|m| m.server_id).collect();
+        if rows.is_empty() {
+            return Ok::<_, String>((rows, HashMap::new(), HashMap::new()));
+        }
         let inventory = query::local_id_inventory_for(&cache, &read.name, Some(&ids))?;
         let counts = query::server_id_counts_for(&cache, &read.name, Some(&servers))?;
         Ok((rows, inventory, counts))
@@ -266,8 +300,11 @@ pub(super) async fn page(
             return Ok(None);
         }
     };
-    let page = &rows[..rows.len().min(PAGE)];
-    if page.iter().any(|m| !within_window(s, owner, name, m.time)) {
+    let page = &rows[..rows.len().min(limit)];
+    if page
+        .iter()
+        .any(|m| !within_window(s, owner, name, m.cursor.time))
+    {
         return Err("历史核对范围已变化，请重新核对。".into());
     }
     let missing = if page.is_empty() {
@@ -275,7 +312,7 @@ pub(super) async fn page(
     } else {
         let mut keys: Vec<_> = page
             .iter()
-            .flat_map(|m| [format!("src:{}", m.local_id), stable(m)])
+            .flat_map(|m| [format!("src:{}", m.cursor.local_id), stable(m)])
             .collect();
         keys.sort_unstable();
         keys.dedup();
@@ -289,17 +326,23 @@ pub(super) async fn page(
         {
             return Err("核对范围或登录状态已改变。".into());
         }
-        let response = fixed_identity_json(
-            data,
-            &owner.base_url,
-            token,
-            reqwest::Method::POST,
-            &format!("/api/v1/spaces/{}/desktop/message-keys", owner.space_id),
-            Some(&payload),
+        // Never hold the shared backup coordinator through a long network retry.
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixed_identity_json(
+                data,
+                &owner.base_url,
+                token,
+                reqwest::Method::POST,
+                &format!("/api/v1/spaces/{}/desktop/message-keys", owner.space_id),
+                Some(&payload),
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| "历史消息核对超时，稍后自动重试。")??;
         absent(&response, name, page, &inventory, &counts)?
     };
+    let mut deferred = 0;
     if let Some(id) = audit.last_job.as_ref() {
         let previous = s
             .upload_queue
@@ -310,26 +353,31 @@ pub(super) async fn page(
             if !upload_completion_is_verified(previous) {
                 return Err("历史补传尚未解析成功。".into());
             }
-            if previous
+            let refs = previous
                 .scope
                 .as_ref()
                 .and_then(|scope| scope.message_selection.get(name))
-                .is_none_or(|refs| {
-                    refs.iter().any(|r| {
-                        missing.contains(r)
-                            || !page.iter().any(|m| {
-                                r.local_id == m.local_id
-                                    && r.time == m.time
-                                    && r.source_shard == m.source_shard
-                            })
-                    })
+                .filter(|refs| !refs.is_empty())
+                .ok_or("历史补传记录缺失，请重新核对。")?;
+            if refs.iter().any(|r| {
+                !page.iter().any(|m| {
+                    r.local_id == m.cursor.local_id
+                        && r.time == m.cursor.time
+                        && r.source_shard == m.cursor.source_shard
                 })
-            {
-                return Err("历史补传已解析，仍有消息未确认入库。".into());
+            }) {
+                return Err("历史补传范围发生变化，请重新核对。".into());
+            }
+            // A parsed archive is not proof of insertion. Keep the round
+            // incomplete and retry the full window next time, without
+            // trapping unrelated messages behind a permanently absent key.
+            if refs.iter().any(|r| missing.contains(r)) {
+                deferred = missing.len();
+                audit.unconfirmed += deferred;
             }
         }
     }
-    if !missing.is_empty() {
+    if deferred == 0 && !missing.is_empty() {
         audit.missing = missing.len();
         let work = Work::History {
             policy: s.backup.attachments.clone(),
@@ -343,11 +391,11 @@ pub(super) async fn page(
     }
     audit.last_job = None;
     audit.missing = 0;
-    audit.checked += page.len();
+    audit.checked += page.len() - deferred;
     audit.pending.pop_front();
-    if rows.len() > PAGE {
+    if rows.len() > limit {
         let mut continuation = chat;
-        continuation.after = page.last().map(query::MessageCursor::from_message);
+        continuation.after = page.last().map(|m| m.cursor.clone());
         audit.pending.push_back(continuation);
     } else if let Some((since, until)) = chat.next_range {
         audit.pending.push_back(Chat {
@@ -360,6 +408,9 @@ pub(super) async fn page(
     }
     if audit.pending.is_empty() {
         state.last_check = Some(Utc::now().timestamp());
+        if !audit.recent && audit.failed == 0 && audit.unconfirmed == 0 {
+            state.last_full = state.last_check;
+        }
     }
     Ok(None)
 }

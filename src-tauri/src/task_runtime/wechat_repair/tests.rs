@@ -325,9 +325,25 @@ async fn reconcile_pages() {
         Ok(())
     })
     .unwrap();
-    assert!(step().await.is_err());
+    let mut incomplete = ledger(&settings::load(data.path()).unwrap(), &owner)
+        .unwrap()
+        .clone();
+    history::page(
+        data.path(),
+        &settings::load(data.path()).unwrap(),
+        &owner,
+        &token,
+        &mut incomplete,
+    )
+    .await
+    .unwrap();
+    let audit = incomplete.audit.unwrap();
+    assert_eq!(audit.unconfirmed, 1);
+    assert_eq!(audit.checked, 99);
+    assert!(!audit.pending.is_empty());
+    assert!(incomplete.last_full.is_none());
     parsed.store(true, Ordering::SeqCst);
-    step().await.unwrap();
+    assert!(step().await.unwrap().is_some());
     let saved = settings::load(data.path()).unwrap();
     assert_eq!(snapshot(&saved, &owner).unwrap()["checked"], 100);
     step().await.unwrap();
@@ -350,6 +366,31 @@ async fn reconcile_pages() {
         Ok(())
     })
     .unwrap();
+    // A parsed batch may add no rows. Finish the scan without certifying it,
+    // then make sure a restart cannot downgrade the retry to a recent-only scan.
+    let mut pending = settings::load(data.path()).unwrap();
+    let mut round = ledger(&pending, &owner).unwrap().clone();
+    history::page(data.path(), &pending, &owner, &token, &mut round)
+        .await
+        .unwrap();
+    assert!(round.last_full.is_none());
+    *edit(&mut pending, &owner) = round;
+    let progress = snapshot(&pending, &owner).unwrap();
+    assert_eq!(progress["phase"], "partial");
+    assert_eq!(progress["remaining"], 0);
+    assert_eq!(progress["missing"], 1);
+    assert_eq!(progress["checked"], 111);
+    assert_eq!(pending.sync.cursors[&owner.account_id]["chat"].time, 300);
+    let now = Utc::now().timestamp();
+    let state = edit(&mut pending, &owner);
+    state.last_check = Some(now - 2 * CHECK_INTERVAL);
+    state.last_full = Some(now - 3 * CHECK_INTERVAL);
+    *state = serde_json::from_value(serde_json::to_value(&*state).unwrap()).unwrap();
+    on_scan(&mut pending, &owner, false);
+    let retry = ledger(&pending, &owner).unwrap().audit.as_ref().unwrap();
+    assert!(!retry.recent);
+    assert!(!retry.pending.is_empty());
+
     late_parsed.store(true, Ordering::SeqCst);
     step().await.unwrap();
     let saved = settings::load(data.path()).unwrap();
@@ -464,4 +505,73 @@ fn initial_cutoff_does_not_hide_incremental_attachments_or_open_excluded_days() 
     edit(&mut s, &owner).gaps.push(gap());
     assert!(allowed(&s, &owner, &queued(&owner)));
     assert_eq!(snapshot(&s, &owner).unwrap()["attachments"], 1);
+}
+
+#[test]
+fn page_budget_grows_only_for_fast_checks_and_slows_down_under_load() {
+    let mut pace = Pace::default();
+    assert_eq!(pace.limit(), 100);
+    assert_eq!(
+        pace.observe(Duration::from_millis(120)),
+        Duration::from_secs(3)
+    );
+    assert_eq!(pace.limit(), 200);
+    pace.observe(Duration::from_millis(300));
+    assert_eq!(pace.limit(), 400);
+    assert!(pace.limit() * 2 <= 1000);
+    assert_eq!(pace.observe(Duration::from_secs(1)), Duration::from_secs(6));
+    assert_eq!(pace.limit(), 200);
+    assert_eq!(
+        pace.observe(Duration::from_secs(3)),
+        Duration::from_secs(15)
+    );
+    assert_eq!(pace.limit(), 100);
+}
+
+#[test]
+fn routine_checks_skip_old_history_but_recovery_manual_and_weekly_checks_include_it() {
+    let (mut s, owner) = fixture();
+    let now = Utc::now().timestamp();
+    edit(&mut s, &owner).last_full = Some(now - 2 * CHECK_INTERVAL);
+    on_scan(&mut s, &owner, false);
+    assert!(ledger(&s, &owner).unwrap().audit.is_none());
+    for mode in 0..3 {
+        let mut copy = s.clone();
+        edit(&mut copy, &owner).last_check = Some(now - 2 * CHECK_INTERVAL);
+        match mode {
+            0 => request(&mut copy, &owner),
+            1 => edit(&mut copy, &owner).last_full = Some(now - 8 * CHECK_INTERVAL),
+            _ => {}
+        }
+        on_scan(&mut copy, &owner, mode == 2);
+        let audit = ledger(&copy, &owner).unwrap().audit.as_ref().unwrap();
+        assert!(!audit.recent);
+        assert_eq!(audit.pending.len(), 1);
+    }
+}
+
+#[test]
+fn identity_pages_resume_without_decoding_bodies_or_counting_excluded_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("message")).unwrap();
+    let table = format!("Msg_{}", query::md5_hex("chat"));
+    for shard in 0..2 {
+        let db = rusqlite::Connection::open(dir.path().join(format!("message/message_{shard}.db")))
+            .unwrap();
+        db.execute_batch(&format!("CREATE TABLE {table}(local_id INTEGER, server_id INTEGER, create_time INTEGER);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501)
+            INSERT INTO {table} SELECT i, i+{shard}*1000, CASE WHEN i=501 THEN 101 ELSE 100 END FROM n;")).unwrap();
+    }
+    let mut after = None;
+    let mut ids = HashSet::new();
+    for expected in [1000, 600, 200] {
+        let rows =
+            query::audit::page(dir.path(), "chat", Some(100), 101, after.as_ref(), 401).unwrap();
+        assert_eq!(rows.len(), expected.min(401));
+        for row in rows.into_iter().take(400) {
+            assert!(ids.insert(row.server_id));
+            after = Some(row.cursor);
+        }
+    }
+    assert_eq!(ids.len(), 1000);
 }

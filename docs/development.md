@@ -73,11 +73,23 @@ the initial export. If the original cursor falls after that date, the next
 range starts one second after that cursor. This keeps excluded history out
 of repairs. For older settings without the original cursor, the first
 observed cursor is the conservative boundary. Confirmed per-message gaps
-remain eligible under the same selection. Each idle step checks up to 100
-messages and reads one extra row for pagination. New messages take priority.
-After an upload, the same page is checked again against cloud keys.
-Skipped conversations do not count as verified. The Tasks view can request
-another check within the existing backup schedule and permissions.
+remain eligible under the same selection.
+
+Once a full round succeeds, routine daily checks cover the last seven days.
+A manual check, recovery or significant shard change requests the full
+authorized range. A full pass is also due after seven days. Each round
+starts with recently active conversations and rotates one page at a time.
+The coordinator checks for live messages before continuing. No parallel
+history worker is started.
+
+Pages start at 100 identities and can grow to 400 (800 lookup keys).
+A successful page schedules another pass after 3, 6 or 15 seconds based on
+elapsed time. The lookup has a five-second timeout. A failed lookup keeps
+the cursor and backs off. After an upload, the same page is checked again
+against cloud keys. Unconfirmed messages keep the round incomplete and
+force the next scheduled pass to check the full authorized range. Routine
+checks and repairs run silently. Only failures requiring attention appear
+in Tasks. No message totals are queried for display.
 
 ## Code layout
 
