@@ -6,6 +6,7 @@ use settings::{AppSettings, MessageRef, UploadJob, UploadOwner, UploadScope};
 
 mod history;
 pub(crate) use history::remember_windows;
+mod local;
 mod media_gap;
 mod pace;
 use pace::Pace;
@@ -30,6 +31,10 @@ pub(crate) struct Gap {
     attempts: u8,
     #[serde(default)]
     original_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missing: Option<local::Missing>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    decode_failed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,9 +194,12 @@ pub(crate) fn request(s: &mut AppSettings, owner: &UploadOwner) {
     let r = edit(s, owner);
     r.requested = true;
     r.retry_at = 0;
+    // Only a rejected binding receipt needs explicit intervention. Preserve
+    // individual retry timers and missing-file watches across a source check.
     for gap in &mut r.gaps {
-        gap.retry_at = 0;
-        gap.attempts = 0;
+        if gap.retry_at == i64::MAX {
+            gap.retry_at = 0;
+        }
     }
     if let Some(src) = s.runtime.sources.get_mut(&owner.account_id) {
         src.last_run_at = None;
@@ -232,7 +240,7 @@ pub(crate) fn on_scan(s: &mut AppSettings, owner: &UploadOwner, recovered: bool)
     let state = edit(s, owner);
     if recovered {
         for gap in &mut state.gaps {
-            if gap.retry_at != i64::MAX {
+            if gap.missing.is_none() && gap.attempts == 0 && gap.retry_at != i64::MAX {
                 gap.retry_at = 0;
             }
         }
@@ -343,22 +351,28 @@ async fn try_tick(
         .iter()
         .position(|gap| ready_gap(&snapshot, owner, gap, now));
     next.error = None;
+    let mut checked_history = false;
     let job = if let Some(i) = candidate.filter(|_| {
         !next.prefer_history || next.audit.as_ref().is_none_or(|a| a.pending.is_empty())
     }) {
         next.prefer_history = true;
-        let gap = next.gaps.remove(i);
-        let job = make_job(
-            owner,
-            &gap.chat,
-            vec![gap.reference.clone()],
-            None,
-            None,
-            Work::Attachment(gap.clone()),
-        )?;
+        let (gap, ready) = local::check(data, owner, next.gaps.remove(i), now).await?;
+        let job = if ready {
+            Some(make_job(
+                owner,
+                &gap.chat,
+                vec![gap.reference.clone()],
+                None,
+                None,
+                Work::Attachment(gap.clone()),
+            )?)
+        } else {
+            None
+        };
         next.gaps.push(gap);
-        Some(job)
+        job
     } else {
+        checked_history = true;
         next.prefer_history = false;
         history::page(data, &snapshot, owner, token, &mut next).await?
     };
@@ -376,9 +390,11 @@ async fn try_tick(
         }
         // Recovery may have no new messages to produce a non-empty upload receipt.
         // Only a fully verified history round can end that wait.
-        if next.audit.as_ref().is_some_and(|a| {
-            a.pending.is_empty() && a.failed == 0 && a.unconfirmed == 0 && a.checked > 0
-        }) && next.error.is_none()
+        if checked_history
+            && next.audit.as_ref().is_some_and(|a| {
+                a.pending.is_empty() && a.failed == 0 && a.unconfirmed == 0 && a.checked > 0
+            })
+            && next.error.is_none()
             && job.is_none()
         {
             if let Some(source) = live.runtime.sources.get_mut(&owner.account_id) {
@@ -392,7 +408,14 @@ async fn try_tick(
                 }
             }
         }
-        if job.is_none() && next.error.is_none() {
+        if !checked_history
+            && job.is_none()
+            && next.audit.as_ref().is_some_and(|a| !a.pending.is_empty())
+        {
+            // A skipped attachment must not slow down the next history page.
+            delay = Some(Duration::from_secs(3));
+        }
+        if checked_history && job.is_none() && next.error.is_none() {
             if let (Some(before), Some(audit)) = (&original.audit, &mut next.audit) {
                 if !audit.pending.is_empty() && audit.failed == before.failed {
                     delay = Some(audit.pace.observe(started.elapsed()));
@@ -420,6 +443,14 @@ pub(crate) fn needs_receipt(sync: &settings::SyncSettings, id: &str) -> bool {
     })
 }
 
+pub(crate) fn local_wait_reason(error: &str) -> Option<&'static str> {
+    match error {
+        local::UNAVAILABLE => Some("attachment_unreadable"),
+        local::DECODE => Some("image_decode_failed"),
+        _ => None,
+    }
+}
+
 pub(crate) fn defer_unsent(
     s: &mut AppSettings,
     owner: &UploadOwner,
@@ -441,9 +472,11 @@ pub(crate) fn defer_unsent(
     let retry = Utc::now().timestamp() + RETRY;
     if let Some(Work::Attachment(gap)) = job.wechat_repair {
         if let Some(saved) = state.gaps.iter_mut().find(|old| old.same(&gap)) {
-            saved.attempts = saved.attempts.saturating_add(1);
-            saved.retry_at =
-                Utc::now().timestamp() + (RETRY << saved.attempts.min(8)).min(CHECK_INTERVAL);
+            saved.backoff(Utc::now().timestamp());
+            if local_wait_reason(error).is_some() {
+                saved.decode_failed = error == local::DECODE;
+                return true;
+            }
         }
     } else {
         if let Some(audit) = state
@@ -603,7 +636,13 @@ pub(crate) fn snapshot(s: &AppSettings, owner: &UploadOwner) -> Option<serde_jso
         || s.backup.mode == "manual"
     {
         "paused"
-    } else if failed > 0 || state.is_some_and(|r| r.error.is_some()) {
+    } else if failed > 0
+        || state.is_some_and(|r| {
+            r.error
+                .as_deref()
+                .is_some_and(|e| local_wait_reason(e).is_none())
+        })
+    {
         "failed"
     } else if parsing > 0 {
         "parsing"
