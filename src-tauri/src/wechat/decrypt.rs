@@ -184,7 +184,7 @@ fn validated_key(
     db: &DbFile,
     account: &str,
     store: &KeyStore,
-) -> Result<([u8; crypto::SALT_LEN], [u8; crypto::KEY_LEN]), DecryptOutcome> {
+) -> Result<([u8; crypto::SALT_LEN], [u8; crypto::KEY_LEN]), Box<DecryptOutcome>> {
     validate_key(db, account, store, None).map(|(salt, key, _)| (salt, key))
 }
 
@@ -193,7 +193,7 @@ fn validate_key(
     account: &str,
     store: &KeyStore,
     passphrase_file: Option<&Path>,
-) -> Result<([u8; crypto::SALT_LEN], [u8; crypto::KEY_LEN], bool), DecryptOutcome> {
+) -> Result<([u8; crypto::SALT_LEN], [u8; crypto::KEY_LEN], bool), Box<DecryptOutcome>> {
     let no_key = |failure, message| {
         let mut outcome = failed(account, &db.rel, failure, message);
         outcome.status = "no-key".into();
@@ -239,10 +239,10 @@ fn validate_key(
                 }
             }
         }
-        return Err(no_key(
+        return Err(Box::new(no_key(
             ReadFailure::PageOneAuth { salt_changed, recovery },
             "已保存的密钥未通过数据库首页校验。",
-        ));
+        )));
     }
     Ok((salt, enc_key, false))
 }
@@ -569,7 +569,7 @@ pub(crate) fn decrypt_account_with_recovery(
             match validate_key(db, &account.id, store, passphrase_file) {
                 Ok(key) => Some(key),
                 Err(outcome) => {
-                    outcomes.push(outcome);
+                    outcomes.push(*outcome);
                     continue;
                 }
             }

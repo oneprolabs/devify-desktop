@@ -857,7 +857,7 @@ pub fn sessions_page(cache:&Path,allowed_usernames:Option<&HashSet<String>>,limi
         .filter(|(username, ..)| {
             is_visible_chat_username(username)
                 && !officials.contains(username)
-                && allowed_usernames.map_or(true, |allowed| allowed.contains(username))
+                && allowed_usernames.is_none_or(|allowed| allowed.contains(username))
         })
         .map(|(username, last_time, summary, unread, name)| {
             let display = name
@@ -877,7 +877,7 @@ pub fn sessions_page(cache:&Path,allowed_usernames:Option<&HashSet<String>>,limi
             }
         })
         .collect();
-    items.sort_by(|a, b| b.last_time.unwrap_or(0).cmp(&a.last_time.unwrap_or(0)));
+    items.sort_by_key(|session| std::cmp::Reverse(session.last_time.unwrap_or(0)));
     Ok(items)
 }
 
@@ -1335,13 +1335,13 @@ pub(crate) fn summary_messages(
         cache,
         username,
         limit,
-        before,
-        since,
-        None,
-        me.as_deref(),
-        false,
-        None,
-        true,
+        MessageRead {
+            cursor: before,
+            since,
+            me: me.as_deref(),
+            strict_history: true,
+            ..Default::default()
+        },
     )
 }
 
@@ -1491,7 +1491,7 @@ pub fn latest_position(cache: &Path, username: &str) -> Result<Option<(i64, i64)
         }) else {
             continue;
         };
-        if newest.map_or(true, |current| (row.0, row.1) > current) {
+        if newest.is_none_or(|current| (row.0, row.1) > current) {
             newest = Some(row);
         }
     }
@@ -1629,7 +1629,16 @@ fn messages_inner(
     me: Option<&str>,
 ) -> Result<Vec<MessageItem>, String> {
     messages_ordered(
-        cache, username, limit, before, since, until, me, false, None, false,
+        cache,
+        username,
+        limit,
+        MessageRead {
+            cursor: before,
+            since,
+            until,
+            me,
+            ..Default::default()
+        },
     )
 }
 
@@ -1645,13 +1654,13 @@ pub fn upload_page(
         cache,
         username,
         limit,
-        after,
-        since,
-        until.map(|v| v.saturating_sub(1)),
-        None,
-        true,
-        None,
-        false,
+        MessageRead {
+            cursor: after,
+            since,
+            until: until.map(|v| v.saturating_sub(1)),
+            ascending: true,
+            ..Default::default()
+        },
     )
 }
 
@@ -1671,13 +1680,11 @@ pub fn messages_selected(
         cache,
         username,
         selected.len(),
-        None,
-        None,
-        None,
-        me.as_deref(),
-        false,
-        Some(selected),
-        false,
+        MessageRead {
+            me: me.as_deref(),
+            selected: Some(selected),
+            ..Default::default()
+        },
     )?;
     if rows.len() != selected.len() {
         return Err("部分待上传消息已变化，请重新读取。".into());
@@ -1685,18 +1692,32 @@ pub fn messages_selected(
     Ok(rows)
 }
 
+#[derive(Default)]
+struct MessageRead<'a> {
+    cursor: Option<MessageCursor>,
+    since: Option<i64>,
+    until: Option<i64>,
+    me: Option<&'a str>,
+    ascending: bool,
+    selected: Option<&'a [crate::settings::MessageRef]>,
+    strict_history: bool,
+}
+
 fn messages_ordered(
     cache: &Path,
     username: &str,
     limit: usize,
-    before: Option<MessageCursor>,
-    since: Option<i64>,
-    until: Option<i64>,
-    me: Option<&str>,
-    ascending: bool,
-    selected: Option<&[crate::settings::MessageRef]>,
-    strict_history: bool,
+    read: MessageRead<'_>,
 ) -> Result<Vec<MessageItem>, String> {
+    let MessageRead {
+        cursor: before,
+        since,
+        until,
+        me,
+        ascending,
+        selected,
+        strict_history,
+    } = read;
     let table = format!("Msg_{}", md5_hex(username));
     let limit = limit.clamp(1, 5000);
     let mut collected: Vec<MessageItem> = Vec::new();
@@ -1760,7 +1781,7 @@ fn messages_ordered(
             HashMap::new()
         };
 
-        let projection = vec![
+        let projection = [
             quote(local_id),
             quote(create_time),
             quote(content),
@@ -2552,7 +2573,7 @@ pub fn digest_from_pages(
         *speakers.entry(message.who.as_str()).or_default() += 1;
     }
     let mut speakers: Vec<(&str, usize)> = speakers.into_iter().collect();
-    speakers.sort_by(|a, b| b.1.cmp(&a.1));
+    speakers.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
 
     let multi = used_sessions > 1;
     let range = match (all_messages.first(), all_messages.last()) {

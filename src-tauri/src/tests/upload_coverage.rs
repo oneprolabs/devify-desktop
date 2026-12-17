@@ -67,6 +67,47 @@ fn owner() -> settings::UploadOwner {
 }
 
 #[test]
+fn sync_jobs_keep_distinct_ids_and_exact_scope_after_save() {
+    let owner = owner();
+    let scope = UploadScope {
+        usernames: vec!["one".into()],
+        base_url: owner.base_url.clone(),
+        since: Some(10),
+        until: Some(20),
+        message_selection: BTreeMap::from([(
+            "one".into(),
+            vec![settings::MessageRef {
+                time: 12,
+                local_id: 3,
+                source_shard: "shard-a".into(),
+            }],
+        )]),
+    };
+    let first = super::sync_job(&owner, scope.clone()).unwrap();
+    let second = super::sync_job(&owner, scope.clone()).unwrap();
+    assert_ne!(first.id, second.id);
+    let data = tempfile::tempdir().unwrap();
+    settings::save(
+        data.path(),
+        &settings::AppSettings {
+            upload_queue: vec![first.clone(), second.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let saved = settings::load(data.path()).unwrap();
+    assert_eq!(saved.upload_queue.len(), 2);
+    for (stored, original) in saved.upload_queue.iter().zip([first, second]) {
+        assert_eq!(stored.id, original.id);
+        assert_eq!(stored.owner.as_ref(), Some(&owner));
+        assert_eq!(stored.scope.as_ref(), Some(&scope));
+        assert_eq!(stored.create_started, Some(false));
+        assert_eq!(stored.batch_id, None);
+    }
+}
+
+#[test]
 fn upload_recovery_reuses_an_archive_from_before_a_client_upgrade() {
     use sha2::{Digest, Sha256};
 
@@ -261,8 +302,10 @@ fn simulated_account_switches_keep_each_login_separate() {
     let user_b = login_owner(89, "space-b");
     let user_c = login_owner(120, "space-c");
     let user_a_other_space = login_owner(96, "space-a-other");
-    let mut current = settings::AppSettings::default();
-    current.active_account_id = "wechat".into();
+    let mut current = settings::AppSettings {
+        active_account_id: "wechat".into(),
+        ..Default::default()
+    };
     current
         .sync
         .owners
@@ -282,7 +325,7 @@ fn simulated_account_switches_keep_each_login_separate() {
     );
     assert_eq!(current.sync.owners.get("wechat"), Some(&user_b));
     assert!(current.sync.last_error.is_none());
-    assert!(current.sync.cursors.get("wechat").is_none());
+    assert!(!current.sync.cursors.contains_key("wechat"));
     assert!(current.sync.has_saved_progress(&user_a));
     remember(&mut current.sync, "会话甲", 900);
 
@@ -310,7 +353,7 @@ fn simulated_account_switches_keep_each_login_separate() {
         "自动备份改用这个登录，没有旧进度，按起始时间重新采集"
     );
     assert!(current.sync.has_saved_progress(&user_b));
-    assert!(current.sync.cursors.get("wechat").is_none());
+    assert!(!current.sync.cursors.contains_key("wechat"));
 
     let back_to_a = switch_login(&mut current, &user_a, false);
     println!("切回用户96：{back_to_a}");
@@ -347,7 +390,7 @@ fn simulated_account_switches_keep_each_login_separate() {
         same_user_new_space,
         "自动备份改用这个登录，没有旧进度，按起始时间重新采集"
     );
-    assert!(current.sync.cursors.get("wechat").is_none());
+    assert!(!current.sync.cursors.contains_key("wechat"));
     assert!(current.sync.has_saved_progress(&user_a));
     assert!(current.sync.has_saved_progress(&user_b));
 }
@@ -485,14 +528,16 @@ fn job(status: &str, covered: SyncCursor, fallback_at: &str) -> UploadJob {
 }
 
 fn with_jobs(jobs: Vec<UploadJob>) -> settings::AppSettings {
-    let mut value = settings::AppSettings::default();
-    value.upload_queue = jobs
-        .into_iter()
-        .map(|mut item| {
-            item.verified_completion_digest = super::upload_completion_digest(&item);
-            item
-        })
-        .collect();
+    let mut value = settings::AppSettings {
+        upload_queue: jobs
+            .into_iter()
+            .map(|mut item| {
+                item.verified_completion_digest = super::upload_completion_digest(&item);
+                item
+            })
+            .collect(),
+        ..Default::default()
+    };
     value.sync.owners.insert("acct".into(), owner());
     value
 }
@@ -800,7 +845,7 @@ fn initial_chunk_checkpoint_survives_failure_and_finishes_only_on_last_batch() {
         value.sync.initial_progress["acct"]["one"].position.time,
         100
     );
-    assert!(value.sync.cursors.get("acct").is_none());
+    assert!(!value.sync.cursors.contains_key("acct"));
     let mut last = job("completed", first, "2026-11-06T00:01:00Z");
     last.initial_chunks.insert(
         "one".into(),
@@ -873,7 +918,7 @@ fn initial_batches_resume_after_restart_and_retry_without_skipping() {
         );
         value.upload_queue.push(item);
         super::apply_completed_uploads(&mut value);
-        assert!(value.sync.cursors.get("acct").is_none());
+        assert!(!value.sync.cursors.contains_key("acct"));
         value.upload_queue.last_mut().unwrap().status = "completed".into();
         super::apply_completed_uploads(&mut value);
         value = serde_json::from_str(&serde_json::to_string(&value).unwrap()).unwrap();
@@ -984,5 +1029,5 @@ fn modern_jobs_do_not_claim_conversations_they_skipped() {
     modern.scope.as_mut().unwrap().usernames = vec!["one".into(), "two".into()];
     let coverage = upload_coverage(&with_jobs(vec![modern]), &owner());
     assert_eq!(coverage.get("one").map(|c| c.time), Some(200));
-    assert!(coverage.get("two").is_none());
+    assert!(!coverage.contains_key("two"));
 }

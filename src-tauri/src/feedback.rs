@@ -70,11 +70,11 @@ pub(crate) fn os_version() -> String {
     {
         let product = command_stdout("/usr/bin/sw_vers", &["-productVersion"]).unwrap_or_default();
         let build = command_stdout("/usr/bin/sw_vers", &["-buildVersion"]).unwrap_or_default();
-        return match (product.is_empty(), build.is_empty()) {
+        match (product.is_empty(), build.is_empty()) {
             (true, _) => String::new(),
             (false, true) => format!("macOS {product}"),
             (false, false) => format!("macOS {product} ({build})"),
-        };
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -86,12 +86,12 @@ pub(crate) fn os_version() -> String {
         let release = read("DisplayVersion").unwrap_or_default();
         let build = read("CurrentBuild").unwrap_or_default();
         let name = [product, release].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join(" ");
-        return match (name.is_empty(), build.is_empty()) {
+        match (name.is_empty(), build.is_empty()) {
             (true, true) => String::new(),
             (true, false) => format!("Windows (build {build})"),
             (false, true) => name,
             (false, false) => format!("{name} ({build})"),
-        };
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -105,12 +105,12 @@ pub(crate) fn os_version() -> String {
             })
             .unwrap_or_default();
         let kernel = command_stdout("uname", &["-r"]).unwrap_or_default();
-        return match (name.is_empty(), kernel.is_empty()) {
+        match (name.is_empty(), kernel.is_empty()) {
             (true, true) => String::new(),
             (true, false) => format!("Linux {kernel}"),
             (false, true) => name,
             (false, false) => format!("{name} (Linux {kernel})"),
-        };
+        }
     }
 }
 
@@ -233,7 +233,7 @@ fn validate(draft: &Draft) -> Result<(), String> {
             "macos" | "windows" | "linux"
         )
         || draft.related_batch_ids.len() > 20
-        || draft.related_batch_ids.iter().any(|id| *id == 0)
+        || draft.related_batch_ids.contains(&0)
         || draft.description.chars().count() > 5000
         || draft.contact.chars().count() > 200
         || draft.client_id.len() != 36
@@ -376,7 +376,7 @@ fn save_edit(root: &Path, draft: &Draft) -> Result<(), String> {
     {
         if previous.attempted
             && previous.client_id == draft.client_id
-            && serde_json::to_value(&previous).ok() != serde_json::to_value(&draft).ok()
+            && serde_json::to_value(&previous).ok() != serde_json::to_value(draft).ok()
         {
             return Err("该反馈已尝试提交，请重试原反馈或新建反馈。".into());
         }

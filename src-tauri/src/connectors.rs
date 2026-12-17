@@ -431,7 +431,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let app = app_dir(root.path(), "WeChat.app");
         let result = classify_macos_wechat(
-            &[app.clone()],
+            std::slice::from_ref(&app),
             false,
             |_| Some(official()),
             |_| Some("4.1.2".into()),
@@ -447,7 +447,7 @@ mod tests {
         let app = app_dir(root.path(), "WeChat.app");
         for signature in [Some(ad_hoc()), None] {
             let result =
-                classify_macos_wechat(&[app.clone()], false, |_| signature.clone(), |_| None);
+                classify_macos_wechat(std::slice::from_ref(&app), false, |_| signature.clone(), |_| None);
             assert_eq!(result.state, DetectState::Untrusted);
             assert!(!result.usable());
         }
@@ -481,7 +481,7 @@ mod tests {
     fn windows_detection_needs_the_executable() {
         let root = tempfile::tempdir().unwrap();
         let exe = root.path().join("Weixin.exe");
-        assert_eq!(classify_windows_wechat(&[exe.clone()]).state, DetectState::NotInstalled);
+        assert_eq!(classify_windows_wechat(std::slice::from_ref(&exe)).state, DetectState::NotInstalled);
         std::fs::write(&exe, b"").unwrap();
         assert_eq!(classify_windows_wechat(&[exe]).state, DetectState::Installed);
     }

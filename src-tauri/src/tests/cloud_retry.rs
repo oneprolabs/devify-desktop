@@ -17,8 +17,10 @@ fn fixture() -> (settings::AppSettings, settings::UploadJob, CloudRetryAuth) {
         scope: Some(scope.clone()),
         ..Default::default()
     };
-    let mut settings = settings::AppSettings::default();
-    settings.active_account_id = "account".into();
+    let mut settings = settings::AppSettings {
+        active_account_id: "account".into(),
+        ..Default::default()
+    };
     settings.devify.active_space_id = Some("4".into());
     settings.devify.base_url = "https://example.test".into();
     settings.devify.device_id = "device".into();

@@ -279,12 +279,12 @@ mod tests {
         settings.connectors.wechat_enabled = false;
         settings.connectors.whatsapp_enabled = true;
         let wa = "12345678901@s.whatsapp.net";
-        assert_eq!(source_allowed(&settings, wa, Some(wa)).unwrap(), true);
+        assert!(source_allowed(&settings, wa, Some(wa)).unwrap());
         assert!(source_allowed(&settings, wa, Some("10987654321@s.whatsapp.net")).is_err());
         assert!(source_allowed(&settings, "wx_test", Some(wa)).is_err());
         settings.connectors.wechat_enabled = true;
         settings.connectors.whatsapp_enabled = false;
-        assert_eq!(source_allowed(&settings, "wx_test", None).unwrap(), false);
+        assert!(!source_allowed(&settings, "wx_test", None).unwrap());
         assert!(source_allowed(&settings, wa, Some(wa)).is_err());
         assert!(source_allowed(&settings, "../outside", None).is_err());
     }

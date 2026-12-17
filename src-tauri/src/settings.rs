@@ -41,7 +41,7 @@ where
 const SETTINGS_FILE: &str = "app-settings.json";
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct AppSettings {
     /// Optimistic concurrency generation, owned by the settings store.
@@ -225,7 +225,7 @@ impl Default for VoiceUploadSettings {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct SyncSettings {
     pub enabled: bool,
@@ -321,26 +321,6 @@ pub struct VoiceRef {
     pub server_id: i64,
     #[serde(default)]
     pub source_shard: String,
-}
-
-impl Default for SyncSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            owners: HashMap::new(),
-            saved_progress: Vec::new(),
-            cursors: HashMap::new(),
-            initial_progress: HashMap::new(),
-            wechat_repairs: Vec::new(),
-            whatsapp_history_repair: Vec::new(),
-            continuation: HashMap::new(),
-            last_run_at: None,
-            last_status: None,
-            last_error: None,
-            last_message_count: 0,
-            pending_voice: HashMap::new(),
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -460,7 +440,7 @@ impl UploadJob {
 
     pub fn matches_create_package(&self, key: &str, digest: &str) -> bool {
         self.package_digest.as_deref() == Some(digest)
-            && self.create_key.as_deref().map_or(true, |saved| saved == key)
+            && self.create_key.as_deref().is_none_or(|saved| saved == key)
     }
 
     pub fn retry_scope<'a>(&'a self, settings: &AppSettings) -> Result<&'a UploadScope, String> {
@@ -717,28 +697,6 @@ impl AgentSettings {
     }
 }
 
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            settings_revision: 0,
-            user_settings_revision: 0,
-            active_account_id: String::new(),
-            chat: ChatPolicy::default(),
-            connectors: ConnectorSettings::default(),
-            devify: DevifySettings::default(),
-            automation: AutomationSettings::default(),
-            agent: AgentSettings::default(),
-            keys: KeysSettings::default(),
-            sync: SyncSettings::default(),
-            voice: VoiceUploadSettings::default(),
-            backup: BackupSettings::default(),
-            language: LanguageSettings::default(),
-            upload_queue: Vec::new(),
-            runtime: Default::default(),
-        }
-    }
-}
-
 impl Default for ChatPolicy {
     fn default() -> Self {
         Self {
@@ -828,18 +786,10 @@ impl Default for AgentSettings {
 /// Where the reference key extractor lives, once the user picks it in the app. Keeping it in
 /// settings means the guided flow never asks the user to set an environment variable and
 /// restart.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct KeysSettings {
     pub extractor_path: String,
-}
-
-impl Default for KeysSettings {
-    fn default() -> Self {
-        Self {
-            extractor_path: String::new(),
-        }
-    }
 }
 
 pub fn path(app_data: &Path) -> std::path::PathBuf {
@@ -1509,6 +1459,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_settings_missing_sync_fields_keep_safe_defaults() {
+        let settings: AppSettings = serde_json::from_str(r#"{"sync":{},"keys":{}}"#).unwrap();
+        assert!(!settings.sync.enabled);
+        assert!(settings.sync.owners.is_empty());
+        assert!(settings.sync.cursors.is_empty());
+        assert!(settings.sync.wechat_repairs.is_empty());
+        assert!(settings.sync.whatsapp_history_repair.is_empty());
+        assert!(settings.keys.extractor_path.is_empty());
+    }
+
+    #[test]
     fn sync_defaults_are_off_and_cursors_are_bounded() {
         let mut settings = AppSettings::default();
         assert!(!settings.sync.enabled);
@@ -1587,8 +1548,10 @@ mod tests {
         assert_eq!(other.model, "sonnet");
         assert_eq!(value.for_provider("codex").model, "legacy-model");
         assert!(value.for_provider("gemini-cli").model.is_empty());
-        let mut app = AppSettings::default();
-        app.agent = value;
+        let mut app = AppSettings {
+            agent: value,
+            ..Default::default()
+        };
         app.agent.profiles.get_mut("claude-code").unwrap().skills_dir = "relative/path".into();
         assert!(validate(&app).is_err());
     }

@@ -331,11 +331,12 @@ fn wechat_planner_builds_one_bounded_batch_for_multiple_chats_and_continues_afte
         &cache,
         &owner.account_id,
         &owner.space_id,
-        &owner.base_url,
-        &scope.usernames,
-        None,
-        None,
-        &scope.message_selection,
+        &settings::UploadScope {
+            base_url: owner.base_url.clone(),
+            since: None,
+            until: None,
+            ..scope.clone()
+        },
     )
     .unwrap();
     export_archive("wechat", "wechat", &owner.account_id, &prepared);
@@ -526,11 +527,12 @@ fn whatsapp_automatic_batches_cover_every_message_without_advancing_before_compl
                 data,
                 &owner.account_id,
                 &owner.space_id,
-                &owner.base_url,
-                &scope.usernames,
-                None,
-                None,
-                &scope.message_selection,
+                &settings::UploadScope {
+                    base_url: owner.base_url.clone(),
+                    since: None,
+                    until: None,
+                    ..scope.clone()
+                },
                 "text",
             )
             .unwrap();

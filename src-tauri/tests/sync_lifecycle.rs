@@ -22,11 +22,16 @@ mod sync_lifecycle_regression {
                 }],
             )]),
         };
-        settings::UploadJob {
-            id: "fixture-id".into(), space_id: "1".into(), account_id: "test-account".into(),
-            owner: Some(owner()), create_started: Some(false), status: "running".into(),
-            scope: Some(scope), ..Default::default()
-        }
+        serde_json::from_value(serde_json::json!({
+            "id": "fixture-id",
+            "space_id": "1",
+            "account_id": "test-account",
+            "owner": owner(),
+            "create_started": false,
+            "status": "running",
+            "scope": scope,
+        }))
+        .unwrap()
     }
 
     fn run_fixture(source: &str) {

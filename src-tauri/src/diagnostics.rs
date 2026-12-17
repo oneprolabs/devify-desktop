@@ -1,7 +1,7 @@
-//! Deliberately typed, greppable diagnostics. Every record is one text line:
+//! Deliberately typed, greppable diagnostics. Every record is one text line (tabs shown as `<TAB>`):
 //!
 //! ```text
-//! 2026-11-18T10:12:33.123+08:00	ERROR	upload.failure	method=POST url=https://host/api/v1/... status=503 duration_ms=1200 code=HTTP_ERROR request_id=...
+//! 2026-11-18T10:12:33.123+08:00<TAB>ERROR<TAB>upload.failure<TAB>method=POST url=https://host/api/v1/... status=503 duration_ms=1200 code=HTTP_ERROR request_id=...
 //! ```
 //!
 //! Read only diagnostic files. HTTP traces keep a scrubbed route and omit request bodies.
@@ -240,10 +240,7 @@ fn content(event: &EventInput) -> String {
 }
 
 fn one_line(value: &str) -> String {
-    truncate(
-        &value.replace(['\t', '\n', '\r'], " ").trim().to_string(),
-        LINE_MAX,
-    )
+    truncate(value.replace(['\t', '\n', '\r'], " ").trim(), LINE_MAX)
 }
 
 /// Format one record as `time<TAB>level<TAB>module.operation<TAB>content`.

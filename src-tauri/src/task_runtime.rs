@@ -106,7 +106,7 @@ pub(super) async fn reconcile_current_jobs(app: &AppHandle) {
     let count = accounts.len();
     let start = ROUND.fetch_add(2, Ordering::Relaxed) % count.max(1);
     for account in accounts.iter().cycle().skip(start).take(count.min(2)) {
-        let Ok(owner) = config_runtime::local_owner(&data, &s, &account) else {
+        let Ok(owner) = config_runtime::local_owner(&data, &s, account) else {
             continue;
         };
         let Ok(token) = devify_access_token_async(&data, &owner.base_url).await else {
@@ -650,9 +650,8 @@ pub(super) fn record_source_result(
         };
         if s.user_settings_revision != revision
             || !allowed
-            || config_runtime::local_owner(data, s, &owner.account_id)
+            || !config_runtime::local_owner(data, s, &owner.account_id)
                 .is_ok_and(|live| config_runtime::same_principal(&live, owner))
-                == false
         {
             return Ok(());
         }
@@ -772,8 +771,8 @@ async fn run_source_tick(
                 && upload_job_needs_reconciliation(j)
                 && j.batch_id.is_some()
         })
-        .cloned()
         .take(2)
+        .cloned()
         .collect();
     if !pending.is_empty() {
         check.stage = Some(Stage::PreviousBatch);
@@ -1481,15 +1480,13 @@ async fn run_automatic_job(
     } else {
         devify_upload_wechat(
             app.clone(),
-            job.id.clone(),
-            owner.space_id.clone(),
-            owner.account_id.clone(),
-            scope.usernames,
-            scope.since,
-            scope.until,
-            Some(scope.base_url),
-            None,
-            scope.message_selection,
+            UploadSubmission {
+                job_id: job.id.clone(),
+                space_id: owner.space_id.clone(),
+                account_id: owner.account_id.clone(),
+                scope,
+                expected_fingerprint: None,
+            },
             UploadTrigger::Scheduled,
             None,
         )

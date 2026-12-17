@@ -165,8 +165,10 @@ mod tests {
 
     #[test]
     fn weekdays_only_apply_with_the_window() {
-        let mut backup = BackupSettings::default();
-        backup.days = vec![0];
+        let mut backup = BackupSettings {
+            days: vec![0],
+            ..Default::default()
+        };
         assert!(schedule_allows(&backup, 3, 12 * 60));
         backup.window_enabled = true;
         assert!(schedule_allows(&backup, 0, 12 * 60));

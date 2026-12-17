@@ -7,16 +7,28 @@ use crate::{
 };
 use tauri::AppHandle;
 
+#[derive(Clone, Copy, Default)]
+struct AnalysisListFilters<'a> {
+    conversation_id: Option<i64>,
+    viewer_relevance: Option<&'a str>,
+    include_counts: bool,
+    search_query: Option<&'a str>,
+    completion_status: Option<&'a str>,
+}
+
 fn analysis_list_query(
     kind: &str,
     page: u32,
     page_size: Option<u32>,
-    conversation_id: Option<i64>,
-    viewer_relevance: Option<&str>,
-    include_counts: bool,
-    search_query: Option<&str>,
-    completion_status: Option<&str>,
+    filters: AnalysisListFilters<'_>,
 ) -> Result<String, String> {
+    let AnalysisListFilters {
+        conversation_id,
+        viewer_relevance,
+        include_counts,
+        search_query,
+        completion_status,
+    } = filters;
     if page_size.is_some_and(|size| !(1..=100).contains(&size)) {
         return Err("分页大小无效。".into());
     }
@@ -109,6 +121,7 @@ pub(crate) async fn devify_report_create(
     .await
 }
 
+#[allow(clippy::too_many_arguments, reason = "Keep the existing top-level Tauri IPC arguments.")]
 #[tauri::command]
 pub(crate) async fn devify_analysis_list(
     app: AppHandle,
@@ -142,33 +155,21 @@ pub(crate) async fn devify_analysis_list(
         ("reports", "同步服务端reports失败")
     };
     let first_page = page.unwrap_or(1).max(1);
-    analysis_list_query(
-        &kind,
-        first_page,
-        page_size,
+    let filters = AnalysisListFilters {
         conversation_id,
-        viewer_relevance.as_deref(),
-        include_relevance_counts.unwrap_or(false),
-        search_query.as_deref(),
-        completion_status.as_deref(),
-    )?;
+        viewer_relevance: viewer_relevance.as_deref(),
+        include_counts: include_relevance_counts.unwrap_or(false),
+        search_query: search_query.as_deref(),
+        completion_status: completion_status.as_deref(),
+    };
+    analysis_list_query(&kind, first_page, page_size, filters)?;
     let client = http_client::api();
     let token = devify_access_token_async(&app_data(&app), &settings.devify.base_url).await?;
     let generation = request_generation(&app_data(&app), &settings.devify.base_url, &token)?;
     let mut all_items = Vec::new();
-    let mut current_page = first_page;
     let mut total = None;
-    for _ in 0..100 {
-        let query = analysis_list_query(
-            &kind,
-            current_page,
-            page_size,
-            conversation_id,
-            viewer_relevance.as_deref(),
-            include_relevance_counts.unwrap_or(false),
-            search_query.as_deref(),
-            completion_status.as_deref(),
-        )?;
+    for current_page in (first_page..=u32::MAX).take(100) {
+        let query = analysis_list_query(&kind, current_page, page_size, filters)?;
         let url = format!(
             "{}/api/v1/spaces/{space_id}/{resource}?{query}",
             settings.devify.resolved_base_url()?
@@ -216,7 +217,6 @@ pub(crate) async fn devify_analysis_list(
         if next.is_none() {
             break;
         }
-        current_page += 1;
     }
     Ok(serde_json::json!({
         "list": all_items,
@@ -309,12 +309,15 @@ pub(crate) async fn devify_analysis_detail(
 
 #[cfg(test)]
 mod event_query_tests {
-    use super::analysis_list_query;
+    use super::{analysis_list_query, AnalysisListFilters};
 
     #[test]
     fn personal_filters_counts_and_pages_are_sent_independently_of_status() {
         assert_eq!(
-            analysis_list_query("events", 1, Some(50), None, None, true, None, None).unwrap(),
+            analysis_list_query("events", 1, Some(50), AnalysisListFilters {
+                include_counts: true,
+                ..Default::default()
+            }).unwrap(),
             "page=1&page_size=50&include_relevance_counts=true"
         );
         assert_eq!(
@@ -322,11 +325,10 @@ mod event_query_tests {
                 "events",
                 1,
                 Some(50),
-                None,
-                Some("my_todo"),
-                false,
-                None,
-                None
+                AnalysisListFilters {
+                    viewer_relevance: Some("my_todo"),
+                    ..Default::default()
+                },
             )
             .unwrap(),
             "page=1&page_size=50&viewer_relevance=my_todo"
@@ -336,21 +338,23 @@ mod event_query_tests {
                 "events",
                 2,
                 Some(50),
-                None,
-                Some("related"),
-                false,
-                None,
-                None
+                AnalysisListFilters {
+                    viewer_relevance: Some("related"),
+                    ..Default::default()
+                },
             )
             .unwrap(),
             "page=2&page_size=50&viewer_relevance=related"
         );
         assert_eq!(
-            analysis_list_query("events", 1, None, Some(12), None, false, None, None).unwrap(),
+            analysis_list_query("events", 1, None, AnalysisListFilters {
+                conversation_id: Some(12),
+                ..Default::default()
+            }).unwrap(),
             "page=1&page_size=100&conversation_id=12"
         );
         assert_eq!(
-            analysis_list_query("reports", 1, None, None, None, false, None, None).unwrap(),
+            analysis_list_query("reports", 1, None, Default::default()).unwrap(),
             "page=1&page_size=100"
         );
         for invalid in ["all", "open", "done", "my_todo&status=done"] {
@@ -358,23 +362,23 @@ mod event_query_tests {
                 "events",
                 1,
                 Some(50),
-                None,
-                Some(invalid),
-                false,
-                None,
-                None
+                AnalysisListFilters {
+                    viewer_relevance: Some(invalid),
+                    ..Default::default()
+                },
             )
             .is_err());
         }
-        assert!(
-            analysis_list_query("reports", 1, None, None, Some("related"), false, None, None)
-                .is_err()
-        );
-        assert!(analysis_list_query("reports", 1, None, None, None, true, None, None).is_err());
-        assert!(analysis_list_query("events", 1, Some(0), None, None, false, None, None).is_err());
-        assert!(
-            analysis_list_query("events", 1, Some(101), None, None, false, None, None).is_err()
-        );
+        assert!(analysis_list_query("reports", 1, None, AnalysisListFilters {
+            viewer_relevance: Some("related"),
+            ..Default::default()
+        }).is_err());
+        assert!(analysis_list_query("reports", 1, None, AnalysisListFilters {
+            include_counts: true,
+            ..Default::default()
+        }).is_err());
+        assert!(analysis_list_query("events", 1, Some(0), Default::default()).is_err());
+        assert!(analysis_list_query("events", 1, Some(101), Default::default()).is_err());
     }
 
     #[test]
@@ -383,11 +387,12 @@ mod event_query_tests {
             "events",
             2,
             Some(50),
-            None,
-            Some("my_todo"),
-            false,
-            Some("release"),
-            Some("unfinished"),
+            AnalysisListFilters {
+                viewer_relevance: Some("my_todo"),
+                search_query: Some("release"),
+                completion_status: Some("unfinished"),
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(
@@ -398,11 +403,11 @@ mod event_query_tests {
             "events",
             1,
             Some(50),
-            None,
-            Some("other"),
-            false,
-            None,
-            Some("done"),
+            AnalysisListFilters {
+                viewer_relevance: Some("other"),
+                completion_status: Some("done"),
+                ..Default::default()
+            },
         )
         .unwrap();
         assert!(query.ends_with("viewer_relevance=other&status=done"));
@@ -411,17 +416,17 @@ mod event_query_tests {
                 "events",
                 1,
                 Some(50),
-                None,
-                None,
-                false,
-                None,
-                Some(invalid)
+                AnalysisListFilters {
+                    completion_status: Some(invalid),
+                    ..Default::default()
+                },
             )
             .is_err());
         }
-        assert!(
-            analysis_list_query("reports", 1, None, None, None, false, None, Some("done")).is_err()
-        );
+        assert!(analysis_list_query("reports", 1, None, AnalysisListFilters {
+            completion_status: Some("done"),
+            ..Default::default()
+        }).is_err());
     }
 
     #[test]
@@ -430,11 +435,11 @@ mod event_query_tests {
             "events",
             2,
             Some(50),
-            None,
-            Some("related"),
-            false,
-            Some("  中文 A&B +#?  "),
-            None,
+            AnalysisListFilters {
+                viewer_relevance: Some("related"),
+                search_query: Some("  中文 A&B +#?  "),
+                ..Default::default()
+            },
         )
         .unwrap();
         let pairs: std::collections::HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
@@ -445,34 +450,35 @@ mod event_query_tests {
         assert_eq!(pairs["page"], "2");
         assert_eq!(pairs.len(), 4);
         assert_eq!(
-            analysis_list_query("events", 1, Some(50), None, None, false, Some(" \n "), None)
-                .unwrap(),
+            analysis_list_query("events", 1, Some(50), AnalysisListFilters {
+                search_query: Some(" \n "),
+                ..Default::default()
+            }).unwrap(),
             "page=1&page_size=50"
         );
         assert!(analysis_list_query(
             "events",
             1,
             Some(50),
-            None,
-            None,
-            false,
-            Some(&"😀".repeat(200)),
-            None
+            AnalysisListFilters {
+                search_query: Some(&"😀".repeat(200)),
+                ..Default::default()
+            },
         )
         .is_ok());
         assert!(analysis_list_query(
             "events",
             1,
             Some(50),
-            None,
-            None,
-            false,
-            Some(&"中".repeat(201)),
-            None
+            AnalysisListFilters {
+                search_query: Some(&"中".repeat(201)),
+                ..Default::default()
+            },
         )
         .is_err());
-        assert!(
-            analysis_list_query("reports", 1, None, None, None, false, Some("test"), None).is_err()
-        );
+        assert!(analysis_list_query("reports", 1, None, AnalysisListFilters {
+            search_query: Some("test"),
+            ..Default::default()
+        }).is_err());
     }
 }

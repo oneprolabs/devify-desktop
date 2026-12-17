@@ -104,7 +104,7 @@ pub(crate) async fn chat_sessions(
                             list.push(item);
                         }
                     }
-                    list.sort_by(|a, b| b.last_time.cmp(&a.last_time));
+                    list.sort_by_key(|session| std::cmp::Reverse(session.last_time));
                     list.truncate(limit.unwrap_or(50).clamp(1, 100));
                 }
                 if !list.is_empty() {
@@ -147,7 +147,7 @@ pub(crate) async fn wechat_account_profile(
     if whatsapp::is_account(&account_id) {
         let account = whatsapp::account()?;
         return Some(WechatAccountProfile {
-            nickname: account.name.or_else(|| Some(account.phone)),
+            nickname: account.name.or(Some(account.phone)),
             alias: Some(account.id),
             avatar: None,
         });
@@ -209,6 +209,7 @@ pub(crate) async fn wechat_session_catalog(
     query::sessions(&cache)
 }
 
+#[allow(clippy::too_many_arguments, reason = "Keep the existing top-level Tauri IPC arguments.")]
 #[tauri::command]
 pub(crate) async fn wechat_messages(
     app: AppHandle,

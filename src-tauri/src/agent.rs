@@ -814,8 +814,11 @@ mod tests {
         let cli = dir.path().join("fake-agent");
         fs::write(&cli, "#!/bin/sh\ncat >/dev/null\necho 'not logged in'\nexit 1\n").unwrap();
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut config = AgentSettings::default();
-        config.provider_id = "codex".into(); config.command = cli.to_string_lossy().into();
+        let config = AgentSettings {
+            provider_id: "codex".into(),
+            command: cli.to_string_lossy().into(),
+            ..Default::default()
+        };
         let error = test(&config, dir.path()).unwrap_err();
         assert!(error.contains("not logged in")); assert!(error.contains(AUTH_HINT));
     }
@@ -887,8 +890,10 @@ mod tests {
 
     #[test]
     fn timeout_is_clamped_to_a_sane_range() {
-        let mut settings = AgentSettings::default();
-        settings.timeout_seconds = 1;
+        let mut settings = AgentSettings {
+            timeout_seconds: 1,
+            ..Default::default()
+        };
         assert_eq!(timeout_of(&settings).as_secs(), MIN_TIMEOUT_SECONDS);
         settings.timeout_seconds = 10_000;
         assert_eq!(timeout_of(&settings).as_secs(), MAX_TIMEOUT_SECONDS);
