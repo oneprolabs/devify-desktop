@@ -7,10 +7,13 @@ use settings::{AppSettings, MessageRef, UploadJob, UploadOwner, UploadScope};
 mod history;
 pub(crate) use history::remember_windows;
 mod media_gap;
+mod pace;
+use pace::Pace;
+use std::time::Duration;
 
 const RETRY: i64 = 300;
 const CHECK_INTERVAL: i64 = 86400;
-const PAGE: usize = 100;
+const FULL_INTERVAL: i64 = 7 * CHECK_INTERVAL;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Gap {
@@ -47,6 +50,7 @@ pub(crate) struct Ledger {
     audit: Option<history::Audit>,
     requested: bool,
     last_check: Option<i64>,
+    last_full: Option<i64>,
     last_success: Option<i64>,
     restored: usize,
     retry_at: i64,
@@ -215,7 +219,16 @@ pub(crate) fn on_scan(s: &mut AppSettings, owner: &UploadOwner, recovered: bool)
     {
         return;
     }
-    let audit = history::Audit::start(s, owner, now);
+    let recent = !requested
+        && !recovered
+        && state.is_some_and(|l| {
+            l.last_full
+                .is_some_and(|t| (0..FULL_INTERVAL).contains(&(now - t)))
+                && l.audit
+                    .as_ref()
+                    .is_none_or(|a| a.failed == 0 && a.unconfirmed == 0)
+        });
+    let audit = history::Audit::start(s, owner, now, recent);
     let state = edit(s, owner);
     if recovered {
         for gap in &mut state.gaps {
@@ -283,33 +296,44 @@ fn make_job(
     Ok(job)
 }
 
-pub(crate) async fn tick(data: &Path, owner: &UploadOwner, token: &str, epoch: u64) {
+pub(crate) async fn tick(data: &Path, owner: &UploadOwner, token: &str, epoch: u64) -> Duration {
+    let idle = Duration::from_secs(30);
     if upload_aborted(epoch) {
-        return;
+        return idle;
     }
-    if let Err(error) = try_tick(data, owner, token, epoch).await {
-        let _ = settings::update(data, |live| {
-            if !upload_aborted(epoch)
-                && config_runtime::ready(live, owner)
-                && ledger(live, owner).is_some()
-            {
-                let l = edit(live, owner);
-                l.retry_at = Utc::now().timestamp() + RETRY;
-                l.error = Some(error);
-            }
-            Ok(())
-        });
+    match try_tick(data, owner, token, epoch).await {
+        Ok(delay) => delay.unwrap_or(idle),
+        Err(error) => {
+            let _ = settings::update(data, |live| {
+                if !upload_aborted(epoch)
+                    && config_runtime::ready(live, owner)
+                    && ledger(live, owner).is_some()
+                {
+                    let l = edit(live, owner);
+                    l.retry_at = Utc::now().timestamp() + RETRY;
+                    l.error = Some(error);
+                }
+                Ok(())
+            });
+            idle
+        }
     }
 }
 
-async fn try_tick(data: &Path, owner: &UploadOwner, token: &str, epoch: u64) -> Result<(), String> {
+async fn try_tick(
+    data: &Path,
+    owner: &UploadOwner,
+    token: &str,
+    epoch: u64,
+) -> Result<Option<Duration>, String> {
+    let started = Instant::now();
     let snapshot = settings::load(data)?;
     if !due(&snapshot, owner, Local::now()) {
-        return Ok(());
+        return Ok(None);
     }
     validate_owner_state(&snapshot, owner, token)?;
     if desktop_credentials::load(data, &owner.base_url)?.access != token {
-        return Ok(());
+        return Ok(None);
     }
     let original = ledger(&snapshot, owner).ok_or("缺少核对记录。")?;
     let mut next = original.clone();
@@ -338,6 +362,7 @@ async fn try_tick(data: &Path, owner: &UploadOwner, token: &str, epoch: u64) -> 
         next.prefer_history = false;
         history::page(data, &snapshot, owner, token, &mut next).await?
     };
+    let mut delay = None;
     settings::update(data, |live| {
         validate_owner_state(live, owner, token)?;
         if upload_aborted(epoch)
@@ -351,11 +376,9 @@ async fn try_tick(data: &Path, owner: &UploadOwner, token: &str, epoch: u64) -> 
         }
         // Recovery may have no new messages to produce a non-empty upload receipt.
         // Only a fully verified history round can end that wait.
-        if next
-            .audit
-            .as_ref()
-            .is_some_and(|a| a.pending.is_empty() && a.failed == 0 && a.checked > 0)
-            && next.error.is_none()
+        if next.audit.as_ref().is_some_and(|a| {
+            a.pending.is_empty() && a.failed == 0 && a.unconfirmed == 0 && a.checked > 0
+        }) && next.error.is_none()
             && job.is_none()
         {
             if let Some(source) = live.runtime.sources.get_mut(&owner.account_id) {
@@ -369,13 +392,20 @@ async fn try_tick(data: &Path, owner: &UploadOwner, token: &str, epoch: u64) -> 
                 }
             }
         }
+        if job.is_none() && next.error.is_none() {
+            if let (Some(before), Some(audit)) = (&original.audit, &mut next.audit) {
+                if !audit.pending.is_empty() && audit.failed == before.failed {
+                    delay = Some(audit.pace.observe(started.elapsed()));
+                }
+            }
+        }
         *edit(live, owner) = next;
         if let Some(job) = job {
             live.upload_queue.push(job)
         }
         Ok(())
     })?;
-    Ok(())
+    Ok(delay)
 }
 
 /// Keep the receipt until the next page check has confirmed the uploaded keys.
@@ -556,7 +586,7 @@ pub(crate) fn snapshot(s: &AppSettings, owner: &UploadOwner) -> Option<serde_jso
                 .wechat_attachment_index
                 .and_then(config_runtime::WechatAttachmentIndexRead::issue)
                 .is_some())
-        || audit.is_some_and(|a| a.failed > 0)
+        || audit.is_some_and(|a| a.failed > 0 || a.unconfirmed > 0)
         || source.scan_remaining > 0
         || source.key_recovery_pending
         || source.recovery_hold
@@ -597,7 +627,7 @@ pub(crate) fn snapshot(s: &AppSettings, owner: &UploadOwner) -> Option<serde_jso
         "limited":audit.is_some_and(|a|a.limited),
         "remaining":remaining,
         "checked":audit.map(|a|a.checked),
-        "missing":audit.map(|a|a.missing),
+        "missing":audit.map(|a|a.missing + a.unconfirmed),
         "attachments":if legacy{None}else{Some(pending)},
         "restored":state.map_or(0,|r|r.restored),
         "last_success":state.and_then(|r|r.last_success),

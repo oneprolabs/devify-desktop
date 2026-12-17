@@ -209,6 +209,8 @@ pub(super) fn task_runtime_status(app: AppHandle) -> Result<serde_json::Value, S
     let mut jobs: Vec<_> = s
         .upload_queue
         .iter()
+        // Background reconciliation is not a user task. Retain actionable failures.
+        .filter(|j| j.wechat_repair.is_none() || j.status == "failed")
         .filter(|j| {
             owners.get(&j.account_id).is_some_and(|o| {
                 j.owner
