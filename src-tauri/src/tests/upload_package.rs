@@ -449,11 +449,18 @@ fn whatsapp_prepare_builds_the_shared_archive_envelope() {
                     ZFIRSTNAME VARCHAR, ZISACTIVE INTEGER);
                 CREATE TABLE ZWAPROFILEPUSHNAME (ZJID VARCHAR, ZPUSHNAME VARCHAR);
                 CREATE TABLE ZWAMEDIAITEM (Z_PK INTEGER PRIMARY KEY, ZTITLE VARCHAR, ZVCARDNAME VARCHAR,
-                    ZLATITUDE FLOAT, ZLONGITUDE FLOAT);
+                    ZLATITUDE FLOAT, ZLONGITUDE FLOAT, ZMEDIALOCALPATH VARCHAR);
+                INSERT INTO ZWAMEDIAITEM VALUES (1, NULL, NULL, 0, 0, 'Media/test.png'),
+                    (2, NULL, NULL, 0, 0, 'Media/voice.opus'),
+                    (3, NULL, NULL, 0, 0, 'Media/clip.mp4'),
+                    (4, 'document.txt', NULL, 0, 0, 'Media/document.txt');
                 INSERT INTO ZWACHATSESSION VALUES (1, '120363000000000001@g.us', '项目群', 816590732, NULL, 0);
                 INSERT INTO ZWAMESSAGE VALUES (1, 1, 0, 0, 816590670, '8613800000000@s.whatsapp.net', '你好', NULL, 'STANZA-A', 0);
                 INSERT INTO ZWAMESSAGE VALUES (2, 1, 1, 1, 816590671, '8615652425800@s.whatsapp.net', '看这个', 1, 'STANZA-B', 0);
                 INSERT INTO ZWAMESSAGE VALUES (3, 1, 0, 10, 816590672, '8613800000000@s.whatsapp.net', NULL, NULL, 'STANZA-C', 0);
+                INSERT INTO ZWAMESSAGE VALUES (4, 1, 0, 3, 816590673, '8613800000000@s.whatsapp.net', NULL, 2, 'STANZA-D', 0);
+                INSERT INTO ZWAMESSAGE VALUES (5, 1, 0, 2, 816590674, '8613800000000@s.whatsapp.net', NULL, 3, 'STANZA-E', 0);
+                INSERT INTO ZWAMESSAGE VALUES (6, 1, 0, 8, 816590675, '8613800000000@s.whatsapp.net', NULL, 4, 'STANZA-F', 0);
                 INSERT INTO ZWAGROUPMEMBER VALUES (1, '8613800000000@s.whatsapp.net', '', '', 1);
                 "#,
             )
@@ -463,7 +470,7 @@ fn whatsapp_prepare_builds_the_shared_archive_envelope() {
     let app_data = root.path().join("app-data");
     std::fs::create_dir_all(&app_data).unwrap();
     let account = "8615652425800@s.whatsapp.net";
-    let prepared = prepare_whatsapp_upload(
+    let prepare = |mode| prepare_whatsapp_upload(
         &app_data,
         account,
         "space-1",
@@ -472,25 +479,67 @@ fn whatsapp_prepare_builds_the_shared_archive_envelope() {
         None,
         None,
         &BTreeMap::new(),
-    );
+        mode,
+    ).unwrap();
+    let prepared = prepare("text");
+    let missing = prepare("all");
+    let media = root.path().join("Message/Media");
+    std::fs::create_dir_all(&media).unwrap();
+    let png = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jxXcAAAAASUVORK5CYII=",
+    ).unwrap();
+    std::fs::write(media.join("test.png"), &png).unwrap();
+    if let Some(dir) = std::env::var_os("AIMYCHATS_E2E_MEDIA_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        for name in ["voice.opus", "clip.mp4"] {
+            std::fs::copy(dir.join(name), media.join(name)).unwrap();
+        }
+    } else {
+        std::fs::write(media.join("voice.opus"), b"synthetic audio").unwrap();
+        std::fs::write(media.join("clip.mp4"), b"synthetic video").unwrap();
+    }
+    std::fs::write(media.join("document.txt"), b"synthetic document").unwrap();
+    assert_eq!(prepare("images").media_files.len(), 1);
+    let repaired = prepare("all");
+    assert_eq!(repaired.media_files.len(), 4);
+    crate::runtime_tests::export_archive("whatsapp-media-missing", "whatsapp", account, &missing);
+    crate::runtime_tests::export_archive("whatsapp-media-complete", "whatsapp", account, &repaired);
     std::env::remove_var("WECHATIFY_WHATSAPP_DB");
-    let prepared = prepared.unwrap();
+    assert_eq!(missing.parts[2]["binding_state"], "missing");
+    assert_eq!(missing.parts[2]["part_key"], "image-2");
+    assert_eq!(repaired.parts[2]["message_key"], missing.parts[2]["message_key"]);
+    assert_eq!(repaired.parts[2]["part_key"], missing.parts[2]["part_key"]);
+    assert_ne!(repaired.preview.fingerprint, missing.preview.fingerprint);
+    let member = repaired.parts[2]["upload_item_path"].as_str().unwrap();
+    let zip = build_upload_archive(
+        &serde_json::json!({}),
+        [("conversations.jsonl", &repaired.conversations),
+         ("messages.jsonl", &repaired.messages),
+         ("parts.jsonl", &repaired.parts),
+         ("avatars.jsonl", &repaired.avatars)],
+        repaired.media_files.iter(),
+    ).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut zip.by_name(member).unwrap(), &mut bytes).unwrap();
+    assert_eq!(bytes, png);
     assert_eq!(prepared.conversations.len(), 1);
     assert_eq!(prepared.conversations[0]["kind"], "group");
     assert_eq!(prepared.conversations[0]["self_sender_key"], account);
     // The empty type-10 row is not uploadable; the image keeps its label as text.
-    assert_eq!(prepared.messages.len(), 2);
+    assert_eq!(prepared.messages.len(), 5);
     assert_eq!(prepared.messages[0]["message_key"], "srv:STANZA-A");
     assert_eq!(prepared.messages[0]["direction"], "incoming");
     assert_eq!(prepared.messages[1]["direction"], "outgoing");
     assert_eq!(prepared.messages[1]["message_key"], "srv:STANZA-B");
     assert_eq!(prepared.parts[1]["text"], "[图片]");
-    assert_eq!(prepared.preview.message_count, 2);
+    assert_eq!(prepared.preview.message_count, 5);
     assert_eq!(prepared.preview.fingerprint.len(), 64);
     let covered = prepared.covered.get("120363000000000001@g.us").unwrap();
-    assert_eq!(covered.local_id, 2);
+    assert_eq!(covered.local_id, 6);
     assert_eq!(covered.boundary_count, Some(1));
-    assert_eq!(prepared.latest_position, Some((1794897871, 2)));
+    assert_eq!(prepared.latest_position, Some((1794897875, 6)));
 }
 
 #[test]
@@ -533,6 +582,7 @@ fn whatsapp_upload_filters_by_message_selection() {
         None,
         None,
         &selection,
+        "text",
     );
     std::env::remove_var("WECHATIFY_WHATSAPP_DB");
     let prepared = prepared.unwrap();

@@ -1,4 +1,4 @@
-//! Local image/document attachments for the desktop reader, not the backup or Agent API.
+//! Scoped local WhatsApp attachments for the desktop reader and backup.
 use super::{clean, columns, core_data_time, data_dir, open};
 use base64::Engine;
 use rusqlite::{params_from_iter, Connection, ToSql};
@@ -65,6 +65,7 @@ pub(crate) struct Description {
 enum Kind {
     Image,
     Video,
+    Audio,
     File,
 }
 
@@ -106,7 +107,7 @@ pub(super) fn lookup(
         "SELECT m.Z_PK, m.ZMESSAGEDATE, m.ZMESSAGETYPE, {}, {}, {}, {}
          FROM ZWAMESSAGE m {}
          WHERE m.ZCHATSESSION = (SELECT Z_PK FROM ZWACHATSESSION WHERE ZCONTACTJID = ? LIMIT 1)
-           AND m.ZMESSAGETYPE IN (1,2,8) AND m.Z_PK IN ({placeholders})",
+           AND m.ZMESSAGETYPE IN (1,2,3,8) AND m.Z_PK IN ({placeholders})",
         col("ZMEDIALOCALPATH"),
         col("ZTHUMBNAILLOCALPATH"),
         col("ZTITLE"),
@@ -124,6 +125,7 @@ pub(super) fn lookup(
             let kind = match row.get::<_, i64>(2)? {
                 1 => Kind::Image,
                 2 => Kind::Video,
+                3 => Kind::Audio,
                 _ => Kind::File,
             };
             Ok((
@@ -133,7 +135,7 @@ pub(super) fn lookup(
                     kind,
                     supported: joined
                         && (has("ZMEDIALOCALPATH")
-                            || (kind != Kind::File && has("ZTHUMBNAILLOCALPATH"))),
+                            || (matches!(kind, Kind::Image | Kind::Video) && has("ZTHUMBNAILLOCALPATH"))),
                     original: row
                         .get::<_, Option<String>>(3)
                         .ok()
@@ -291,7 +293,7 @@ impl Attachment {
                 has_thumbnail = self.kind == Kind::Video && self.thumbnail(container).is_ok();
                 (Status::Available, Some(file.metadata.len()))
             }
-            Err(Status::Unavailable) if self.kind != Kind::File => {
+            Err(Status::Unavailable) if matches!(self.kind, Kind::Image | Kind::Video) => {
                 let status = match self.thumbnail(container) {
                     Ok(_) => {
                         has_thumbnail = true;
@@ -321,11 +323,64 @@ impl Attachment {
 
     fn can_open(&self, ext: &str) -> bool {
         match self.kind {
-            Kind::Image => false,
+            Kind::Image | Kind::Audio => false,
             Kind::Video => matches!(ext, "mp4" | "mov" | "m4v" | "3gp" | "webm"),
             Kind::File => document_can_open(ext),
         }
     }
+}
+
+/// The archive never includes the original local path.
+pub(crate) struct ArchivePart {
+    pub kind: &'static str,
+    pub binding_state: &'static str,
+    pub file: Option<(String, Vec<u8>)>,
+}
+
+pub(super) fn archive_kind(message_type: i64, mode: &str) -> Option<&'static str> {
+    match (message_type, mode) {
+        (1, "images" | "all") => Some("image"),
+        (2, "all") => Some("video"),
+        (3, "all") => Some("audio"),
+        (8, "all") => Some("file"),
+        _ => None,
+    }
+}
+
+pub(super) fn archive_part(
+    attachment: Option<&Attachment>,
+    container: Option<&Path>,
+    kind: &'static str,
+) -> ArchivePart {
+    let mut part = ArchivePart { kind, binding_state: "missing", file: None };
+    let Some((attachment, container)) = attachment.zip(container) else { return part; };
+    let file = match attachment.original(container) {
+        Ok(file) => file,
+        Err(Status::Unsupported) => {
+            part.binding_state = "omitted";
+            return part;
+        }
+        Err(_) => return part,
+    };
+    let limit = crate::settings::ATTACHMENT_LIMIT_BYTES;
+    if file.metadata.len() > limit {
+        part.binding_state = "omitted";
+        return part;
+    }
+    let extension = file.path.to_str().and_then(file_extension)
+        .unwrap_or_else(|| "bin".into());
+    let mut bytes = Vec::new();
+    if file.file.take(limit + 1).read_to_end(&mut bytes).is_err() || bytes.is_empty() {
+        return part;
+    }
+    if bytes.len() as u64 > limit {
+        part.binding_state = "omitted";
+        return part;
+    }
+    let digest = hex::encode(Sha256::digest(&bytes));
+    part.file = Some((format!("media/whatsapp/{digest}.{extension}"), bytes));
+    part.binding_state = "bound";
+    part
 }
 
 fn safe_name(name: &str) -> Option<String> {

@@ -531,6 +531,7 @@ fn whatsapp_automatic_batches_cover_every_message_without_advancing_before_compl
                 None,
                 None,
                 &scope.message_selection,
+                "text",
             )
             .unwrap();
             export_archive("whatsapp", "whatsapp", &owner.account_id, &prepared);
@@ -588,7 +589,7 @@ fn whatsapp_automatic_batches_cover_every_message_without_advancing_before_compl
     assert!(fixture.plan(&value).is_none());
 }
 
-fn export_archive(file: &str, platform: &str, account: &str, prepared: &PreparedUpload) {
+pub(super) fn export_archive(file: &str, platform: &str, account: &str, prepared: &PreparedUpload) {
     let Some(dir) = std::env::var_os("AIMYCHATS_E2E_ARTIFACT_DIR") else {
         return;
     };

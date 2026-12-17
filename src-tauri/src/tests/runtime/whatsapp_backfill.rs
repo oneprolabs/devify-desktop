@@ -33,6 +33,7 @@ fn date_limited_whatsapp_backfill_reads_behind_empty_pages_and_preserves_progres
             since,
             until,
             selection,
+            "text",
         )
     };
     let prepared = preview(Some(november(13)), Some(november(23)), &BTreeMap::new()).unwrap();
