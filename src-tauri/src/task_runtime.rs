@@ -4,6 +4,7 @@ use diagnostics::wechat_backup::{Check, Retry, Skip, Skips, Stage, StateWrite, T
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+mod linked_upload;
 mod wechat_recovery;
 pub(crate) mod wechat_repair;
 pub(crate) mod whatsapp_history_repair;
@@ -534,6 +535,11 @@ fn source_skip(
         .iter()
         .filter(|j| j.owner.as_ref() == Some(owner))
         .collect();
+    // A scope change has to reach the cancellation path even if the
+    // previously authorized upload was locally marked as processing.
+    if jobs.iter().any(|j| linked_upload::needs_scope_reconciliation(s, owner, j)) {
+        return None;
+    }
     if jobs.iter().any(|j| {
         j.batch_id.is_some()
             && (j.status == "processing" && !j.message.starts_with("上传中断")
@@ -754,10 +760,6 @@ async fn run_source_tick(
         .get(account)
         .cloned()
         .unwrap_or_default();
-    if names.is_empty() {
-        check.skipped = Some(Skip::SourceNotReady);
-        return Ok(());
-    }
     value = settings::update(&data, |s| {
         s.sync.activate_owner(&owner);
         Ok(())
@@ -776,20 +778,43 @@ async fn run_source_tick(
     if !pending.is_empty() {
         check.stage = Some(Stage::PreviousBatch);
     }
-    let deadline = tokio::time::Instant::now() + RECONCILE_TOTAL_BUDGET;
     for job in pending {
-        if upload_archive::exists(&data, job.package_digest.as_deref())
+        let scope_removed = linked_upload::cancel_removed_scope(&data, &owner, &token, &job).await?;
+        let mut submitted = false;
+        if !scope_removed
+            && (upload_archive::exists(&data, job.package_digest.as_deref())
+                || (job.create_started == Some(true)
+                    && job.package_digest.is_some()
+                    && job.create_key.is_some()
+                    && job.status != "failed"))
             && job.status != "completed"
             && (job.status != "processing" || job.message.starts_with("上传中断"))
         {
-            run_automatic_job(app, &owner, &token, &job).await?;
+            submitted = matches!(
+                run_automatic_job(app, &owner, &token, &job).await?,
+                UploadOutcome::Submitted
+            );
         }
         let fresh = settings::load(&data)?
             .upload_queue
             .into_iter()
             .find(|j| j.id == job.id)
             .ok_or("找不到任务。")?;
-        reconcile_owned_job_until(&data, &owner, &token, &fresh, deadline).await?;
+        if upload_job_needs_reconciliation(&fresh) {
+            // Upload and status polling are separate operations. Allocate the
+            // status budget after a slow transfer, not before it.
+            let deadline = tokio::time::Instant::now() + RECONCILE_TOTAL_BUDGET;
+            let result = reconcile_owned_job_until(&data, &owner, &token, &fresh, deadline).await;
+            if !submitted {
+                result?;
+            }
+            // A confirmed submission remains processing on an inconclusive read.
+            // The independent status monitor keeps checking without resubmitting.
+        }
+    }
+    if names.is_empty() {
+        check.skipped = Some(Skip::SourceNotReady);
+        return Ok(());
     }
     if value.upload_queue.iter().any(|j| {
         j.owner.as_ref() == Some(&owner)
@@ -1291,7 +1316,6 @@ async fn resume_archive(
     let scope = job.scope.as_ref().ok_or("缺少原任务范围。")?;
     let digest = job.package_digest.as_deref().ok_or("缺少原归档摘要。")?;
     let key = job.create_key.as_deref().ok_or("缺少原请求标识。")?;
-    let body = upload_archive::load(&data, digest)?;
     let value = settings::load(&data)?;
     let epoch = upload_epoch();
     if value.runtime.paused {
@@ -1308,6 +1332,7 @@ async fn resume_archive(
         )
         .await?
     } else {
+        let body = upload_archive::load(&data, digest)?;
         let mut payload = upload_create_body(
             &owner.account_id,
             key,
@@ -1345,11 +1370,11 @@ async fn resume_archive(
         .filter(|v| *v > 0)
         .ok_or("恢复响应缺少批次标识。")?;
     validate_remote_owner(owner, id, &batch, Some(key))?;
-    if batch
-        .get("archive_sha256")
-        .and_then(serde_json::Value::as_str)
-        .filter(|v| !v.is_empty())
-        .is_some_and(|remote| remote != digest)
+    let received = batch.get("archive_received_at").is_some_and(|value| !value.is_null());
+    let remote_digest = batch.get("archive_sha256").and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty());
+    if remote_digest.is_some_and(|remote| remote != digest)
+        || (received && remote_digest != Some(digest))
     {
         return Err("云端归档摘要不同，请保留任务。".into());
     }
@@ -1377,10 +1402,8 @@ async fn resume_archive(
             return Err(UPLOAD_ABORTED_MESSAGE.into());
         }
         validate_live_owned_job(&data, &job.id, owner, token, scope)?;
-        if batch
-            .get("archive_received_at")
-            .is_none_or(serde_json::Value::is_null)
-        {
+        if !received {
+            let body = upload_archive::load(&data, digest)?;
             let form = reqwest::multipart::Form::new().part(
                 "archive",
                 reqwest::multipart::Part::bytes(body)
@@ -1451,7 +1474,8 @@ async fn run_automatic_job(
         return Ok(UploadOutcome::Skipped);
     }
     let result = if job.create_started == Some(true)
-        && upload_archive::exists(&data, job.package_digest.as_deref())
+        && (upload_archive::exists(&data, job.package_digest.as_deref())
+            || (job.batch_id.is_some() && job.package_digest.is_some() && job.create_key.is_some()))
     {
         resume_archive(app, job, owner, token).await
     } else {
