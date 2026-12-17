@@ -52,9 +52,8 @@ pub struct ResolvedKeys {
 
 pub fn derive(code: u64, wxid: &str) -> ResolvedKeys {
     let digest = md5_hex(&format!("{code}{wxid}"));
-    let ascii = digest[..16].as_bytes().to_vec();
     let mut aes = [0u8; BLOCK];
-    aes.copy_from_slice(&ascii[..BLOCK]);
+    aes.copy_from_slice(&digest.as_bytes()[..BLOCK]);
     ResolvedKeys {
         keys: ImageKeys {
             code,
@@ -256,7 +255,7 @@ pub fn decode(data: &[u8], keys: &ResolvedKeys) -> Result<DecodedImage, String> 
             let mut raw = [0u8; BLOCK];
             raw.copy_from_slice(&fixed);
             let mut ascii = [0u8; BLOCK];
-            ascii.copy_from_slice(hex::encode(fixed)[..16].as_bytes());
+            ascii.copy_from_slice(&hex::encode(fixed).as_bytes()[..BLOCK]);
             let mut first = aes_decrypt(&raw, &body[..aligned]);
             unpad(&mut first);
             if image_kind(&first).is_some() {

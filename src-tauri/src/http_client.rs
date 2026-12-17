@@ -1221,7 +1221,7 @@ mod tests {
                 .collect();
             assert_eq!(successes.len(), 16);
             let mut previous = 0;
-            for (phase, lines) in successes.chunks_exact(4).enumerate() {
+            for (phase, lines) in successes.as_chunks::<4>().0.iter().enumerate() {
                 let proxy = if phase == 1 || phase == 2 {
                     "http"
                 } else {

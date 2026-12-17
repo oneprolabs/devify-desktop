@@ -119,8 +119,10 @@ fn canceled_batch_is_confirmed_by_readback_without_advancing_sync() {
             }
         });
         let data = tempfile::tempdir().unwrap();
-        let mut value = settings::AppSettings::default();
-        value.active_account_id = owner.account_id.clone();
+        let mut value = settings::AppSettings {
+            active_account_id: owner.account_id.clone(),
+            ..Default::default()
+        };
         value.devify.base_url = owner.base_url.clone();
         value.devify.active_space_id = Some(owner.space_id.clone());
         value.devify.device_id = owner.device_id.clone();

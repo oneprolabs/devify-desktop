@@ -343,6 +343,12 @@ fn resume_step(source: &config_runtime::Source) -> &str {
     })
 }
 
+pub(super) fn emit_task_runtime(app: &AppHandle) {
+    if let Ok(value) = task_runtime_status(app.clone()) {
+        let _ = app.emit("task-runtime", value);
+    }
+}
+
 #[cfg(test)]
 mod source_snapshot_tests {
     use super::*;
@@ -437,10 +443,5 @@ mod source_snapshot_tests {
         assert_eq!(source_snapshots(&s, &owners)[0]["setup_complete"], true);
         let other = settings::UploadOwner { user_id: 2, ..owner };
         assert!(source_snapshots(&s, &HashMap::from([(account, other)])).is_empty());
-    }
-}
-pub(super) fn emit_task_runtime(app: &AppHandle) {
-    if let Ok(value) = task_runtime_status(app.clone()) {
-        let _ = app.emit("task-runtime", value);
     }
 }

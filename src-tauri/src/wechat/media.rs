@@ -99,7 +99,7 @@ pub fn resolve_image_keys(account_dir: &Path, hash: &str) -> Option<image_key::R
             if !name.ends_with("_t.dat") {
                 continue;
             }
-            let Ok(bytes) = fs::read(&entry.path()) else { continue };
+            let Ok(bytes) = fs::read(entry.path()) else { continue };
             if let Some(keys) = image_key::resolve(account_dir, &bytes) {
                 return Some(keys);
             }

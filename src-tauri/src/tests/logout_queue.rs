@@ -45,8 +45,10 @@ fn signing_out_waits_for_an_upload_that_releases_the_lease() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
     let base = "https://example.test";
-    let mut value = settings::AppSettings::default();
-    value.active_account_id = "wechat-a".into();
+    let mut value = settings::AppSettings {
+        active_account_id: "wechat-a".into(),
+        ..Default::default()
+    };
     value.devify.base_url = base.into();
     value.devify.active_space_id = Some("7".into());
     value.upload_queue = vec![settings::UploadJob {

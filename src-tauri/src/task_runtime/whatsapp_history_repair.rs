@@ -186,7 +186,7 @@ async fn scan_page(
     let copy = data.to_path_buf();
     let username = name.to_owned();
     let bounds = chat.clone();
-    let (messages, after) = tauri::async_runtime::spawn_blocking(move || {
+    let page = tauri::async_runtime::spawn_blocking(move || {
         whatsapp::history_repair_page(
             &copy,
             &username,
@@ -199,6 +199,10 @@ async fn scan_page(
     })
     .await
     .map_err(|error| error.to_string())??;
+    let whatsapp::HistoryRepairPage {
+        messages,
+        next: after,
+    } = page;
     if messages.is_empty() {
         return Ok((after, None));
     }

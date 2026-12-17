@@ -745,7 +745,7 @@ fn upload_list_pagination(page: Option<u32>, page_size: Option<u32>) -> Result<(
 }
 
 fn upload_list_base_url(settings: &settings::AppSettings, space_id: &str) -> Result<String, String> {
-    validate_devify_space(settings, &space_id)?;
+    validate_devify_space(settings, space_id)?;
     let base_url = settings.devify.resolved_base_url()?;
     let parsed = Url::parse(&base_url).map_err(|_| "服务端地址无效。")?;
     if !matches!(parsed.scheme(), "http" | "https")
@@ -1454,7 +1454,7 @@ fn plan_sync_batch(messages: &[settings::MessageRef], cursor: Option<settings::S
 
 #[cfg(test)]
 fn sync_message_selection(messages: &[settings::MessageRef], cursor: Option<settings::SyncCursor>, pending: &[settings::VoiceRef]) -> Vec<settings::MessageRef> {
-    messages.iter().filter(|m| cursor.map_or(true, |c| m.time >= c.time) || pending.iter().any(|v| v.local_id == m.local_id && v.time == m.time && (v.source_shard.is_empty() || v.source_shard == m.source_shard))).cloned().collect()
+    messages.iter().filter(|m| cursor.is_none_or(|c| m.time >= c.time) || pending.iter().any(|v| v.local_id == m.local_id && v.time == m.time && (v.source_shard.is_empty() || v.source_shard == m.source_shard))).cloned().collect()
 }
 
 fn filter_upload_messages(
@@ -1550,7 +1550,7 @@ fn image_resource_hash(cache: &Path, item: &media::MediaItem) -> Option<String> 
     if rows.next().ok()?.is_some() { return None; }
     let matches: Vec<_> = bytes.split(|b| !b.is_ascii_hexdigit()).filter(|s| s.len() == 32).collect();
     if matches.len() != 1 { return None; }
-    Some(String::from_utf8(matches[0].to_ascii_lowercase()).ok()?)
+    String::from_utf8(matches[0].to_ascii_lowercase()).ok()
 }
 
 #[cfg(test)]
@@ -1558,27 +1558,22 @@ fn prepare_upload(
     cache: &Path,
     account_id: &str,
     space_id: &str,
-    base_url: &str,
-    usernames: &[String],
-    since: Option<i64>,
-    until: Option<i64>,
-    message_selection: &BTreeMap<String, Vec<settings::MessageRef>>,
+    scope: &settings::UploadScope,
 ) -> Result<PreparedUpload, String> {
-    let defaults = settings::VoiceUploadSettings::default();
-    prepare_upload_with_voice(
-        cache,
-        cache,
+    prepare_upload_scoped(
         cache,
         account_id,
         space_id,
-        base_url,
-        usernames,
-        since,
-        until,
-        message_selection,
-        &defaults,
-        "images",
-        &LegacyUploadKeys::new(),
+        scope,
+        WechatUploadInputs {
+            cache,
+            media_root: cache,
+            private_data: cache,
+            voice_settings: &settings::VoiceUploadSettings::default(),
+            attachments: "images",
+            legacy_keys: &LegacyUploadKeys::new(),
+            attachment_index: None,
+        },
     )
 }
 
@@ -1626,58 +1621,36 @@ fn attachment_extension(name: Option<&str>) -> String {
     extension.to_lowercase()
 }
 
-#[cfg(test)]
-fn prepare_upload_with_voice(
-    app_data: &Path,
-    cache: &Path,
-    media_root: &Path,
-    account_id: &str,
-    space_id: &str,
-    base_url: &str,
-    usernames: &[String],
-    since: Option<i64>,
-    until: Option<i64>,
-    message_selection: &BTreeMap<String, Vec<settings::MessageRef>>,
-    voice_settings: &settings::VoiceUploadSettings,
-    attachments: &str,
-    legacy_keys: &LegacyUploadKeys,
-) -> Result<PreparedUpload, String> {
-    prepare_upload_scoped(
-        app_data,
-        cache,
-        media_root,
-        account_id,
-        space_id,
-        base_url,
-        usernames,
-        since,
-        until,
-        message_selection,
-        voice_settings,
-        attachments,
-        legacy_keys,
-        app_data,
-        None,
-    )
+struct WechatUploadInputs<'a> {
+    cache: &'a Path,
+    media_root: &'a Path,
+    private_data: &'a Path,
+    voice_settings: &'a settings::VoiceUploadSettings,
+    attachments: &'a str,
+    legacy_keys: &'a LegacyUploadKeys,
+    attachment_index: Option<config_runtime::WechatAttachmentIndexRead>,
 }
 
 fn prepare_upload_scoped(
     app_data: &Path,
-    cache: &Path,
-    media_root: &Path,
     account_id: &str,
     space_id: &str,
-    base_url: &str,
-    usernames: &[String],
-    since: Option<i64>,
-    until: Option<i64>,
-    message_selection: &BTreeMap<String, Vec<settings::MessageRef>>,
-    voice_settings: &settings::VoiceUploadSettings,
-    attachments: &str,
-    legacy_keys: &LegacyUploadKeys,
-    private_data: &Path,
-    attachment_index: Option<config_runtime::WechatAttachmentIndexRead>,
+    scope: &settings::UploadScope,
+    inputs: WechatUploadInputs<'_>,
 ) -> Result<PreparedUpload, String> {
+    let settings::UploadScope {
+        usernames, base_url, message_selection, ..
+    } = scope;
+    let (since, until) = (scope.since, scope.until);
+    let WechatUploadInputs {
+        cache,
+        media_root,
+        private_data,
+        voice_settings,
+        attachments,
+        legacy_keys,
+        attachment_index,
+    } = inputs;
     if usernames.is_empty() {
         return Err("请至少选择一个会话。".into());
     }
@@ -2135,20 +2108,16 @@ fn prepare_upload_scoped(
 }
 
 
-/// WhatsApp counterpart of [`prepare_upload_with_voice`]'s data-collection half.
-///
-/// Uses the same archive, mode, and byte limits as WeChat.
+/// Prepare a WhatsApp package with the shared JSONL layout and attachment limits.
 fn prepare_whatsapp_upload(
     app_data: &Path,
     account_id: &str,
     space_id: &str,
-    base_url: &str,
-    usernames: &[String],
-    since: Option<i64>,
-    until: Option<i64>,
-    message_selection: &BTreeMap<String, Vec<settings::MessageRef>>,
+    scope: &settings::UploadScope,
     attachment_mode: &str,
 ) -> Result<PreparedUpload, String> {
+    let settings::UploadScope { usernames, base_url, message_selection, .. } = scope;
+    let (since, until) = (scope.since, scope.until);
     let unique: HashSet<&String> = usernames.iter().collect();
     if unique.len() != usernames.len() {
         return Err("会话列表包含重复项。".into());
@@ -2320,25 +2289,20 @@ async fn devify_upload_preview(
     if desktop_credentials::load(&data, &owner.base_url)?.access != token {
         return Err("登录状态已改变，请重新确认采集任务。".into());
     }
-    let base_url = owner.base_url.clone();
-    let selection = message_selection.unwrap_or_default();
+    let scope = settings::UploadScope {
+        usernames,
+        since,
+        until,
+        base_url: owner.base_url.clone(),
+        message_selection: message_selection.unwrap_or_default(),
+    };
     let data_for_prepare = data.clone();
     let whatsapp_source = whatsapp::is_account(&account_id);
-    let whatsapp_mode = latest.backup.attachments.clone();
+    let attachments = latest.backup.attachments.clone();
     let preview = if whatsapp_source {
         tauri::async_runtime::spawn_blocking(move || {
-            prepare_whatsapp_upload(
-                &data_for_prepare,
-                &account_id,
-                &space_id,
-                &base_url,
-                &usernames,
-                since,
-                until,
-                &selection,
-                &whatsapp_mode,
-            )
-            .map(|prepared| prepared.preview)
+            prepare_whatsapp_upload(&data_for_prepare, &account_id, &space_id, &scope, &attachments)
+                .map(|prepared| prepared.preview)
         })
         .await
         .map_err(|e| format!("读取上传预览失败：{e}"))??
@@ -2346,27 +2310,24 @@ async fn devify_upload_preview(
         let cache = decrypt::cache_dir(&data, &account_id);
         let media_root = account_root(&account_id).unwrap_or_else(|_| cache.clone());
         let voice_settings = latest.voice.clone();
-        let attachments = latest.backup.attachments.clone();
         let attachment_index = config_runtime::wechat_attachment_index(&latest, &owner);
         let private_data=local_scope::root(&data);
-        let legacy_keys = load_legacy_upload_keys(&app, &space_id, &account_id, &usernames, Some((&owner.base_url, &token)), upload_epoch_at_start).await?;
+        let legacy_keys = load_legacy_upload_keys(&app, &space_id, &account_id, &scope.usernames, Some((&owner.base_url, &token)), upload_epoch_at_start).await?;
         tauri::async_runtime::spawn_blocking(move || {
             prepare_upload_scoped(
                 &data_for_prepare,
-                &cache,
-                &media_root,
                 &account_id,
                 &space_id,
-                &base_url,
-                &usernames,
-                since,
-                until,
-                &selection,
-                &voice_settings,
-                &attachments,
-                &legacy_keys,
-                &private_data,
-                attachment_index,
+                &scope,
+                WechatUploadInputs {
+                    cache: &cache,
+                    media_root: &media_root,
+                    private_data: &private_data,
+                    voice_settings: &voice_settings,
+                    attachments: &attachments,
+                    legacy_keys: &legacy_keys,
+                    attachment_index,
+                },
             )
             .map(|prepared| prepared.preview)
         })
@@ -2486,7 +2447,19 @@ async fn submit_manual_batch(app: &AppHandle, job_id: &str) -> Result<DevifyUplo
         item.updated_at = chrono::Utc::now().to_rfc3339();
         Ok(())
     })?;
-    let result = devify_upload_wechat(app.clone(), job_id.to_string(), job.space_id.clone(), job.account_id.clone(), scope.usernames.clone(), scope.since, scope.until, Some(scope.base_url.clone()), Some(preview.fingerprint), scope.message_selection.clone(), UploadTrigger::Manual, None).await;
+    let result = devify_upload_wechat(
+        app.clone(),
+        UploadSubmission {
+            job_id: job_id.to_string(),
+            space_id: job.space_id.clone(),
+            account_id: job.account_id.clone(),
+            scope,
+            expected_fingerprint: Some(preview.fingerprint),
+        },
+        UploadTrigger::Manual,
+        None,
+    )
+    .await;
     settings::update(&data, |current| {
         let item = current.upload_queue.iter_mut().find(|item| item.id == job_id).ok_or("找不到上传任务。")?;
         apply_manual_upload_outcome(
@@ -2497,6 +2470,7 @@ async fn submit_manual_batch(app: &AppHandle, job_id: &str) -> Result<DevifyUplo
     result.map(|mut result| { result.job_id = job_id.into(); result })
 }
 
+#[allow(clippy::too_many_arguments, reason = "Keep the existing top-level Tauri IPC arguments.")]
 #[tauri::command]
 async fn devify_upload_selected(
     app: AppHandle,
@@ -2635,7 +2609,7 @@ async fn devify_upload_selected(
         message: "正在生成并上传聊天包".into(),
         created_at: now.clone(),
         updated_at: now,
-        scope: Some(scope),
+        scope: Some(scope.clone()),
         covered: BTreeMap::new(),
         initial_baselines,
         initial_chunks: BTreeMap::new(),
@@ -2662,19 +2636,15 @@ async fn devify_upload_selected(
         current.upload_queue.push(job.clone());
         Ok(())
     })?;
-    let upload_account_id = account_id.clone();
-    let upload_usernames = usernames.clone();
     let result = devify_upload_wechat(
         app.clone(),
-        job_id.clone(),
-        space_id,
-        upload_account_id,
-        upload_usernames,
-        since,
-        until,
-        Some(settings.devify.base_url.clone()),
-        Some(fingerprint),
-        message_selection,
+        UploadSubmission {
+            job_id: job_id.clone(),
+            space_id,
+            account_id,
+            scope,
+            expected_fingerprint: Some(fingerprint),
+        },
         UploadTrigger::Manual,
         None,
     )
@@ -2718,19 +2688,15 @@ async fn devify_upload_retry_preview(
     let data_for_prepare = data.clone();
     let scope_for_prepare = scope.clone();
     let space_id = job.space_id.clone();
-    let whatsapp_mode = latest.backup.attachments.clone();
+    let attachments = latest.backup.attachments.clone();
     let preview = if whatsapp::is_account(&account_id) {
         tauri::async_runtime::spawn_blocking(move || {
             prepare_whatsapp_upload(
                 &data_for_prepare,
                 &account_id,
                 &space_id,
-                &scope_for_prepare.base_url,
-                &scope_for_prepare.usernames,
-                scope_for_prepare.since,
-                scope_for_prepare.until,
-                &scope_for_prepare.message_selection,
-                &whatsapp_mode,
+                &scope_for_prepare,
+                &attachments,
             )
             .map(|prepared| prepared.preview)
         })
@@ -2739,7 +2705,6 @@ async fn devify_upload_retry_preview(
     } else {
         let cache = decrypt::cache_dir(&data, &job.account_id);
         let voice_settings = latest.voice.clone();
-        let attachments = latest.backup.attachments.clone();
         let attachment_index = config_runtime::wechat_attachment_index(&latest, &owner);
         let media_root = account_root(&account_id).unwrap_or_else(|_| cache.clone());
         let private_data=local_scope::root(&data);
@@ -2747,20 +2712,18 @@ async fn devify_upload_retry_preview(
         tauri::async_runtime::spawn_blocking(move || {
             prepare_upload_scoped(
                 &data_for_prepare,
-                &cache,
-                &media_root,
                 &account_id,
                 &space_id,
-                &scope_for_prepare.base_url,
-                &scope_for_prepare.usernames,
-                scope_for_prepare.since,
-                scope_for_prepare.until,
-                &scope_for_prepare.message_selection,
-                &voice_settings,
-                &attachments,
-                &legacy_keys,
-                &private_data,
-                attachment_index,
+                &scope_for_prepare,
+                WechatUploadInputs {
+                    cache: &cache,
+                    media_root: &media_root,
+                    private_data: &private_data,
+                    voice_settings: &voice_settings,
+                    attachments: &attachments,
+                    legacy_keys: &legacy_keys,
+                    attachment_index,
+                },
             )
             .map(|prepared| prepared.preview)
         })
@@ -2797,23 +2760,54 @@ fn cloud_retry_device_id(configured: &str, token: &str) -> Result<String, String
 }
 
 async fn verified_upload_identity(data: &Path, account_id: &str, space_id: &str) -> Result<(settings::UploadOwner, String), String> {
+    struct VerifiedPrincipal {
+        data: PathBuf,
+        base_url: String,
+        token: String,
+        user_id: i64,
+        device_id: String,
+        verified_at: Instant,
+    }
+
     // Cache only verified principal/device registration, keyed by token and local store.
     // The shared gate coalesces simultaneous startup and task requests.
     static VERIFY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    static CACHE: std::sync::Mutex<Option<(PathBuf,String,String,i64,String,std::time::Instant)>> = std::sync::Mutex::new(None);
+    static CACHE: std::sync::Mutex<Option<VerifiedPrincipal>> = std::sync::Mutex::new(None);
     let _single=VERIFY.lock().await;
     let value=settings::load(data)?;
     let base_url=upload_list_base_url(&value,space_id)?;
     let token=devify_access_token_async(data,&base_url).await?;
     let device_id=cloud_retry_device_id(&value.devify.device_id,&token)?;
-    let cached=CACHE.lock().ok().and_then(|c|if cfg!(test) {None} else {c.clone()}).filter(|(path,base,access,_,device,at)|
-        path==data && settings::same_service_url(base,&base_url) && access==&token && device==&device_id && at.elapsed()<Duration::from_secs(120));
-    let user_id=if let Some((_,_,_,id,_,_))=cached {id} else {
+    let cached_user_id = if cfg!(test) {
+        None
+    } else {
+        CACHE.lock().ok().and_then(|cache| {
+            let entry = cache.as_ref()?;
+            (entry.data == data
+                && settings::same_service_url(&entry.base_url, &base_url)
+                && entry.token == token
+                && entry.device_id == device_id
+                && entry.verified_at.elapsed() < Duration::from_secs(120))
+                .then_some(entry.user_id)
+        })
+    };
+    let user_id = if let Some(user_id) = cached_user_id {
+        user_id
+    } else {
         let (user,devices)=tokio::try_join!(fixed_identity_get(data,&base_url,&token,"/api/v1/auth/user"),fixed_identity_get(data,&base_url,&token,"/api/v1/auth/desktop/devices"))?;
         let user_id=user.get("id").and_then(serde_json::Value::as_i64).filter(|id|*id>0).ok_or("无法确认云端用户。")?;
         let items=devices.as_array().or_else(||devices.get("list").and_then(serde_json::Value::as_array)).ok_or("无法确认当前设备登记。")?;
         if items.iter().filter(|d|d.get("device_id").and_then(serde_json::Value::as_str)==Some(&device_id) && d.get("status").and_then(serde_json::Value::as_str)==Some("active")).count()!=1 {return Err("当前设备已停用，请重新登录。".into());}
-        if let Ok(mut cache)=CACHE.lock() {*cache=Some((data.to_path_buf(),base_url.clone(),token.clone(),user_id,device_id.clone(),std::time::Instant::now()));}
+        if let Ok(mut cache) = CACHE.lock() {
+            *cache = Some(VerifiedPrincipal {
+                data: data.to_path_buf(),
+                base_url: base_url.clone(),
+                token: token.clone(),
+                user_id,
+                device_id: device_id.clone(),
+                verified_at: Instant::now(),
+            });
+        }
         user_id
     };
     let owner=settings::UploadOwner {base_url,space_id:space_id.into(),account_id:account_id.into(),user_id,device_id};
@@ -3050,22 +3044,15 @@ async fn devify_upload_retry(
             Ok(())
         })?;
     }
-    let retry_usernames = scope.usernames.clone();
-    let retry_since = scope.since;
-    let retry_until = scope.until;
-    let retry_base_url = scope.base_url.clone();
-    let retry_selection = scope.message_selection.clone();
     let result = devify_upload_wechat(
         app.clone(),
-        job_id.clone(),
-        job.space_id.clone(),
-        job.account_id.clone(),
-        retry_usernames,
-        retry_since,
-        retry_until,
-        Some(retry_base_url),
-        Some(fingerprint),
-        retry_selection,
+        UploadSubmission {
+            job_id: job_id.clone(),
+            space_id: job.space_id.clone(),
+            account_id: job.account_id.clone(),
+            scope,
+            expected_fingerprint: Some(fingerprint),
+        },
         if job.id.starts_with("sync-") { UploadTrigger::Unknown } else { UploadTrigger::Manual },
         cloud_retry,
     )
@@ -3161,21 +3148,30 @@ fn select_upload_archive(
     Err("原始归档已变化，无法安全恢复。".into())
 }
 
-async fn devify_upload_wechat(
-    app: AppHandle,
+struct UploadSubmission {
     job_id: String,
     space_id: String,
     account_id: String,
-    usernames: Vec<String>,
-    since: Option<i64>,
-    until: Option<i64>,
-    expected_base_url: Option<String>,
+    scope: settings::UploadScope,
     expected_fingerprint: Option<String>,
-    message_selection: BTreeMap<String, Vec<settings::MessageRef>>,
+}
+
+async fn devify_upload_wechat(
+    app: AppHandle,
+    submission: UploadSubmission,
     trigger: UploadTrigger,
     cloud_retry: Option<CloudRetryAuth>,
 ) -> Result<DevifyUploadResult, String> {
     use diagnostics::flow::{self, Outcome, Pipeline};
+    let UploadSubmission {
+        job_id,
+        space_id,
+        account_id,
+        scope: requested_scope,
+        expected_fingerprint,
+    } = submission;
+    let usernames = &requested_scope.usernames;
+    let message_selection = &requested_scope.message_selection;
     let data = app_data(&app);
     let source = match trigger {
         UploadTrigger::Manual => "manual",
@@ -3203,81 +3199,74 @@ async fn devify_upload_wechat(
     let job_snapshot = current_settings.upload_queue.iter().find(|job| job.id == job_id)
         .ok_or("找不到原始上传任务。")?;
     let scope = job_snapshot.scope.clone().ok_or("找不到原始上传范围。")?;
-    if scope.usernames != usernames || scope.since != since || scope.until != until
-        || scope.message_selection != message_selection {
+    if &scope.usernames != usernames
+        || scope.since != requested_scope.since
+        || scope.until != requested_scope.until
+        || &scope.message_selection != message_selection
+    {
         return Err("上传范围已改变，请重新创建采集任务。".into());
     }
     validate_live_owned_job(&data, &job_id, &owner, &token, &scope)?;
-    let base_url = expected_base_url
-        .clone()
-        .unwrap_or_else(|| current_settings.devify.base_url.clone());
-    if !settings::same_service_url(&base_url, &current_settings.devify.base_url) {
+    if !settings::same_service_url(&requested_scope.base_url, &current_settings.devify.base_url) {
         return Err("服务地址已更改，无法安全匹配旧消息。".into());
     }
     let account_for_prepare = account_id.clone();
-    let names_for_prepare = usernames.clone();
-    let selection_for_prepare = message_selection.clone();
     let data_for_prepare = data.clone();
-    let base_url_for_prepare = base_url.clone();
+    let scope_for_prepare = requested_scope.clone();
     let space_id_for_prepare = space_id.clone();
     trace.advance(if whatsapp_source { "upload_read_whatsapp" } else { "upload_read_wechat" });
-    let whatsapp_mode = current_settings.backup.attachments.clone();
+    let attachments = current_settings.backup.attachments.clone();
     let mut prepared = if whatsapp_source {
-        let account_wa = account_for_prepare.clone();
         tauri::async_runtime::spawn_blocking(move || {
             prepare_whatsapp_upload(
                 &data_for_prepare,
-                &account_wa,
+                &account_for_prepare,
                 &space_id_for_prepare,
-                &base_url_for_prepare,
-                &names_for_prepare,
-                since,
-                until,
-                &selection_for_prepare,
-                &whatsapp_mode,
+                &scope_for_prepare,
+                &attachments,
             )
         })
         .await
         .map_err(|e| format!("准备上传失败：{e}"))??
     } else {
         let cache = decrypt::cache_dir(&data, &account_id);
-        let private_data=local_scope::root(&data);
-        let legacy_keys = if matches!(trigger,UploadTrigger::Scheduled) && !message_selection.is_empty() {
+        let private_data = local_scope::root(&data);
+        let legacy_keys = if matches!(trigger, UploadTrigger::Scheduled) && !message_selection.is_empty() {
             let repair = job_snapshot.wechat_repair.as_ref()
                 .map(|_| (&owner, token.as_str(), job_snapshot));
-            load_batch_legacy_keys(&app, &space_id, &account_id, &message_selection, repair).await?
-        } else {load_legacy_upload_keys(&app,&space_id,&account_id,&usernames,Some((&owner.base_url,&token)),upload_epoch_at_start).await?};
+            load_batch_legacy_keys(&app, &space_id, &account_id, message_selection, repair).await?
+        } else {
+            load_legacy_upload_keys(
+                &app,
+                &space_id,
+                &account_id,
+                usernames,
+                Some((&owner.base_url, &token)),
+                upload_epoch_at_start,
+            ).await?
+        };
         let voice_settings = current_settings.voice.clone();
-        let attachments = current_settings.backup.attachments.clone();
         let attachment_index = config_runtime::wechat_attachment_index(&current_settings, &owner);
-        let names = names_for_prepare.clone();
-        let base = base_url_for_prepare.clone();
-        let space = space_id_for_prepare.clone();
-        let selection = selection_for_prepare.clone();
-        let data_copy = data_for_prepare.clone();
-        let account_wechat = account_id.clone();
-        let media_root_for_prepare = account_root(&account_id).unwrap_or_else(|_| cache.clone());
+        let media_root = account_root(&account_id).unwrap_or_else(|_| cache.clone());
         let repair = job_snapshot.wechat_repair.clone();
         tauri::async_runtime::spawn_blocking(move || {
             if let Some(work) = repair {
                 work.verify_target(&cache, &legacy_keys)?;
             }
             prepare_upload_scoped(
-                &data_copy,
-                &cache,
-                &media_root_for_prepare,
-                &account_wechat,
-                &space,
-                &base,
-                &names,
-                since,
-                until,
-                &selection,
-                &voice_settings,
-                &attachments,
-                &legacy_keys,
-                &private_data,
-                attachment_index,
+                &data_for_prepare,
+                &account_for_prepare,
+                &space_id_for_prepare,
+                &scope_for_prepare,
+                WechatUploadInputs {
+                    cache: &cache,
+                    media_root: &media_root,
+                    private_data: &private_data,
+                    voice_settings: &voice_settings,
+                    attachments: &attachments,
+                    legacy_keys: &legacy_keys,
+                    attachment_index,
+                },
             )
         })
         .await
@@ -3357,9 +3346,7 @@ async fn devify_upload_wechat(
         },
     )?;
     let settings = settings::load(&data)?;
-    if expected_base_url.as_deref().is_some_and(|url| {
-        !settings::same_service_url(url, &settings.devify.base_url)
-    }) {
+    if !settings::same_service_url(&requested_scope.base_url, &settings.devify.base_url) {
         return Err("服务地址已更改，上传已取消，请重新创建采集任务。".into());
     }
     let allowed_now = settings.chat.allowed_usernames.get(&account_id);
@@ -3457,7 +3444,7 @@ async fn devify_upload_wechat(
     let first = request.send_traced(&data, diagnostics::Module::Upload).await;
     let retry_create = match &first {
         Err(error) => error.is_timeout() || error.is_connect(),
-        Ok(response) => matches!(response.status().as_u16(), 502 | 503 | 504),
+        Ok(response) => matches!(response.status().as_u16(), 502..=504),
     };
     let created = if retry_create {
         trace.note(Outcome::Waiting, "retry_scheduled");
@@ -4189,7 +4176,7 @@ async fn establish_device_session(data: &Path, base: &str, result: &DevifyDevice
         let response = http_client::strict().post(format!("{base}/api/v1/auth/desktop/session"))
             .bearer_auth(&credentials.access)
             .json(&serde_json::json!({"device_id": result.device_id}))
-            .send_traced_retrying(&data, diagnostics::Module::Auth, RetryPolicy::WRITE).await
+            .send_traced_retrying(data, diagnostics::Module::Auth, RetryPolicy::WRITE).await
             .map_err(|e| devify_network_message("建立设备登录会话失败", &e))?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             *unsupported_session = Some((base.to_owned(), Instant::now()));
@@ -4205,7 +4192,7 @@ async fn establish_device_session(data: &Path, base: &str, result: &DevifyDevice
         if let Some(refresh) = value.get("refresh").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
             credentials.refresh = refresh.to_string();
         }
-        if !desktop_credentials::save_if_current(&data, generation, &original, &credentials)? {
+        if !desktop_credentials::save_if_current(data, generation, &original, &credentials)? {
             return Err("登录状态已改变，请重试。".into());
         }
         committed_generation = generation.wrapping_add(1);
@@ -4502,7 +4489,7 @@ async fn sign_out_local_session(data: &Path) -> Result<Option<(String, desktop_c
     desktop_credentials::clear_with_identity_lock(data)?;
     drop(identity);
     settings::update(data,|s|{s.runtime.logout_pending=false;Ok(())})?;
-    Ok(base.and_then(|base| stored.map(|credentials| (base, credentials))))
+    Ok(base.zip(stored))
 }
 
 /// A crash during logout must never silently restore the old login.
@@ -4892,7 +4879,7 @@ fn apply_completed_uploads(value: &mut settings::AppSettings) {
         for (username, chunk) in std::mem::take(&mut job.initial_chunks) {
             if chunk.final_chunk {
                 let cursors = value.sync.cursors.entry(job.account_id.clone()).or_default();
-                let replace = cursors.get(&username).map_or(true, |old| (chunk.baseline.time, chunk.baseline.local_id) > (old.time, old.local_id)
+                let replace = cursors.get(&username).is_none_or(|old| (chunk.baseline.time, chunk.baseline.local_id) > (old.time, old.local_id)
                     || ((chunk.baseline.time, chunk.baseline.local_id) == (old.time, old.local_id) && chunk.baseline.boundary_count > old.boundary_count));
                 if replace { cursors.insert(username.clone(), chunk.baseline); }
                 if let Some(progress) = value.sync.initial_progress.get_mut(&job.account_id) {
@@ -4906,7 +4893,7 @@ fn apply_completed_uploads(value: &mut settings::AppSettings) {
         if job.sync_advance {
             let cursors = value.sync.cursors.entry(job.account_id.clone()).or_default();
             for (username, position) in &job.covered {
-                let replace = cursors.get(username).map_or(true, |old| (position.time, position.local_id) > (old.time, old.local_id) || ((position.time, position.local_id) == (old.time, old.local_id) && position.boundary_count > old.boundary_count));
+                let replace = cursors.get(username).is_none_or(|old| (position.time, position.local_id) > (old.time, old.local_id) || ((position.time, position.local_id) == (old.time, old.local_id) && position.boundary_count > old.boundary_count));
                 if replace { cursors.insert(username.clone(), *position); }
             }
             job.sync_advance = false;
@@ -5039,17 +5026,17 @@ fn resolve_unlinked_create(owner: &settings::UploadOwner, job: &settings::Upload
     let remote_digest = batch.get("archive_sha256").and_then(serde_json::Value::as_str).filter(|value| !value.is_empty());
     let received = lookup.get("archive_received").and_then(serde_json::Value::as_bool).ok_or("核对结果缺少归档状态。")?;
     let status = batch.get("status").and_then(serde_json::Value::as_str).unwrap_or("");
-    if job.create_key.is_none() || received || matches!(status, "processing" | "completed") {
-        if remote_digest.is_none() || remote_digest != job.package_digest.as_deref() {
-            if status == "completed" && remote_digest.is_some() && job.package_digest.is_some()
-                && legacy_create_key_collision(job) {
-                // This old content-derived key belongs to another completed
-                // archive. Preserve the failed intent and re-read current scope;
-                // never adopt its batch or advance this job's checkpoints.
-                return Ok(CreateRecovery::ReplanLegacyCollision);
-            }
-            return Err("云端归档与旧任务的摘要不一致。".into());
+    if (job.create_key.is_none() || received || matches!(status, "processing" | "completed"))
+        && (remote_digest.is_none() || remote_digest != job.package_digest.as_deref())
+    {
+        if status == "completed" && remote_digest.is_some() && job.package_digest.is_some()
+            && legacy_create_key_collision(job) {
+            // This old content-derived key belongs to another completed
+            // archive. Preserve the failed intent and re-read current scope;
+            // never adopt its batch or advance this job's checkpoints.
+            return Ok(CreateRecovery::ReplanLegacyCollision);
         }
+        return Err("云端归档与旧任务的摘要不一致。".into());
     }
     match status {
         "processing" | "completed" => Ok(CreateRecovery::Link(batch_id)),
@@ -6759,7 +6746,7 @@ async fn chat_accounts() -> Vec<ChatAccount> {
             accounts.push(ChatAccount {
                 id: account.id,
                 source: "whatsapp".into(),
-                display: account.name.or_else(|| Some(account.phone)),
+                display: account.name.or(Some(account.phone)),
                 modified_at,
             });
         }
@@ -6959,7 +6946,7 @@ fn upload_job_in_sync_scope(job: &settings::UploadJob, owner: &settings::UploadO
     match &job.owner {
         Some(saved) => saved == owner,
         None => job.account_id == owner.account_id && job.space_id == owner.space_id
-            && job.scope.as_ref().map_or(true, |scope| settings::same_service_url(&scope.base_url, &owner.base_url)),
+            && job.scope.as_ref().is_none_or(|scope| settings::same_service_url(&scope.base_url, &owner.base_url)),
     }
 }
 
@@ -7118,7 +7105,7 @@ fn upload_coverage(
         if !settings::same_service_url(&scope.base_url, &owner.base_url) { continue; }
         for username in &scope.usernames {
             let Some(position) = job.covered.get(username).copied() else { continue; };
-            let newer = coverage.get(username).map_or(true, |current| {
+            let newer = coverage.get(username).is_none_or(|current| {
                 (position.time, position.local_id) > (current.time, current.local_id)
                     || ((position.time, position.local_id) == (current.time, current.local_id)
                         && position.boundary_count > current.boundary_count)

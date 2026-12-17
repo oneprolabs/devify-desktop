@@ -127,8 +127,10 @@ mod tests {
     #[test]
     fn tasks_and_progress_commit_together_and_survive_reopen() {
         let data = tempfile::tempdir().unwrap();
-        let mut state = AppSettings::default();
-        state.settings_revision = 1;
+        let mut state = AppSettings {
+            settings_revision: 1,
+            ..Default::default()
+        };
         state.upload_queue.push(UploadJob {
             id: "original".into(),
             status: "processing".into(),
@@ -152,8 +154,10 @@ mod tests {
     #[test]
     fn invalid_job_rolls_back_entire_transaction() {
         let data = tempfile::tempdir().unwrap();
-        let mut state = AppSettings::default();
-        state.settings_revision = 1;
+        let mut state = AppSettings {
+            settings_revision: 1,
+            ..Default::default()
+        };
         save(data.path(), &state).unwrap();
         state.settings_revision = 2;
         state.sync.last_message_count = 99;

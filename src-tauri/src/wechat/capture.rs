@@ -2765,7 +2765,7 @@ fn complete_capture(
     {
         set_phase(root, &mut state, "restoring");
         return Err(after_capture_failure(
-            &app,
+            app,
             root,
             CaptureError::new(
                 "capture_transaction_mismatch",
@@ -2808,7 +2808,7 @@ fn complete_capture(
             )
         };
         set_phase(root, &mut state, "restoring");
-        return Err(after_capture_failure(&app, root, error, &mut state));
+        return Err(after_capture_failure(app, root, error, &mut state));
     }
 
     // Independent Rust-side validation against the same databases; the LLDB script's result is
@@ -2821,7 +2821,7 @@ fn complete_capture(
         None => {
             set_phase(root, &mut state, "restoring");
             return Err(after_capture_failure(
-                &app,
+                app,
                 root,
                 CaptureError::new(
                     "passphrase_database_mismatch",
@@ -2836,12 +2836,12 @@ fn complete_capture(
         Ok(path) => path,
         Err(error) => {
             set_phase(root, &mut state, "restoring");
-            return Err(after_capture_failure(&app, root, error, &mut state));
+            return Err(after_capture_failure(app, root, error, &mut state));
         }
     };
 
     set_phase(root, &mut state, "restoring");
-    let restored = match restore(&app, root) {
+    let restored = match restore(app, root) {
         Ok(result) => result.restored,
         Err(error) => {
             return Err(CaptureError::new(

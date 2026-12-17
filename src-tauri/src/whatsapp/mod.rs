@@ -353,7 +353,7 @@ fn sessions_page_from(conn:&Connection,allowed:Option<&HashSet<String>>,limit:Op
     let preview = cols.iter().find(|column| *column == "ZLASTMESSAGETEXT").cloned();
     let unread = cols.iter().find(|column| *column == "ZUNREADCOUNT").cloned();
     let expr = |column: Option<String>| column.map(|value| format!("s.\"{value}\"")).unwrap_or_else(|| "NULL".into());
-    let group_members = if table_exists(&conn, "ZWAGROUPMEMBER") {
+    let group_members = if table_exists(conn, "ZWAGROUPMEMBER") {
         "COALESCE((SELECT COUNT(*) FROM ZWAGROUPMEMBER m WHERE m.ZCHATSESSION = s.Z_PK AND COALESCE(m.ZISACTIVE, 1) = 1), 0)"
     } else {
         "0"
@@ -519,7 +519,18 @@ fn summary_messages_from(
     before: Option<MessageCursor>,
     since: Option<i64>,
 ) -> Result<Vec<MessageItem>, String> {
-    messages_ordered(conn, chat, limit, before, since, None, false, None, true)
+    message_page(
+        conn,
+        chat,
+        limit,
+        MessageRead {
+            cursor: before,
+            since,
+            strict_history: true,
+            ..Default::default()
+        },
+    )
+    .map(|(messages, _)| messages)
 }
 
 #[derive(Serialize)]
@@ -575,7 +586,15 @@ fn messages_from(
     // The caller uses a short display page to decide whether any history remains.
     while messages.len() < limit {
         let (page, next) = message_page(
-            conn, chat, limit - messages.len(), before, since, until, false, None, false,
+            conn,
+            chat,
+            limit - messages.len(),
+            MessageRead {
+                cursor: before,
+                since,
+                until,
+                ..Default::default()
+            },
         )?;
         messages.extend(page);
         let Some(next) = next else { break };
@@ -595,6 +614,11 @@ pub fn upload_page(
     read_upload_page(&*open(data)?, chat, since, until, after, limit)
 }
 
+pub(super) struct HistoryRepairPage {
+    pub(super) messages: Vec<(String, settings::MessageRef)>,
+    pub(super) next: Option<MessageCursor>,
+}
+
 pub(super) fn history_repair_page(
     data: &Path,
     chat: &str,
@@ -603,17 +627,30 @@ pub(super) fn history_repair_page(
     upper: (i64, i64),
     after: Option<MessageCursor>,
     limit: usize,
-) -> Result<(Vec<(String, settings::MessageRef)>, Option<MessageCursor>), String> {
+) -> Result<HistoryRepairPage, String> {
     let conn = open(data)?;
     let until = Some(until.map_or(upper.0.saturating_add(1), |end| end.min(upper.0.saturating_add(1))));
-    let (mut page, next) = match message_page(&conn, chat, limit, after, since, until, true, None, false) {
-        Err(error) if error.starts_with("LOCAL_CHAT_MISSING:") => return Ok((Vec::new(), None)),
+    let (mut page, next) = match message_page(
+        &conn,
+        chat,
+        limit,
+        MessageRead {
+            cursor: after,
+            since,
+            until,
+            ascending: true,
+            ..Default::default()
+        },
+    ) {
+        Err(error) if error.starts_with("LOCAL_CHAT_MISSING:") => {
+            return Ok(HistoryRepairPage { messages: Vec::new(), next: None });
+        }
         result => result?,
     };
     page.retain(|message| (message.time, message.local_id) <= upper);
     let next = next.filter(|cursor| (cursor.time, cursor.local_id) < upper);
     let keys = stanza_keys(&conn, &page);
-    let entries = page.into_iter().map(|message| {
+    let messages = page.into_iter().map(|message| {
         let key = upload_message_key(&keys, &message);
         (key, settings::MessageRef {
             time: message.time,
@@ -621,7 +658,7 @@ pub(super) fn history_repair_page(
             source_shard: message.source_shard,
         })
     }).collect();
-    Ok((entries, next))
+    Ok(HistoryRepairPage { messages, next })
 }
 
 fn read_upload_page(
@@ -636,7 +673,16 @@ fn read_upload_page(
     // A short upload page means raw rows are exhausted. Keep this scan cursor out of upload progress.
     while messages.len() < limit {
         let (page, next) = message_page(
-            conn, chat, limit.min(UPLOAD_PAGE), after, since, until, true, None, false,
+            conn,
+            chat,
+            limit.min(UPLOAD_PAGE),
+            MessageRead {
+                cursor: after,
+                since,
+                until,
+                ascending: true,
+                ..Default::default()
+            },
         )?;
         messages.extend(page.into_iter().take(limit - messages.len()));
         let Some(next) = next else { break };
@@ -645,33 +691,31 @@ fn read_upload_page(
     Ok(messages)
 }
 
-fn messages_ordered(
-    conn: &Connection,
-    chat: &str,
-    limit: usize,
-    before: Option<MessageCursor>,
+#[derive(Default)]
+struct MessageRead<'a> {
+    cursor: Option<MessageCursor>,
     since: Option<i64>,
     until: Option<i64>,
     ascending: bool,
-    selection: Option<&[crate::settings::MessageRef]>,
+    selection: Option<&'a [settings::MessageRef]>,
     strict_history: bool,
-) -> Result<Vec<MessageItem>, String> {
-    message_page(conn, chat, limit, before, since, until, ascending, selection, strict_history)
-        .map(|(messages, _)| messages)
 }
 
 fn message_page(
     conn: &Connection,
     chat: &str,
     limit: usize,
-    before: Option<MessageCursor>,
-    since: Option<i64>,
-    until: Option<i64>,
-    ascending: bool,
-    selection: Option<&[crate::settings::MessageRef]>,
-    strict_history: bool,
+    read: MessageRead<'_>,
 ) -> Result<(Vec<MessageItem>, Option<MessageCursor>), String> {
-    if !table_exists(&conn, "ZWACHATSESSION") || !table_exists(&conn, "ZWAMESSAGE") {
+    let MessageRead {
+        cursor: before,
+        since,
+        until,
+        ascending,
+        selection,
+        strict_history,
+    } = read;
+    if !table_exists(conn, "ZWACHATSESSION") || !table_exists(conn, "ZWAMESSAGE") {
         return Err("WHATSAPP_DATA_UNSUPPORTED: WhatsApp 数据版本不受支持（缺少会话或消息表）。".into());
     }
     let limit = limit.clamp(1, 5000);
@@ -683,7 +727,7 @@ fn message_page(
         )
         .optional().map_err(|e|format!("读取 WhatsApp 会话失败：{e}"))?
         .ok_or_else(||format!("LOCAL_CHAT_MISSING: WhatsApp 中找不到会话 {chat}。"))?;
-    let cols = columns(&conn, "ZWAMESSAGE");
+    let cols = columns(conn, "ZWAMESSAGE");
     let time = require(&cols, &["ZMESSAGEDATE"], "ZWAMESSAGE")?.to_string();
     let text = require(&cols, &["ZTEXT"], "ZWAMESSAGE")?.to_string();
     let kind = require(&cols, &["ZMESSAGETYPE"], "ZWAMESSAGE")?.to_string();
@@ -861,11 +905,17 @@ struct MediaInfo {
 
 fn media_info(conn: &Connection, ids: &[i64]) -> HashMap<i64, MediaInfo> {
     let mut map = HashMap::new();
-    if ids.is_empty() || !table_exists(&conn, "ZWAMEDIAITEM") {
+    if ids.is_empty() || !table_exists(conn, "ZWAMEDIAITEM") {
         return map;
     }
-    let cols = columns(&conn, "ZWAMEDIAITEM");
-    let get = |name: &str| cols.iter().any(|column| column == name).then(|| format!("\"{name}\"")).unwrap_or_else(|| "NULL".into());
+    let cols = columns(conn, "ZWAMEDIAITEM");
+    let get = |name: &str| {
+        if cols.iter().any(|column| column == name) {
+            format!("\"{name}\"")
+        } else {
+            "NULL".into()
+        }
+    };
     let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
     let sql = format!(
         "SELECT Z_PK, {}, {}, {}, {} FROM ZWAMEDIAITEM WHERE Z_PK IN ({placeholders})",
@@ -896,7 +946,7 @@ fn media_info(conn: &Connection, ids: &[i64]) -> HashMap<i64, MediaInfo> {
 
 fn name_map(conn: &Connection) -> HashMap<String, String> {
     let mut names = HashMap::new();
-    if table_exists(&conn, "ZWAPROFILEPUSHNAME") {
+    if table_exists(conn, "ZWAPROFILEPUSHNAME") {
         if let Ok(mut statement) = conn.prepare("SELECT ZJID, ZPUSHNAME FROM ZWAPROFILEPUSHNAME") {
             if let Ok(rows) = statement.query_map([], |row| {
                 Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
@@ -912,7 +962,7 @@ fn name_map(conn: &Connection) -> HashMap<String, String> {
             }
         }
     }
-    if table_exists(&conn, "ZWAGROUPMEMBER") {
+    if table_exists(conn, "ZWAGROUPMEMBER") {
         if let Ok(mut statement) = conn.prepare(
             "SELECT ZMEMBERJID, ZCONTACTNAME, ZFIRSTNAME FROM ZWAGROUPMEMBER",
         ) {
@@ -1186,17 +1236,18 @@ pub fn upload_conversations(
             .cloned()
             .ok_or("部分所选会话已不可用，请重新选择。")?;
         let mut messages = if let Some(refs) = selection.get(username) {
-            messages_ordered(
+            let (messages, _) = message_page(
                 &conn,
                 username,
                 refs.len().max(1),
-                None,
-                since,
-                until,
-                false,
-                Some(refs),
-                false,
-            )?
+                MessageRead {
+                    since,
+                    until,
+                    selection: Some(refs),
+                    ..Default::default()
+                },
+            )?;
+            messages
         } else {
             let messages = read_upload_page(&conn, username, since, until, None, UPLOAD_MESSAGE_LIMIT + 1)?;
             if messages.len() > UPLOAD_MESSAGE_LIMIT {
@@ -1473,7 +1524,7 @@ mod tests {
         fs::write(media.join("clip.mp4"), b"video fixture").unwrap();
         fs::write(media.join("clip.thumb"), b"video cover fixture").unwrap();
         let rows = attachments::lookup(&conn, "120363000000000001@g.us", &[2, 5, 6, 7]).unwrap();
-        assert!(rows.get(&2).is_none(), "a private message cannot be read through a group");
+        assert!(!rows.contains_key(&2), "a private message cannot be read through a group");
         let document = serde_json::to_value(rows[&5].describe(root.path())).unwrap();
         assert_eq!(document["name"], "Report.pdf");
         assert_eq!(document["size"], 52);
@@ -1741,10 +1792,15 @@ mod tests {
             [],
         )
         .unwrap();
-        let error = messages_ordered(&conn, chat, 10, None, None, None, false, Some(&refs), false)
-            .unwrap_err();
+        let error = message_page(&conn, chat, 10, MessageRead {
+            selection: Some(&refs),
+            ..Default::default()
+        }).unwrap_err();
         assert_ne!(error, "部分待上传消息已变化，请重新读取。");
-        assert!(messages_ordered(&conn, chat, 10, None, None, None, true, None, false).is_err());
+        assert!(message_page(&conn, chat, 10, MessageRead {
+            ascending: true,
+            ..Default::default()
+        }).is_err());
         assert_eq!(messages_from(&conn, chat, 10, None, None, None).unwrap().len(), 1);
     }
 

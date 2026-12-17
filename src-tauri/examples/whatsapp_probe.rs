@@ -55,7 +55,7 @@ fn main() {
                     println!(
                         "  [{}] {} {}",
                         message.time,
-                        message.sender_name.as_deref().unwrap_or_else(|| if message.is_self { "我" } else { "?" }),
+                        message.sender_name.as_deref().unwrap_or(if message.is_self { "我" } else { "?" }),
                         message.text
                     );
                 }

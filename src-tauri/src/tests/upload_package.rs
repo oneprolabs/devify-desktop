@@ -1,5 +1,15 @@
 use super::*;
 
+fn example_scope(username: &str) -> settings::UploadScope {
+    settings::UploadScope {
+        usernames: vec![username.into()],
+        since: None,
+        until: None,
+        base_url: "https://example.test".into(),
+        message_selection: BTreeMap::new(),
+    }
+}
+
 #[test]
 fn upload_preview_distinguishes_same_local_id_across_shards() {
     let dir = tempfile::tempdir().unwrap();
@@ -13,17 +23,7 @@ fn upload_preview_distinguishes_same_local_id_across_shards() {
             .unwrap();
         db.execute_batch(&format!("CREATE TABLE {table} (local_id INTEGER, create_time INTEGER, message_content TEXT, local_type INTEGER); INSERT INTO {table} VALUES (1,{timestamp},'{body}',1);")).unwrap();
     }
-    let result = prepare_upload(
-        dir.path(),
-        "account",
-        "7",
-        "https://example.test",
-        &["person".into()],
-        None,
-        None,
-        &BTreeMap::new(),
-    )
-    .unwrap();
+    let result = prepare_upload(dir.path(), "account", "7", &example_scope("person")).unwrap();
     assert_eq!(result.preview.message_count, 2);
     assert_ne!(
         result.messages[0]["message_key"],
@@ -75,20 +75,20 @@ fn legacy_key_is_reused_only_for_matching_message() {
         },
     );
     let prepare = |since, until| {
-        prepare_upload_with_voice(
-            dir.path(),
-            dir.path(),
+        prepare_upload_scoped(
             dir.path(),
             "account",
             "7",
-            "https://example.test",
-            &["person".into()],
-            since,
-            until,
-            &BTreeMap::new(),
-            &settings::VoiceUploadSettings::default(),
-            "text",
-            &history,
+            &settings::UploadScope { since, until, ..example_scope("person") },
+            WechatUploadInputs {
+                cache: dir.path(),
+                media_root: dir.path(),
+                private_data: dir.path(),
+                voice_settings: &settings::VoiceUploadSettings::default(),
+                attachments: "text",
+                legacy_keys: &history,
+                attachment_index: None,
+            },
         )
         .unwrap()
     };
@@ -115,16 +115,7 @@ fn duplicate_server_ids_still_stop_upload() {
             .unwrap();
         db.execute_batch(&format!("CREATE TABLE {table} (local_id INTEGER, server_id INTEGER, create_time INTEGER, message_content TEXT); INSERT INTO {table} VALUES (1,101,{timestamp},'test');")).unwrap();
     }
-    let result = prepare_upload(
-        dir.path(),
-        "account",
-        "7",
-        "https://example.test",
-        &["person".into()],
-        None,
-        None,
-        &BTreeMap::new(),
-    );
+    let result = prepare_upload(dir.path(), "account", "7", &example_scope("person"));
     assert!(matches!(result, Err(error) if error.contains("服务端消息编号存在重复")));
 }
 
@@ -149,20 +140,20 @@ fn ambiguous_legacy_message_is_rejected_instead_of_misidentified() {
             stable: HashSet::new(),
         },
     );
-    let result = prepare_upload_with_voice(
-        dir.path(),
-        dir.path(),
+    let result = prepare_upload_scoped(
         dir.path(),
         "account",
         "7",
-        "https://example.test",
-        &["person".into()],
-        None,
-        None,
-        &BTreeMap::new(),
-        &settings::VoiceUploadSettings::default(),
-        "text",
-        &history,
+        &example_scope("person"),
+        WechatUploadInputs {
+            cache: dir.path(),
+            media_root: dir.path(),
+            private_data: dir.path(),
+            voice_settings: &settings::VoiceUploadSettings::default(),
+            attachments: "text",
+            legacy_keys: &history,
+            attachment_index: None,
+        },
     );
     assert!(matches!(result, Err(error) if error.contains("旧消息与多个本地记录匹配")));
 }
@@ -180,22 +171,7 @@ fn colliding_media_remains_attached_to_its_own_message() {
             .unwrap();
         db.execute_batch(&format!("CREATE TABLE {table} (local_id INTEGER, server_id INTEGER, create_time INTEGER, message_content TEXT, local_type INTEGER); INSERT INTO {table} VALUES (1,{server_id},{timestamp},'<msg><img /></msg>',3);")).unwrap();
     }
-    let result = prepare_upload_with_voice(
-        dir.path(),
-        dir.path(),
-        dir.path(),
-        "account",
-        "7",
-        "https://example.test",
-        &["person".into()],
-        None,
-        None,
-        &BTreeMap::new(),
-        &settings::VoiceUploadSettings::default(),
-        "images",
-        &LegacyUploadKeys::new(),
-    )
-    .unwrap();
+    let result = prepare_upload(dir.path(), "account", "7", &example_scope("person")).unwrap();
     let image_keys: HashSet<_> = result
         .parts
         .iter()
@@ -232,20 +208,20 @@ fn upload_reads_image_from_account_not_database_cache() {
     std::fs::create_dir_all(&image_dir).unwrap();
     let bytes = b"\xff\xd8\xfffixture";
     std::fs::write(image_dir.join(format!("1_{timestamp}_thumb.jpg")), bytes).unwrap();
-    let result = prepare_upload_with_voice(
+    let result = prepare_upload_scoped(
         cache.path(),
-        cache.path(),
-        account.path(),
         "account",
         "7",
-        "https://example.test",
-        &["person".into()],
-        None,
-        None,
-        &BTreeMap::new(),
-        &settings::VoiceUploadSettings::default(),
-        "images",
-        &LegacyUploadKeys::new(),
+        &example_scope("person"),
+        WechatUploadInputs {
+            cache: cache.path(),
+            media_root: account.path(),
+            private_data: cache.path(),
+            voice_settings: &settings::VoiceUploadSettings::default(),
+            attachments: "images",
+            legacy_keys: &LegacyUploadKeys::new(),
+            attachment_index: None,
+        },
     )
     .unwrap();
     let part = result.parts.iter().find(|p| p["kind"] == "image").unwrap();
@@ -302,20 +278,18 @@ fn colliding_image_uses_only_a_verified_wechat_resource_index() {
     let prepare = |index, attachments: &str| {
         prepare_upload_scoped(
             cache.path(),
-            cache.path(),
-            account.path(),
             "account",
             "7",
-            "https://example.test",
-            &["person".into()],
-            None,
-            None,
-            &BTreeMap::new(),
-            &settings::VoiceUploadSettings::default(),
-            attachments,
-            &LegacyUploadKeys::new(),
-            cache.path(),
-            Some(index),
+            &example_scope("person"),
+            WechatUploadInputs {
+                cache: cache.path(),
+                media_root: account.path(),
+                private_data: cache.path(),
+                voice_settings: &settings::VoiceUploadSettings::default(),
+                attachments,
+                legacy_keys: &LegacyUploadKeys::new(),
+                attachment_index: Some(index),
+            },
         )
         .unwrap()
     };
@@ -377,20 +351,18 @@ fn colliding_image_uses_only_a_verified_wechat_resource_index() {
         )]);
         let mut package = prepare_upload_scoped(
             cache.path(),
-            cache.path(),
-            account.path(),
             "account",
             "7",
-            "https://example.test",
-            &["person".into()],
-            None,
-            None,
-            &selection,
-            &settings::VoiceUploadSettings::default(),
-            "images",
-            &keys,
-            cache.path(),
-            Some(Readable),
+            &settings::UploadScope { message_selection: selection, ..example_scope("person") },
+            WechatUploadInputs {
+                cache: cache.path(),
+                media_root: account.path(),
+                private_data: cache.path(),
+                voice_settings: &settings::VoiceUploadSettings::default(),
+                attachments: "images",
+                legacy_keys: &keys,
+                attachment_index: Some(Readable),
+            },
         )
         .unwrap();
         work.limit_package(&mut package).unwrap();
@@ -470,15 +442,12 @@ fn whatsapp_prepare_builds_the_shared_archive_envelope() {
     let app_data = root.path().join("app-data");
     std::fs::create_dir_all(&app_data).unwrap();
     let account = "8615652425800@s.whatsapp.net";
+    let scope = example_scope("120363000000000001@g.us");
     let prepare = |mode| prepare_whatsapp_upload(
         &app_data,
         account,
         "space-1",
-        "https://example.test",
-        &["120363000000000001@g.us".to_string()],
-        None,
-        None,
-        &BTreeMap::new(),
+        &scope,
         mode,
     ).unwrap();
     let prepared = prepare("text");
@@ -577,11 +546,10 @@ fn whatsapp_upload_filters_by_message_selection() {
         &app_data,
         "8615652425800@s.whatsapp.net",
         "space-1",
-        "https://example.test",
-        &["8613800000000@s.whatsapp.net".to_string()],
-        None,
-        None,
-        &selection,
+        &settings::UploadScope {
+            message_selection: selection,
+            ..example_scope("8613800000000@s.whatsapp.net")
+        },
         "text",
     );
     std::env::remove_var("WECHATIFY_WHATSAPP_DB");
@@ -621,8 +589,10 @@ fn manual_batch_plan_preserves_every_selected_message() {
 
 #[test]
 fn manual_batches_resume_in_order_and_stop_on_failure() {
-    let mut value = settings::AppSettings::default();
-    value.active_account_id = "account".into();
+    let mut value = settings::AppSettings {
+        active_account_id: "account".into(),
+        ..Default::default()
+    };
     value.devify.active_space_id = Some("7".into());
     let owner = settings::UploadOwner {
         base_url: "https://example.invalid".into(),
@@ -695,18 +665,15 @@ fn upload_preview_reflects_real_data_and_detects_changes() {
     let message = rusqlite::Connection::open(dir.path().join("message/message_0.db")).unwrap();
     let table = format!("Msg_{}", hex::encode(md5::Md5::digest(b"person")));
     message.execute_batch(&format!("CREATE TABLE {table} (local_id INTEGER, create_time INTEGER, message_content TEXT, local_type INTEGER); INSERT INTO {table} VALUES (1,100,'one',1),(2,200,'two',1),(3,300,'three',1);")).unwrap();
-    let names = vec!["person".to_string()];
-    let first = prepare_upload(
-        dir.path(),
-        "account",
-        "7",
-        "https://example.test",
-        &names,
-        Some(100),
-        Some(300),
-        &BTreeMap::new(),
-    )
-    .unwrap();
+    let prepare = |message_selection| {
+        prepare_upload(dir.path(), "account", "7", &settings::UploadScope {
+            since: Some(100),
+            until: Some(300),
+            message_selection,
+            ..example_scope("person")
+        })
+    };
+    let first = prepare(BTreeMap::new()).unwrap();
     assert_eq!(first.preview.message_count, 2);
     assert_eq!(first.preview.sessions[0].message_count, 2);
     let mut picks = BTreeMap::new();
@@ -718,17 +685,7 @@ fn upload_preview_reflects_real_data_and_detects_changes() {
             time: 200,
         }],
     );
-    let one = prepare_upload(
-        dir.path(),
-        "account",
-        "7",
-        "https://example.test",
-        &names,
-        Some(100),
-        Some(300),
-        &picks,
-    )
-    .unwrap();
+    let one = prepare(picks.clone()).unwrap();
     assert_eq!(one.preview.message_count, 1);
     assert_eq!(one.parts[0]["text"], "two");
     assert_ne!(one.preview.fingerprint, first.preview.fingerprint);
@@ -740,28 +697,8 @@ fn upload_preview_reflects_real_data_and_detects_changes() {
             time: 300,
         }],
     );
-    assert!(prepare_upload(
-        dir.path(),
-        "account",
-        "7",
-        "https://example.test",
-        &names,
-        Some(100),
-        Some(300),
-        &picks
-    )
-    .is_err());
-    let unchanged = prepare_upload(
-        dir.path(),
-        "account",
-        "7",
-        "https://example.test",
-        &names,
-        Some(100),
-        Some(300),
-        &BTreeMap::new(),
-    )
-    .unwrap();
+    assert!(prepare(picks).is_err());
+    let unchanged = prepare(BTreeMap::new()).unwrap();
     assert_eq!(first.preview.fingerprint, unchanged.preview.fingerprint);
     message
         .execute(
@@ -769,17 +706,7 @@ fn upload_preview_reflects_real_data_and_detects_changes() {
             [],
         )
         .unwrap();
-    let edited = prepare_upload(
-        dir.path(),
-        "account",
-        "7",
-        "https://example.test",
-        &names,
-        Some(100),
-        Some(300),
-        &BTreeMap::new(),
-    )
-    .unwrap();
+    let edited = prepare(BTreeMap::new()).unwrap();
     assert_ne!(first.preview.fingerprint, edited.preview.fingerprint);
     assert!(verify_upload_preview(
         Some(&first.preview.fingerprint),
@@ -830,11 +757,11 @@ fn upload_package_carries_conversation_avatars() {
         dir.path(),
         "account",
         "7",
-        "https://example.test",
-        &["person".to_string()],
-        Some(0),
-        Some(1000),
-        &BTreeMap::new(),
+        &settings::UploadScope {
+            since: Some(0),
+            until: Some(1000),
+            ..example_scope("person")
+        },
     )
     .unwrap();
 
@@ -882,25 +809,7 @@ fn upload_package_includes_cached_voice_transcript_without_audio_bytes() {
     )
     .unwrap();
 
-    let prepared = prepare_upload_with_voice(
-        dir.path(),
-        dir.path(),
-        dir.path(),
-        "account",
-        "7",
-        "https://example.test",
-        &["person".into()],
-        None,
-        None,
-        &BTreeMap::new(),
-        &settings::VoiceUploadSettings {
-            auto_transcribe: true,
-            upload_transcripts: true,
-        },
-        "images",
-        &LegacyUploadKeys::new(),
-    )
-    .unwrap();
+    let prepared = prepare_upload(dir.path(), "account", "7", &example_scope("person")).unwrap();
 
     assert!(prepared
         .parts
@@ -931,17 +840,8 @@ fn upload_preview_reads_a_shared_second_past_the_page_boundary() {
     message.execute_batch(&format!("CREATE TABLE {table} (local_id INTEGER, create_time INTEGER, message_content TEXT, local_type INTEGER); WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<501) INSERT INTO {table} SELECT x,100,'text',1 FROM n;")).unwrap();
     // 501 messages inside one second: the cursor must walk the whole second instead of
     // giving up with "分页遇到相同时间戳".
-    let prepared = prepare_upload(
-        dir.path(),
-        "account",
-        "7",
-        "https://example.test",
-        &["person".into()],
-        None,
-        None,
-        &BTreeMap::new(),
-    )
-    .expect("分页必须读完整秒");
+    let prepared = prepare_upload(dir.path(), "account", "7", &example_scope("person"))
+        .expect("分页必须读完整秒");
     assert_eq!(prepared.preview.message_count, 501);
     assert_eq!(prepared.messages.len(), 501);
     let ids: HashSet<_> = prepared
@@ -954,8 +854,10 @@ fn upload_preview_reads_a_shared_second_past_the_page_boundary() {
 
 #[test]
 fn upload_scope_uses_selected_accounts_own_allowlist() {
-    let mut settings = settings::AppSettings::default();
-    settings.active_account_id = "account-a".into();
+    let mut settings = settings::AppSettings {
+        active_account_id: "account-a".into(),
+        ..Default::default()
+    };
     settings.devify.active_space_id = Some("7".into());
     settings
         .chat

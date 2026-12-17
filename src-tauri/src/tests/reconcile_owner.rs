@@ -39,8 +39,10 @@ fn fixture(base: &str, jobs: Vec<settings::UploadJob>) -> (tempfile::TempDir, se
     let data = tempfile::tempdir().unwrap();
     let owner = settings::UploadOwner { base_url: base.into(), space_id: "7".into(),
         account_id: "wechat-a".into(), user_id: 9, device_id: "device-a".into() };
-    let mut value = settings::AppSettings::default();
-    value.active_account_id = owner.account_id.clone();
+    let mut value = settings::AppSettings {
+        active_account_id: owner.account_id.clone(),
+        ..Default::default()
+    };
     value.devify.base_url = base.into();
     value.devify.active_space_id = Some("7".into());
     value.devify.device_id = owner.device_id.clone();
@@ -826,8 +828,10 @@ fn inert_legacy_failure_is_not_uncertain() {
     let base = "https://example.test";
     let owner = settings::UploadOwner { base_url: base.into(), space_id: "7".into(),
         account_id: "wechat-a".into(), user_id: 9, device_id: "device-a".into() };
-    let mut value = settings::AppSettings::default();
-    value.upload_queue = vec![inert_failed("sync-never-sent", base)];
+    let value = settings::AppSettings {
+        upload_queue: vec![inert_failed("sync-never-sent", base)],
+        ..Default::default()
+    };
     assert!(legacy_job_is_inert(&value.upload_queue[0]));
     let (uncertain, uncertain_all) = legacy_uncertain_coverage(&value, &owner);
     assert!(uncertain.is_empty() && !uncertain_all);

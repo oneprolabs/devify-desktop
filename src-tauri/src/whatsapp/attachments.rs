@@ -436,17 +436,22 @@ pub(crate) enum Action {
     Save,
 }
 
+pub(crate) struct MessageLocator<'a> {
+    pub(crate) chat: &'a str,
+    pub(crate) id: i64,
+    pub(crate) time: i64,
+}
+
 pub(crate) fn perform(
     data: &Path,
     scope: &Path,
     account: &str,
-    chat: &str,
-    id: i64,
-    time: i64,
+    message: MessageLocator<'_>,
     action: Action,
     downloads: Option<&Path>,
     recheck: impl FnOnce() -> Result<tokio::sync::RwLockReadGuard<'static, ()>, String>,
 ) -> Result<String, String> {
+    let MessageLocator { chat, id, time } = message;
     let container = data_dir().ok_or(READ_ERROR)?;
     let attachment = lookup(&*open(data)?, chat, &[id])?
         .remove(&id)

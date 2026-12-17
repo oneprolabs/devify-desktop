@@ -22,17 +22,19 @@ fn date_limited_whatsapp_backfill_reads_behind_empty_pages_and_preserves_progres
         fixture.message(id, november(24) + id, "");
     }
     fixture.db.execute_batch("COMMIT").unwrap();
-    let scope = ["chat@g.us".to_string()];
+    let chat = "chat@g.us";
     let preview = |since, until, selection: &BTreeMap<_, _>| {
         prepare_whatsapp_upload(
             &fixture.data,
             &fixture.owner.account_id,
             &fixture.owner.space_id,
-            &fixture.owner.base_url,
-            &scope,
-            since,
-            until,
-            selection,
+            &settings::UploadScope {
+                usernames: vec![chat.into()],
+                since,
+                until,
+                base_url: fixture.owner.base_url.clone(),
+                message_selection: selection.clone(),
+            },
             "text",
         )
     };
@@ -89,7 +91,7 @@ fn date_limited_whatsapp_backfill_reads_behind_empty_pages_and_preserves_progres
         .cursors
         .entry(fixture.owner.account_id.clone())
         .or_default()
-        .insert(scope[0].clone(), cursor);
+        .insert(chat.into(), cursor);
     let before = serde_json::to_value(&value.sync).unwrap();
     value.upload_queue.push(settings::UploadJob {
         account_id: fixture.owner.account_id.clone(),
@@ -132,16 +134,16 @@ fn automatic_repair_pages_past_empty_rows_and_stops_at_the_frozen_cursor() {
     let first = whatsapp::history_repair_page(
         &fixture.data, "chat@g.us", Some(day), None, upper, None, 2,
     ).unwrap();
-    assert!(first.0.is_empty());
-    assert_eq!(first.1.as_ref().unwrap().local_id, 3);
+    assert!(first.messages.is_empty());
+    assert_eq!(first.next.as_ref().unwrap().local_id, 3);
     let second = whatsapp::history_repair_page(
-        &fixture.data, "chat@g.us", Some(day), None, upper, first.1, 3,
+        &fixture.data, "chat@g.us", Some(day), None, upper, first.next, 3,
     ).unwrap();
     assert_eq!(
-        second.0.iter().map(|(key, row)| (key.as_str(), row.local_id)).collect::<Vec<_>>(),
+        second.messages.iter().map(|(key, row)| (key.as_str(), row.local_id)).collect::<Vec<_>>(),
         [("srv:M4", 4), ("srv:M5", 5)],
     );
-    assert!(second.1.is_none());
+    assert!(second.next.is_none());
 }
 
 
@@ -158,6 +160,6 @@ fn removed_whatsapp_chat_does_not_block_other_backups() {
     let page = whatsapp::history_repair_page(
         &fixture.data, "deleted@g.us", None, None, (time, 1), None, 2,
     ).unwrap();
-    assert!(page.0.is_empty());
-    assert!(page.1.is_none());
+    assert!(page.messages.is_empty());
+    assert!(page.next.is_none());
 }
