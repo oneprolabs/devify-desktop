@@ -67,6 +67,20 @@ the local row and cloud message key. It never advances the live cursor.
 A duplicate message receipt and an accepted media item with a matching
 digest are required before retiring a gap.
 
+Before scheduling an image, file or video repair, the coordinator checks one
+authorized message against the local media cache. A missing file remains
+unconfirmed. No upload job is created. After at least 15 minutes the coordinator
+can check the modification times of the relevant month directories. It looks up
+the message again when those directories change or after seven days. A change
+to an existing file may not update the directory timestamp. The weekly lookup
+covers that case. Local absence does not establish expiration on WeChat.
+
+Temporary read and decode failures back off independently, up to one day.
+Rechecking the source retains those timers. An explicitly retried unconfirmed
+server binding may run again. Existing authorization and permission alerts
+remain visible. Diagnostic events report the failure category without paths,
+conversation names or message contents.
+
 History checks use the selected conversations, saved initial ranges (seven
 days if absent) and confirmed cursor time. A custom end date limits only
 the initial export. If the original cursor falls after that date, the next

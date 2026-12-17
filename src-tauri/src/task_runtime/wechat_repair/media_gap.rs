@@ -26,7 +26,14 @@ impl Gap {
             retry_at: 0,
             attempts: 0,
             original_until: None,
+            missing: None,
+            decode_failed: false,
         }
+    }
+
+    pub(crate) fn with_decode_failure(mut self, failed: bool) -> Self {
+        self.decode_failed = failed;
+        self
     }
 
     // Freeze the selection before sending, never from settings at receipt time.
@@ -108,7 +115,16 @@ impl Work {
                 && part["upload_item_path"].is_string()
         });
         let [part] = p.parts.as_slice() else {
-            return Err("附件暂不可读，稍后自动重试。".into());
+            let decode = p
+                .wechat_missing
+                .iter()
+                .any(|other| gap.same(other) && other.decode_failed);
+            return Err(if decode {
+                local::DECODE
+            } else {
+                local::UNAVAILABLE
+            }
+            .into());
         };
         p.media_files
             .retain(|(path, _)| part["upload_item_path"] == *path);

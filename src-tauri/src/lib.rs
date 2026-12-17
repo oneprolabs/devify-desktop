@@ -1817,10 +1817,8 @@ fn prepare_upload_scoped(
             // Voice transcripts are still text; don't resolve message attachments in text mode.
             raw.retain(|message| message.kind & 0xffff == 34);
         }
-        let keys = include_images
-            .then(|| media::resolve_image_keys(media_root, &query::md5_hex(&session.username)))
-            .flatten();
-        let report = media::resolve(media_root, &session.username, &raw, keys.as_ref());
+        // Upload decoding resolves keys from the selected files. No preview scan is needed.
+        let report = media::resolve(media_root, &session.username, &raw, None);
         if include_images {
         for item in report.items.iter().filter(|item| item.kind == "image") {
             let resource_hash = (use_resource_index && ambiguous_local_ids.contains(&item.local_id))
@@ -1845,7 +1843,9 @@ fn prepare_upload_scoped(
                 .map(|path| media_root.join(path))
                 .collect::<Vec<_>>();
             let message_key = message_keys.get(&(item.source_shard.clone(), item.local_id, item.time)).ok_or("无法匹配图片所属消息。")?.clone();
-            let decoded = media::decode_for_upload(media_root, &sources).ok();
+            let result = media::decode_for_upload(media_root, &sources);
+            let decode_failed = matches!(result, Err(media::UploadImageError::Decode));
+            let decoded = result.ok();
             if let Some((bytes, kind)) = decoded.filter(|(bytes,_)|media_budget.saturating_add(bytes.len() as u64)<=ATTACHMENT_TOTAL_LIMIT_BYTES) {
                 media_budget+=bytes.len() as u64;
                 let digest = hex::encode(sha2::Sha256::digest(&bytes));
@@ -1866,7 +1866,7 @@ fn prepare_upload_scoped(
                 wechat_attachment_gap = attachment_index.and_then(config_runtime::WechatAttachmentIndexRead::issue);
                 wechat_missing.push(task_runtime::wechat_repair::Gap::new(
                     &session.username, item, &message_key, wechat_attachment_gap,
-                ));
+                ).with_decode_failure(decode_failed));
                 parts.push(serde_json::json!({
                     "conversation_id": session.username,
                     "message_key": message_key,
@@ -3284,7 +3284,12 @@ async fn devify_upload_wechat(
         .map_err(|e| format!("准备上传失败：{e}"))??
     };
     if let Some(work) = &job_snapshot.wechat_repair {
-        work.limit_package(&mut prepared)?;
+        if let Err(error) = work.limit_package(&mut prepared) {
+            if let Some(reason) = task_runtime::wechat_repair::local_wait_reason(&error) {
+                trace.finish(Outcome::Waiting, reason);
+            }
+            return Err(error);
+        }
     }
     for gap in &mut prepared.wechat_missing {
         gap.remember_range(&current_settings, &owner);

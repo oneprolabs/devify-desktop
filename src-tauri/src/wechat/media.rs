@@ -162,6 +162,12 @@ fn decode_full(source: &Path, keys: &image_key::ResolvedKeys, allow_wxam: bool) 
     Ok((decoded.bytes, decoded.kind))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum UploadImageError {
+    Read,
+    Decode,
+}
+
 /// Decode one of the resolved image sources for the upload package.
 ///
 /// The returned bytes are a browser-safe PNG/JPEG payload rather than WeChat's
@@ -171,12 +177,12 @@ fn decode_full(source: &Path, keys: &image_key::ResolvedKeys, allow_wxam: bool) 
 pub fn decode_for_upload(
     account_dir: &Path,
     sources: &[PathBuf],
-) -> Result<(Vec<u8>, String), String> {
+) -> Result<(Vec<u8>, String), UploadImageError> {
     let root = account_dir
         .canonicalize()
-        .map_err(|e| format!("无法定位账号目录：{e}"))?;
+        .map_err(|_| UploadImageError::Read)?;
     let mut keys: Option<image_key::ResolvedKeys> = None;
-    let mut last_error = String::from("没有可用的图片文件。");
+    let mut last_error = UploadImageError::Read;
     for path in sources {
         let Ok(source) = path.canonicalize() else {
             continue;
@@ -198,12 +204,12 @@ pub fn decode_for_upload(
             keys = image_key::resolve(account_dir, &raw);
         }
         let Some(resolved) = keys.as_ref() else {
-            last_error = "没有找到本账号的图片密钥。".into();
+            last_error = UploadImageError::Decode;
             continue;
         };
         match decode_full(&source, resolved, true) {
             Ok(decoded) => return Ok(decoded),
-            Err(error) => last_error = error,
+            Err(_) => last_error = UploadImageError::Decode,
         }
     }
     Err(last_error)
@@ -274,7 +280,7 @@ pub fn make_preview(
     Ok(target)
 }
 
-fn month_of(timestamp: i64) -> String {
+pub(crate) fn month_of(timestamp: i64) -> String {
     Local
         .timestamp_opt(timestamp, 0)
         .single()

@@ -70,6 +70,8 @@ fn gap() -> Gap {
         retry_at: 0,
         attempts: 0,
         original_until: None,
+        missing: None,
+        decode_failed: false,
     }
 }
 
@@ -574,4 +576,89 @@ fn identity_pages_resume_without_decoding_bodies_or_counting_excluded_rows() {
         }
     }
     assert_eq!(ids.len(), 1000);
+}
+
+#[test]
+fn missing_image_waits_for_a_directory_change_or_weekly_recheck() {
+    let data = tempfile::tempdir().unwrap();
+    let cache = data.path().join("cache-db");
+    let dir = cache.join("message");
+    std::fs::create_dir_all(&dir).unwrap();
+    let hash = query::md5_hex("chat");
+    let db = rusqlite::Connection::open(dir.join("message_0.db")).unwrap();
+    db.execute_batch(&format!("CREATE TABLE Msg_{hash}(local_id INTEGER,server_id INTEGER,create_time INTEGER,message_content TEXT,local_type INTEGER);
+        INSERT INTO Msg_{hash} VALUES(1,2,100,'<img length=\"1000\"/>',3);")).unwrap();
+    let root = data.path();
+    let mut part = gap();
+    let now = 2000;
+    assert!(!part.probe(root, &cache, now).unwrap());
+    assert!(part.missing.is_some());
+    assert!(part.retry_at > now);
+    let mut part: Gap = serde_json::from_slice(&serde_json::to_vec(&part).unwrap()).unwrap();
+    // No lookup against the source database while directory stamps are stable.
+    let offline = root.join("offline");
+    assert!(!part.probe(root, &offline, now + 900).unwrap());
+    assert!(part.probe(root, &offline, now + FULL_INTERVAL).is_err());
+    let thumbs = root
+        .join("cache")
+        .join(media::month_of(100))
+        .join("Message")
+        .join(hash)
+        .join("Thumb");
+    std::fs::create_dir_all(&thumbs).unwrap();
+    std::fs::write(thumbs.join("1_100_thumb.jpg"), b"\xff\xd8\xff").unwrap();
+    assert!(part.probe(root, &cache, now + 1800).unwrap());
+    assert!(part.missing.is_none());
+}
+
+#[test]
+fn local_waits_are_silent_and_source_rechecks_keep_backoff() {
+    for error in [local::UNAVAILABLE, local::DECODE] {
+        let (mut s, owner) = fixture();
+        let job = queued(&owner);
+        edit(&mut s, &owner).gaps.push(gap());
+        s.upload_queue.push(job.clone());
+        assert!(defer_unsent(&mut s, &owner, &job.id, error));
+        let before = ledger(&s, &owner).unwrap().gaps[0].clone();
+        assert_eq!(before.attempts, 1);
+        assert!(before.retry_at > Utc::now().timestamp());
+        assert_eq!(before.decode_failed, error == local::DECODE);
+        assert_eq!(snapshot(&s, &owner).unwrap()["phase"], "partial");
+        request(&mut s, &owner);
+        on_scan(&mut s, &owner, true);
+        assert_eq!(ledger(&s, &owner).unwrap().gaps[0], before);
+        edit(&mut s, &owner).error = Some("服务端未确认原消息的附件绑定。".into());
+        assert_eq!(snapshot(&s, &owner).unwrap()["phase"], "failed");
+    }
+}
+
+#[test]
+fn legacy_missing_status_is_quiet_but_unconfirmed_binding_needs_explicit_retry() {
+    let (mut s, owner) = fixture();
+    let mut legacy = json!(gap());
+    legacy.as_object_mut().unwrap().remove("missing");
+    legacy.as_object_mut().unwrap().remove("decode_failed");
+    let mut part: Gap = serde_json::from_value(legacy).unwrap();
+    assert!(part.missing.is_none());
+    assert!(!part.decode_failed);
+    part.retry_at = i64::MAX;
+    let state = edit(&mut s, &owner);
+    state.error = Some(local::UNAVAILABLE.into());
+    state.gaps.push(part);
+    assert_eq!(snapshot(&s, &owner).unwrap()["phase"], "partial");
+    on_scan(&mut s, &owner, true);
+    assert_eq!(ledger(&s, &owner).unwrap().gaps[0].retry_at, i64::MAX);
+    request(&mut s, &owner);
+    assert_eq!(ledger(&s, &owner).unwrap().gaps[0].retry_at, 0);
+}
+
+#[test]
+fn temporary_attachment_backoff_saturates_without_overflow() {
+    let mut part = gap();
+    for _ in 0..300 {
+        part.backoff(1000);
+        assert!(part.retry_at <= 1000 + CHECK_INTERVAL);
+    }
+    assert_eq!(part.retry_at, 1000 + CHECK_INTERVAL);
+    assert_eq!(part.attempts, u8::MAX);
 }
