@@ -12,6 +12,7 @@ mod pace;
 use pace::Pace;
 use std::time::Duration;
 
+const BINDING_UNCONFIRMED: &str = "服务端未确认原消息的附件绑定。";
 const RETRY: i64 = 300;
 const CHECK_INTERVAL: i64 = 86400;
 const FULL_INTERVAL: i64 = 7 * CHECK_INTERVAL;
@@ -191,15 +192,19 @@ pub(crate) fn changed(
 }
 
 pub(crate) fn request(s: &mut AppSettings, owner: &UploadOwner) {
+    // Do not rearm a held receipt outside the currently authorized scope.
+    let retry: Vec<_> = ledger(s, owner)
+        .into_iter()
+        .flat_map(|state| state.gaps.iter().enumerate())
+        .filter_map(|(index, gap)| {
+            (gap.retry_at == i64::MAX && gap.allowed(s, owner)).then_some(index)
+        })
+        .collect();
     let r = edit(s, owner);
     r.requested = true;
     r.retry_at = 0;
-    // Only a rejected binding receipt needs explicit intervention. Preserve
-    // individual retry timers and missing-file watches across a source check.
-    for gap in &mut r.gaps {
-        if gap.retry_at == i64::MAX {
-            gap.retry_at = 0;
-        }
+    for index in retry {
+        r.gaps[index].retry_at = 0;
     }
     if let Some(src) = s.runtime.sources.get_mut(&owner.account_id) {
         src.last_run_at = None;
@@ -551,7 +556,6 @@ pub(crate) fn confirm(
             state.restored += before - state.gaps.len();
             state.error = None;
         } else {
-            state.error = Some("服务端未确认原消息的附件绑定。".into());
             if let Some(saved) = state.gaps.iter_mut().find(|g| g.same(&gap)) {
                 saved.retry_at = i64::MAX;
             }
@@ -573,7 +577,21 @@ pub(crate) fn snapshot(s: &AppSettings, owner: &UploadOwner) -> Option<serde_jso
     }
     let state = ledger(s, owner);
     let audit = state.and_then(|r| r.audit.as_ref());
-    let mut pending = state.map_or(0, |r| r.gaps.iter().filter(|g| g.allowed(s, owner)).count());
+    // A later scan can clear the transient error. The attachment itself
+    // remains held until the user retries or a matching receipt arrives.
+    let mut pending = 0;
+    let mut held = false;
+    if let Some(state) = state {
+        for gap in state.gaps.iter().filter(|gap| gap.allowed(s, owner)) {
+            pending += 1;
+            held |= gap.retry_at == i64::MAX;
+        }
+    }
+    let error = state
+        .and_then(|r| r.error.as_deref())
+        // Older builds also stored the binding warning in the shared error.
+        .filter(|e| *e != BINDING_UNCONFIRMED && local_wait_reason(e).is_none())
+        .or(held.then_some(BINDING_UNCONFIRMED));
     let mut parsing = 0;
     let mut failed = 0;
     let mut uploading = 0;
@@ -636,13 +654,7 @@ pub(crate) fn snapshot(s: &AppSettings, owner: &UploadOwner) -> Option<serde_jso
         || s.backup.mode == "manual"
     {
         "paused"
-    } else if failed > 0
-        || state.is_some_and(|r| {
-            r.error
-                .as_deref()
-                .is_some_and(|e| local_wait_reason(e).is_none())
-        })
-    {
+    } else if failed > 0 || error.is_some() {
         "failed"
     } else if parsing > 0 {
         "parsing"
@@ -673,7 +685,7 @@ pub(crate) fn snapshot(s: &AppSettings, owner: &UploadOwner) -> Option<serde_jso
         "failed":failed,
         "parsing":parsing,
         "uploading":uploading+waiting,
-        "error":state.and_then(|r|r.error.as_deref()),
+        "error":error,
     }))
 }
 

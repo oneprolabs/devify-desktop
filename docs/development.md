@@ -76,8 +76,10 @@ to an existing file may not update the directory timestamp. The weekly lookup
 covers that case. Local absence does not establish expiration on WeChat.
 
 Temporary read and decode failures back off independently, up to one day.
-Rechecking the source retains those timers. An explicitly retried unconfirmed
-server binding may run again. Existing authorization and permission alerts
+Rechecking the source retains those timers. An unconfirmed binding keeps
+its retry action across scans and restarts. Only held attachments in the
+current backup scope are released by an explicit retry. A verified receipt
+clears the matching gap. Existing authorization and permission alerts
 remain visible. Diagnostic events report the failure category without paths,
 conversation names or message contents.
 

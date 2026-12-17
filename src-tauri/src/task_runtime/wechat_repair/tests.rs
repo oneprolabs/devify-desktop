@@ -115,6 +115,10 @@ fn only_a_verified_duplicate_with_the_same_archive_can_clear_a_gap() {
         "items":[{"path":format!("media/images/{}.jpg","a".repeat(64)),"size":50,"sha256":"a".repeat(64),"status":"pending"}]});
     confirm(&mut s, &owner, 1, &receipt);
     assert_eq!(snapshot(&s, &owner).unwrap()["attachments"], 1);
+    on_scan(&mut s, &owner, true);
+    let progress = snapshot(&s, &owner).unwrap();
+    assert_eq!(progress["phase"], "failed");
+    assert_eq!(progress["error"], "服务端未确认原消息的附件绑定。");
     receipt["archive_sha256"] = json!("archive");
     confirm(&mut s, &owner, 1, &receipt);
     assert_eq!(ledger(&s, &owner).unwrap().gaps.len(), 1);
@@ -123,6 +127,7 @@ fn only_a_verified_duplicate_with_the_same_archive_can_clear_a_gap() {
     confirm(&mut s, &owner, 1, &receipt);
     assert_eq!(snapshot(&s, &owner).unwrap()["attachments"], 0);
     assert_eq!(snapshot(&s, &owner).unwrap()["restored"], 1);
+    assert!(snapshot(&s, &owner).unwrap()["error"].is_null());
     assert_eq!(s.sync.cursors[&owner.account_id]["chat"].time, 300);
 }
 
@@ -627,7 +632,7 @@ fn local_waits_are_silent_and_source_rechecks_keep_backoff() {
         request(&mut s, &owner);
         on_scan(&mut s, &owner, true);
         assert_eq!(ledger(&s, &owner).unwrap().gaps[0], before);
-        edit(&mut s, &owner).error = Some("服务端未确认原消息的附件绑定。".into());
+        edit(&mut s, &owner).error = Some("历史补传记录缺失，请重新核对。".into());
         assert_eq!(snapshot(&s, &owner).unwrap()["phase"], "failed");
     }
 }
@@ -641,15 +646,20 @@ fn legacy_missing_status_is_quiet_but_unconfirmed_binding_needs_explicit_retry()
     let mut part: Gap = serde_json::from_value(legacy).unwrap();
     assert!(part.missing.is_none());
     assert!(!part.decode_failed);
-    part.retry_at = i64::MAX;
     let state = edit(&mut s, &owner);
     state.error = Some(local::UNAVAILABLE.into());
-    state.gaps.push(part);
+    state.gaps.push(part.clone());
     assert_eq!(snapshot(&s, &owner).unwrap()["phase"], "partial");
+    part.retry_at = i64::MAX;
+    edit(&mut s, &owner).gaps[0] = part;
+    let mut s: AppSettings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    assert_eq!(snapshot(&s, &owner).unwrap()["phase"], "failed");
     on_scan(&mut s, &owner, true);
     assert_eq!(ledger(&s, &owner).unwrap().gaps[0].retry_at, i64::MAX);
     request(&mut s, &owner);
     assert_eq!(ledger(&s, &owner).unwrap().gaps[0].retry_at, 0);
+    assert_eq!(snapshot(&s, &owner).unwrap()["phase"], "waiting");
+    assert!(snapshot(&s, &owner).unwrap()["error"].is_null());
 }
 
 #[test]
@@ -661,4 +671,26 @@ fn temporary_attachment_backoff_saturates_without_overflow() {
     }
     assert_eq!(part.retry_at, 1000 + CHECK_INTERVAL);
     assert_eq!(part.attempts, u8::MAX);
+}
+
+#[test]
+fn retry_only_releases_held_attachments_in_scope() {
+    let (mut s, owner) = fixture();
+    let mut held = gap();
+    held.retry_at = i64::MAX;
+    let mut excluded = held.clone();
+    excluded.reference.time = 49;
+    let state = edit(&mut s, &owner);
+    state.gaps = vec![held, excluded];
+    state.error = Some(BINDING_UNCONFIRMED.into());
+    let progress = snapshot(&s, &owner).unwrap();
+    assert_eq!(progress["attachments"], 1);
+    assert_eq!(progress["phase"], "failed");
+    request(&mut s, &owner);
+    let gaps = &ledger(&s, &owner).unwrap().gaps;
+    assert_eq!(gaps[0].retry_at, 0);
+    assert_eq!(gaps[1].retry_at, i64::MAX);
+    let progress = snapshot(&s, &owner).unwrap();
+    assert_eq!(progress["phase"], "waiting");
+    assert!(progress["error"].is_null());
 }

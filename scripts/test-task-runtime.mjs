@@ -108,3 +108,12 @@ tree = render();
 assert.match(text(tree), /消息库读取失败/);
 await all(tree).find(node => node.props?.children === '重新检查').props.onAction();
 assert.equal(calls.at(-1), 'wechat_backup_retry');
+
+progress.error = '服务端未确认原消息的附件绑定。';
+tree = render();
+assert.match(text(tree), /服务端未确认原消息的附件绑定/);
+await all(tree).find(node => node.props?.children === '重新检查').props.onAction();
+assert.equal(calls.at(-1), 'wechat_backup_retry');
+progress.phase = 'waiting';
+progress.error = null;
+assert.doesNotMatch(text(render()), /未确认原消息的附件绑定|重新检查/);
