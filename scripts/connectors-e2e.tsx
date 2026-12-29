@@ -29,10 +29,12 @@ const localSnapshot = query.has('local-chat')
 const wx = 'e2e-wechat', wa = '10000000000@s.whatsapp.net';
 const accounts = [{id:wx,source:'wechat',modified_at:100},{id:wa,source:'whatsapp',modified_at:99}];
 const largeCount = Number(query.get('large')) || 0;
+const pendingOverview = query.has('pending-overview');
 const catalogCache = new Map<string, any[]>();
 const catalog = (account: string) => {
  if (localSnapshot) return localSnapshot.sessions[account] ?? [];
- if (!catalogCache.has(account)) catalogCache.set(account, Array.from({length:largeCount || (query.has('chat')?query.has('long')?275:125:45)},(_,i)=>({username:`${account}-chat-${i}`,display:`${account===wa?'WA':'微信'}测试${i%2?'私聊':'群聊'} ${i+1}`,is_group:i%2===0,last_time:1795000000-i*300,member_count:null,preview:null,unread:0})));
+ const size = pendingOverview ? (account === wx ? 5001 : 52) : largeCount || (query.has('chat') ? query.has('long') ? 275 : 125 : 45);
+ if (!catalogCache.has(account)) catalogCache.set(account, Array.from({length:size},(_,i)=>({username:`${account}-chat-${i}`,display:`${account===wa?'WA':'微信'}测试${i%2?'私聊':'群聊'} ${i+1}`,is_group:i%2===0,last_time:1795000000-i*300,member_count:null,preview:null,unread:0})));
  return catalogCache.get(account)!;
 };
 const capture = {pending:false,needs_cleanup:false,stage:'idle',transaction_id:null,wechat_official:true,wechat_ad_hoc:false,platform_supported:!intel,lldb_available:true,user_can_write:true,sip_disabled:true,os_version:intel?'12.7.6':'15.7',arch:intel?'x86_64':'aarch64',recovery_error_code:null,resume_available:false};
@@ -46,6 +48,7 @@ const state = {
  permission:query.get('permission')!=='denied', keys:query.has('fresh')?0:1,
  capture, failNextSave:false, saveDelay:0, opened:0, whatsappError:'', accounts,
  chatPageError:'', chatPageAccount:'', chatBadgeDelay:0,
+ pending: { wechat: [1, 50, 201, 1001, 3000, 5000, 5001], unchecked: 5000, revision: 1, failContinuation: false },
  chatSessionPreviews:{} as Record<string,{preview:string|null;last_time:number}>,
  chatMessageOverrides:{} as Record<string,any[]>,
  avatarColor:'gray', holdAvatarRead:false, avatarReadResolvers:[] as Array<() => void>,
@@ -302,6 +305,29 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
     if(args.focusUsernames)return all.filter(s=>args.focusUsernames.includes(s.username));
     return all.slice(args.offset??0,(args.offset??0)+(args.limit??50));
    }
+   case 'chat_pending_sessions': {
+    const { accountId, limit, offset = 0, search = '' } = args;
+    if (!Number.isInteger(limit) || limit < 0 || limit > 100) throw Error('Invalid pending overview page size');
+    if (pendingOverview && accountId === wx && offset > 0 && state.pending.failContinuation) throw Error('Synthetic pending page unavailable');
+    const selected = new Set(state.settings.chat.allowed_usernames[accountId] ?? []);
+    const isPrimary = pendingOverview && accountId === wx;
+    const inFixtureSpace = state.settings.devify.active_space_id === 'e2e-space';
+    const unchecked = isPrimary && inFixtureSpace ? state.pending.unchecked : 0;
+    const indices = pendingOverview
+      ? !inFixtureSpace ? [] : isPrimary ? unchecked === selected.size ? [] : state.pending.wechat : [52]
+      : query.has('chat') && !localSnapshot ? [1, 2] : [];
+    const rows = indices.map(i => catalog(accountId)[i - 1]).filter(session => session && selected.has(session.username));
+    const keyword = search.trim().toLowerCase();
+    const matches = rows.filter(session => `${session.display} ${session.username}`.toLowerCase().includes(keyword));
+    const end = offset + limit;
+    return {
+     selected_count: selected.size, pending_count: rows.length, unchecked_count: unchecked,
+     complete: unchecked === 0, revision: `${state.pending.revision}`, next_offset: limit > 0 && end < matches.length ? end : null,
+     list: clone(matches.slice(offset, end).map(session => ({
+      session, badge: { username: session.username, state: pendingOverview || session === rows[1] ? 'pending' : 'local', new_messages: !pendingOverview && session === rows[1] ? 3 : 0 },
+     }))),
+    };
+   }
    case 'wechat_catalog_dates':return [['2026-11-18',2],['2026-11-17',1]];
    case 'wechat_scan':return {roots:['/e2e'],skipped:[],accounts:(localSnapshot?state.accounts:[{id:wx}]).map(account=>({id:account.id,dir:'/e2e',db_count:1,encrypted_count:1,total_bytes:1024,modified_at:100,dbs:[{rel:'test.db',path:'/e2e/test.db',size:1024,encrypted:true,salt:'test',has_wal:false}]}))};
    case 'wechat_key_status':return {path:'/e2e/keys',stored:state.keys,keys:state.keys?(localSnapshot?state.accounts:[{id:wx}]).map(account=>({account:account.id,rel:'test.db',salt:'test',source:'e2e',verified_at:'2026-11-18',verified_secs:1795000000})):[]};
@@ -394,7 +420,7 @@ if (query.has('analysis-completion')) {
 }
 if(query.has('chat')) {
  state.settings.devify.active_space_id='e2e-space';
- state.settings.chat.allowed_usernames={[wx]:catalog(wx).map(s=>s.username),[wa]:catalog(wa).map(s=>s.username)};
+ state.settings.chat.allowed_usernames={[wx]:catalog(wx).slice(0, pendingOverview ? 5000 : undefined).map(s=>s.username),[wa]:catalog(wa).map(s=>s.username)};
 }
 if (query.has('avatar-refresh')) {
  state.chatMessageOverrides[wx] = Array.from({length:101}, (_, index) => {

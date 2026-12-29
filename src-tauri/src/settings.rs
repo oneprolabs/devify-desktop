@@ -859,6 +859,51 @@ pub fn path(app_data: &Path) -> std::path::PathBuf {
 
 pub fn load(app_data: &Path) -> Result<AppSettings, String> {
     if let Some(state) = crate::task_store::load(app_data)? { return Ok(state); }
+    load_legacy(app_data)
+}
+
+/// Policy/identity checks only. Deliberately cannot become a saveable AppSettings.
+pub(crate) struct ReadPolicy(AppSettings);
+
+impl ReadPolicy {
+    pub(crate) fn from_snapshot(value: AppSettings) -> Self {
+        Self(value)
+    }
+
+    pub(crate) fn local_owner(&self, app_data: &Path, account: &str) -> Result<UploadOwner, String> {
+        crate::config_runtime::local_owner(app_data, &self.0, account)
+    }
+
+    pub(crate) fn bound_owner(&self, account: &str) -> Option<&UploadOwner> {
+        self.0.runtime.sources.get(account)
+            .and_then(|source| source.owner.as_ref())
+            .or_else(|| self.0.sync.owners.get(account))
+    }
+
+    pub(crate) fn connectors(&self) -> &ConnectorSettings {
+        &self.0.connectors
+    }
+
+    pub(crate) fn browse_names(&self, account: &str) -> Vec<String> {
+        crate::config_runtime::browse_names(&self.0, account)
+    }
+
+    pub(crate) fn revisions(&self, account: &str) -> (u64, u64) {
+        (
+            self.0.user_settings_revision,
+            self.0.runtime.sources.get(account).map_or(0, |source| source.confirmed_revision),
+        )
+    }
+}
+
+pub(crate) fn load_policy(app_data: &Path) -> Result<ReadPolicy, String> {
+    if let Some(value) = crate::task_store::load_policy(app_data)? {
+        return Ok(value);
+    }
+    load_legacy(app_data).map(ReadPolicy)
+}
+
+fn load_legacy(app_data: &Path) -> Result<AppSettings, String> {
     let file = path(app_data);
     if !file.exists() {
         return Ok(AppSettings::default());
@@ -910,7 +955,7 @@ pub fn save(app_data: &Path, settings: &AppSettings) -> Result<(), String> {
     store_base_url(&mut updated);
     let _identity = identity_write_guard(&current, &updated)?;
     assign_revisions(&current, &mut updated)?;
-    save_unlocked(app_data, &current, &updated)?;
+    save_unlocked(app_data, &current, &mut updated)?;
     if _identity.is_some() { crate::desktop_credentials::advance_generation_locked()?; }
     Ok(())
 }
@@ -925,7 +970,7 @@ pub fn update(app_data: &Path, mutate: impl FnOnce(&mut AppSettings) -> Result<(
     validate(&updated)?;
     let _identity = identity_write_guard(&current, &updated)?;
     assign_revisions(&current, &mut updated)?;
-    save_unlocked(app_data, &current, &updated)?;
+    save_unlocked(app_data, &current, &mut updated)?;
     if _identity.is_some() { crate::desktop_credentials::advance_generation_locked()?; }
     Ok(updated)
 }
@@ -948,7 +993,7 @@ pub(crate) fn update_identity(app_data: &Path, mutate: impl FnOnce(&mut AppSetti
     validate(&updated)?;
     let changed = identity_changed(&current, &updated);
     assign_revisions(&current, &mut updated)?;
-    save_unlocked(app_data, &current, &updated)?;
+    save_unlocked(app_data, &current, &mut updated)?;
     if changed { crate::desktop_credentials::advance_generation_locked()?; }
     Ok(updated)
 }
@@ -999,8 +1044,8 @@ fn store_base_url(settings: &mut AppSettings) {
     settings.devify.base_url = stored_base_url(&settings.devify.base_url);
 }
 
-fn save_unlocked(app_data: &Path, previous: &AppSettings, updated: &AppSettings) -> Result<(), String> {
-    crate::task_store::save(app_data, updated)?;
+fn save_unlocked(app_data: &Path, previous: &AppSettings, updated: &mut AppSettings) -> Result<(), String> {
+    crate::task_store::save(app_data, previous, updated)?;
     // The SQLite transaction above is authoritative. The JSON copy is only a
     // compatibility mirror; failure to refresh it must not replay committed tasks.
     if previous.user_settings_revision != updated.user_settings_revision || !path(app_data).exists() {

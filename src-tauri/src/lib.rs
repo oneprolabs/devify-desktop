@@ -4527,6 +4527,8 @@ async fn sign_out_local_session(data: &Path) -> Result<Option<(String, desktop_c
     // fails its compare-and-set even when the lease could not be drained in time.
     desktop_credentials::clear_with_identity_lock(data)?;
     drop(identity);
+    chat::session_pages::clear(data);
+    commands::chat::pending::clear(data);
     settings::update(data,|s|{s.runtime.logout_pending=false;Ok(())})?;
     Ok(base.and_then(|base| stored.map(|credentials| (base, credentials))))
 }
@@ -7541,6 +7543,7 @@ pub fn run() {
             commands::chat::remote::chat_remote_image,
             commands::chat::local::chat_sessions,
             wechat_upload_state,
+            commands::chat::pending::chat_pending_sessions,
             commands::chat::local::wechat_avatars,
             commands::chat::local::wechat_account_profile,
             commands::chat::local::wechat_session_catalog,

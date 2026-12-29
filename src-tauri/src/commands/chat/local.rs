@@ -8,7 +8,7 @@ use crate::wechat::{
 use crate::{app_data, config_runtime, settings, task_store, whatsapp};
 use serde::Serialize;
 use sha2::Digest;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use tauri::AppHandle;
 
 #[tauri::command]
@@ -27,61 +27,93 @@ pub(crate) async fn chat_sessions(
         .map_err(|e| e.to_string())?;
     validate_account_id(&account_id)?;
     let data = app_data(&app);
-    let value = settings::load(&data)?;
-    let principal = config_runtime::local_owner(&data, &value, &account_id)?;
-    if value
-        .runtime
-        .sources
-        .get(&account_id)
-        .and_then(|s| s.owner.as_ref())
-        .or_else(|| value.sync.owners.get(&account_id))
-        .is_some_and(|old| !config_runtime::same_principal(old, &principal))
-    {
-        return Ok(Vec::new());
-    }
+    let generation = crate::desktop_credentials::generation()?;
+    let value = settings::load_policy(&data)?;
+    let principal = value.local_owner(&data, &account_id)?;
+    let offset = offset.unwrap_or(0);
     let wa = whatsapp::is_account(&account_id);
+    let enabled = if wa {
+        value.connectors().whatsapp_enabled
+    } else {
+        value.connectors().wechat_enabled
+    };
+    if !enabled
+        || value.bound_owner(&account_id)
+            .is_some_and(|old| !config_runtime::same_principal(old, &principal))
+    {
+        return if offset > 0 && page_token.is_some() {
+            Err(session_pages::EXPIRED.into())
+        } else {
+            Ok(Vec::new())
+        };
+    }
     if wa {
-        if !value.connectors.whatsapp_enabled { return Ok(Vec::new()); }
         require_whatsapp_account(&account_id)?;
-    } else if !value.connectors.wechat_enabled {
-        return Ok(Vec::new());
     }
     let cache = decrypt::cache_dir(&data, &account_id);
     let limit = limit.unwrap_or(50).clamp(1, 100);
-    let offset = offset.unwrap_or(0);
     if let Some(token) = page_token {
         if focus_username.is_some() || focus_usernames.is_some() {
             return Err(session_pages::EXPIRED.into());
         }
-        let revision = (value.user_settings_revision, value.runtime.sources.get(&account_id)
-            .map_or(0, |source| source.confirmed_revision));
+        let revision = value.revisions(&account_id);
         return tauri::async_runtime::spawn_blocking(move || {
-            let page = session_pages::page(data.clone(), principal, token, revision, offset, limit, || {
-                let allowed: HashSet<_> = config_runtime::browse_names(&value, &account_id).into_iter().collect();
-                if allowed.is_empty() { return Ok(Vec::new()); }
-                let mut catalog = if wa { whatsapp::session_catalog(&data)? } else { query::session_catalog(&cache)? };
-                catalog.retain(|row| allowed.contains(&row.username));
-                Ok(catalog)
-            })?;
+            let ids = session_pages::page(
+                data.clone(),
+                principal,
+                token,
+                revision,
+                offset,
+                limit,
+                || {
+                    let allowed: HashSet<_> = value.browse_names(&account_id)
+                        .into_iter()
+                        .collect();
+                    if allowed.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let mut catalog = if wa {
+                        whatsapp::session_catalog(&data)?
+                    } else {
+                        query::session_catalog(&cache)?
+                    };
+                    catalog.retain(|row| allowed.contains(&row.username));
+                    Ok(catalog)
+                },
+            )?;
             // The owner and both scope revisions were checked before admitting
             // this page; no need to rebuild the full whitelist for each offset.
-            let wanted = page.iter().map(|row| row.username.clone()).collect::<HashSet<_>>();
-            if wanted.is_empty() { return Ok(page); }
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let wanted: HashSet<_> = ids.iter().cloned().collect();
             // A bounded query reads the current presentation of the frozen IDs.
             let details = if wa {
                 whatsapp::sessions_page(&data, &wanted, limit, 0)?
             } else if cache.join("session/session.db").exists() {
-                if wanted.iter().any(|name| name.ends_with("@qy_g") || name.ends_with("@qy_u")) {
+                if wanted
+                    .iter()
+                    .any(|name| name.ends_with("@qy_g") || name.ends_with("@qy_u"))
+                {
                     let _ = decrypt::prepare_business_cache(&data, &account_id, false);
                 }
                 query::sessions_page(&cache, Some(&wanted), Some(limit), 0)?
-            } else { Vec::new() };
-            let mut details: HashMap<_, _> = details.into_iter().map(|row| (row.username.clone(), row)).collect();
-            Ok(page.into_iter().map(|row| details.remove(&row.username).unwrap_or(row)).collect())
-        }).await.map_err(|e| format!("读取会话失败：{e}"))?;
+            } else {
+                Vec::new()
+            };
+            let current = settings::load_policy(&data)?;
+            if current.revisions(&account_id) != revision
+                || crate::desktop_credentials::generation()? != generation
+                || (wa && require_whatsapp_account(&account_id).is_err())
+            {
+                return Err(session_pages::EXPIRED.into());
+            }
+            Ok(session_pages::present(ids, details, wa))
+        })
+        .await
+        .map_err(|e| format!("读取会话失败：{e}"))?;
     }
-    let mut allowed: HashSet<String> = config_runtime::browse_names(&value, &account_id)
-        .into_iter().collect();
+    let mut allowed: HashSet<String> = value.browse_names(&account_id).into_iter().collect();
     if let Some(name) = focus_username {
         allowed.retain(|v| v == &name);
     }

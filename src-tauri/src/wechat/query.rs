@@ -16,6 +16,7 @@ use chrono::{Local, TimeZone};
 use super::app_message::AppMessage;
 
 pub(crate) mod audit;
+pub(crate) mod pending;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionItem {

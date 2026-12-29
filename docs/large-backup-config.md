@@ -70,6 +70,11 @@ a live server merely for acceptance.
 
 ## P1: prioritization and performance evidence
 
+This section records the original P1 baseline (`ae70a4d`). The follow-up
+changes the restart hints, pending overview, roster cache, and checkpoint
+storage. See [#208 follow-up](issue-208-followup.md) for the current behavior
+and acceptance boundaries. The server contract above is unchanged.
+
 Normal scheduled runs check the source revision first, then read a session-only
 projection when it changes. WeChat reuses its guarded snapshot refresh, combining
 available last-message row ID, time, unread indicator and a bounded preview

@@ -22,6 +22,7 @@ use crate::settings;
 use crate::wechat::query::{CommunityInfo, MessageCursor, MessageItem, SearchHit, SearchReport, SearchSnippet, SessionItem};
 
 pub(crate) mod attachments;
+pub(crate) mod pending;
 
 /// Seconds between the Unix epoch and Core Data's reference date (2001-01-01 UTC).
 const CORE_DATA_EPOCH: i64 = 978_307_200;
