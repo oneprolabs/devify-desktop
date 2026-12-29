@@ -1374,7 +1374,7 @@ fn latest_position_from(conn: &Connection, chat: &str) -> Result<Option<(i64, i6
         .map_err(|error| format!("读取 WhatsApp 最新消息失败：{error}"))?;
     let row: Option<(f64, i64)> = statement
         .query_row([session_pk], |row| Ok((row.get(0)?, row.get(1)?)))
-        .ok();
+        .optional().map_err(|error| format!("读取 WhatsApp 最新消息失败：{error}"))?;
     Ok(row.map(|(time, id)| (core_data_time(time), id)))
 }
 

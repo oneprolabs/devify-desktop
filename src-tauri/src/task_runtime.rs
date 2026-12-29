@@ -1037,7 +1037,10 @@ async fn run_source_tick(
                 }
             }).await.map_err(|error| scan_error(error.to_string()))?;
             match heads {
-                Ok(heads) => activity.observe(heads, value.sync.cursors.get(account), value.sync.initial_progress.get(account)),
+                Ok(heads) => {
+                    activity.restore_checks(&data, &owner);
+                    activity.observe(&names, heads, value.sync.cursors.get(account), value.sync.initial_progress.get(account), value.chat.initial_ranges.get(account), stamp.as_deref());
+                }
                 Err(_) => stamp = None, // An unsupported/missing summary must not suppress the legacy deep pass.
             }
         }
@@ -1161,6 +1164,9 @@ async fn run_source_tick(
         }
         Ok(())
     })?;
+    // Failure to save a disposable hint repeats the probe after restart, but can
+    // never undo the committed task or count a message as uploaded.
+    let _ = activity.remember_empty(&data, &owner, &value, &selected, job.as_ref());
     activity.committed(use_live, &selected, job.as_ref(), value.sync.cursors.get(account));
     if activity.pending() || persisted.runtime.sources[account].scan_remaining > 0 || finishing {
         let busy = !use_live && activity::history_busy();
@@ -1265,12 +1271,9 @@ pub(super) fn plan_automatic_batch(
             .initial_ranges
             .get(&owner.account_id)
             .and_then(|v| v.get(name));
-        let position = progress.map(|p| p.position).or(cursor);
-        let since = match (position, range) {
-            (Some(position), _) => Some(position.time),
-            (None, Some(range)) => range.since,
-            (None, None) => Some(Utc::now().timestamp() - 7 * 86400),
-        };
+        let window = crate::chat::backup_checks::Window::new(cursor, progress, range);
+        let position = window.position;
+        let since = window.since(Utc::now().timestamp());
         let latest = if wa {
             whatsapp::latest_position(data, name)?
         } else {
@@ -1296,10 +1299,7 @@ pub(super) fn plan_automatic_batch(
         }
         let until = if cursor.is_none() {
             Some(
-                progress
-                    .and_then(|p| p.until)
-                    .or_else(|| range.and_then(|r| r.until))
-                    .unwrap_or(baseline.time.saturating_add(1)),
+                window.until.unwrap_or(baseline.time.saturating_add(1)),
             )
         } else {
             None

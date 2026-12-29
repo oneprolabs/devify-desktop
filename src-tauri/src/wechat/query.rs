@@ -5,7 +5,7 @@
 //! caller gets an explicit error instead of fabricated data.
 
 use md5::{Digest, Md5};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -1500,17 +1500,19 @@ pub fn latest_position(cache: &Path, username: &str) -> Result<Option<(i64, i64)
     let table = format!("Msg_{}", md5_hex(username));
     let mut newest: Option<(i64, i64)> = None;
     let mut found_table = false;
-    for shard in message_shards(cache) {
-        let Ok(conn) = open_readonly(&shard) else {
-            continue;
-        };
-        if !tables(&conn).iter().any(|t| t == &table) {
+    for shard in upload_message_shards(cache)? {
+        let conn = open_readonly(&shard)?;
+        let present = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [&table], |row| row.get::<_, bool>(0),
+        ).map_err(|e| format!("读取备份分片失败：{e}"))?;
+        if !present {
             continue;
         }
         found_table = true;
         let cols = columns(&conn, &table);
         let Some(create_time) = pick(&cols, &["create_time", "createTime", "timestamp"]) else {
-            continue;
+            return Err("备份消息库缺少时间字段，请检查本机记录后重试。".into());
         };
         let local = pick(&cols, &["local_id", "localId", "id"]).unwrap_or("rowid");
         let sql = format!(
@@ -1522,14 +1524,10 @@ pub fn latest_position(cache: &Path, username: &str) -> Result<Option<(i64, i64)
             quote(create_time),
             quote(local)
         );
-        let Ok(row) = conn.query_row(&sql, [], |row| {
+        let row = conn.query_row(&sql, [], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        }) else {
-            continue;
-        };
-        if newest.map_or(true, |current| (row.0, row.1) > current) {
-            newest = Some(row);
-        }
+        }).optional().map_err(|e| format!("读取备份消息位置失败：{e}"))?;
+        newest = newest.max(row);
     }
     if !found_table {
         return Err(format!(

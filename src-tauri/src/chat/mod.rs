@@ -1,5 +1,6 @@
 //! Shared chat access policy and the process-wide local-read budget.
 pub(crate) mod access;
+pub(crate) mod backup_checks;
 pub(crate) mod backup_heads;
 pub(crate) mod session_pages;
 
