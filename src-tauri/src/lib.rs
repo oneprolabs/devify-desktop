@@ -47,6 +47,7 @@ pub mod perm;
 pub mod settings;
 mod task_store;
 mod config_runtime;
+mod config_transport;
 mod local_scope;
 mod upload_archive;
 mod instance_lock;
@@ -72,6 +73,9 @@ mod update_gate;
 #[cfg(test)]
 #[path = "tests/runtime.rs"]
 mod runtime_tests;
+#[cfg(test)]
+#[path = "tests/large_scope.rs"]
+mod large_scope_tests;
 #[cfg(test)]
 #[path = "tests/reconcile_owner.rs"]
 mod reconcile_owner_tests;
@@ -2853,7 +2857,11 @@ fn validate_owned_job(settings: &settings::AppSettings, job: &settings::UploadJo
     if !task_runtime::wechat_repair::allowed(settings, owner, job) {
         return Err("补传范围、备份时段或授权已改变。".into());
     }
-    validate_upload_scope(settings, &owner.account_id, &owner.space_id, &scope.usernames)
+    validate_upload_scope(settings, &owner.account_id, &owner.space_id, &scope.usernames)?;
+    if !config_runtime::upload_scope_confirmed(settings, owner, &scope.usernames) {
+        return Err("服务端尚未确认此会话的备份范围。".into());
+    }
+    Ok(())
 }
 
 fn validate_live_owned_job(data: &Path, job_id: &str, owner: &settings::UploadOwner,
@@ -2886,6 +2894,13 @@ fn validate_cloud_retry_context(
     }
     validate_upload_scope(settings, &auth.account_id, &auth.space_id, &auth.scope.usernames)
         .map_err(|_| invalid())?;
+    let owner = settings::UploadOwner {
+        account_id: auth.account_id.clone(), space_id: auth.space_id.clone(), base_url: auth.base_url.clone(),
+        device_id: auth.device_id.clone(), user_id: auth.user_id,
+    };
+    if !config_runtime::upload_scope_confirmed(settings, &owner, &auth.scope.usernames) {
+        return Err(invalid());
+    }
     let scope = job.retry_scope(settings).map_err(|_| invalid())?;
     if scope.usernames != auth.scope.usernames || scope.since != auth.scope.since
         || scope.until != auth.scope.until || scope.base_url != auth.scope.base_url
@@ -3487,10 +3502,17 @@ async fn devify_upload_wechat(
         return Err("服务端返回了不同的上传批次，已取消上传。".into());
     }
     // Save the server ID and package coverage before any subsequent network request.
-    // A failed save leaves the original digest and key available for recovery.
+    // Retain this receipt even if selection was revoked during POST; the bound
+    // batch can then be reconciled/canceled without ever sending its archive.
     settings::update(&data, |current| {
         let job = current.upload_queue.iter().find(|item| item.id == job_id).ok_or("找不到上传任务。")?;
-        validate_owned_job(current, job, &owner, &token, &scope)?;
+        validate_owner_state(current, &owner, &token)?;
+        if desktop_credentials::load(&data, &owner.base_url)?.access != token
+            || job.owner.as_ref() != Some(&owner) || job.scope.as_ref() != Some(&scope)
+            || !job.matches_create_package(&key, &digest)
+        {
+            return Err("本机批次标识已改变。".into());
+        }
         if job.batch_id.is_some_and(|saved| saved != batch_id) { return Err("本机批次标识已改变。".into()); }
         let job = current.upload_queue.iter_mut().find(|item| item.id == job_id).ok_or("找不到上传任务。")?;
         job.batch_id = Some(batch_id);
@@ -5436,9 +5458,14 @@ async fn app_settings_save(
     app: AppHandle,
     mut value: settings::AppSettings,
 ) -> Result<settings::AppSettings, String> {
+    settings::validate(&value)?;
+    let data = app_data(&app);
+    config_transport::preflight(&data, &value).await?;
     let mut stopped_backup = false;
+    let mut revoked = false;
+    let mut changed_accounts = HashSet::new();
     let mut context_changed = false;
-    let saved = settings::update(&app_data(&app), |stored| {
+    let saved = settings::update(&data, |stored| {
         if value.user_settings_revision != stored.user_settings_revision {
             return Err("SETTINGS_CONFLICT: 设置已在其他位置更改，请重新加载后重试。".into());
         }
@@ -5459,6 +5486,17 @@ async fn app_settings_save(
         stopped_backup = config_runtime::backup_enabled(stored) && !sync_enabled;
         value.sync = stored.sync.clone();
         config_runtime::set_backup_enabled(&mut value, sync_enabled);
+        for (account, old_names) in &stored.chat.allowed_usernames {
+            let names = value.chat.allowed_usernames.get(account);
+            if names != Some(old_names) {
+                let names: HashSet<_> = names.into_iter().flatten().collect();
+                revoked |= old_names.iter().any(|name| !names.contains(name));
+            }
+        }
+        changed_accounts.extend(value.chat.allowed_usernames.keys().chain(stored.chat.allowed_usernames.keys())
+            .filter(|account| account_backup_changed(stored, &value, account)).cloned());
+        // Saving an unchanged selection is also an explicit retry of that source.
+        changed_accounts.insert(value.active_account_id.clone());
         for (account,ranges) in &value.chat.initial_ranges {
             if let Some(progress)=value.sync.initial_progress.get_mut(account) {
                 progress.retain(|name,_|serde_json::to_value(ranges.get(name)).ok()==serde_json::to_value(stored.chat.initial_ranges.get(account).and_then(|r|r.get(name))).ok());
@@ -5480,12 +5518,25 @@ async fn app_settings_save(
     if context_changed {
         summary_config::refresh_in_background(&app);
     }
-    if stopped_backup { abort_in_flight_uploads(); }
+    if stopped_backup || revoked { abort_in_flight_uploads(); }
+    TASK_WAKE.notify_one();
     emit_task_runtime(&app);
     if build_flavor::DEVELOPMENT { let _ = app.emit("development-service-changed", saved.devify.base_url.clone()); }
-    if let Err(error)=flush_config_outbox(&app).await {return Err(format!("设置已在本地保存，等待同步：{error}"));}
-    config_runtime::activate_profile(&app_data(&app))?;
-    let saved=settings::load(&app_data(&app)).unwrap_or(saved);
+    let committed_revision = saved.user_settings_revision;
+    let result = flush_config_outbox(&app).await;
+    config_runtime::activate_profile(&data)?;
+    let saved = settings::load(&data).unwrap_or(saved);
+    if saved.user_settings_revision != committed_revision {
+        return Err("SETTINGS_CONFLICT: 设置已在其他位置更改，请重新加载后重试。".into());
+    }
+    if !context_changed && saved.runtime.pending.iter().any(|m| changed_accounts.contains(&m.owner.account_id)
+            && config_runtime::local_owner(&data, &saved, &m.owner.account_id)
+                .is_ok_and(|current| config_runtime::same_principal(&current, &m.owner)))
+    {
+        return Err(format!("设置已在本地保存，等待同步：{}", result.err()
+            .or_else(|| saved.runtime.last_error.clone())
+            .unwrap_or_else(|| "服务端未确认本次设置，请重试。".into())));
+    }
     TASK_WAKE.notify_one();
     // Connecting or disconnecting WeChat changes whether the loopback service should exist.
     tauri::async_runtime::spawn(async move {

@@ -1,6 +1,6 @@
 //! Bounded local conversation and message reads for WeChat and WhatsApp.
 use crate::chat::access::{allowed_usernames, require_whatsapp_attachment_session, validate_account_id, whatsapp_allowed_usernames};
-use crate::chat::LOCAL_READ_BUDGET;
+use crate::chat::{session_pages, LOCAL_READ_BUDGET};
 use crate::wechat::{
     self, decrypt,
     query::{self, DigestReport, MessageItem, SearchReport, SessionItem},
@@ -8,7 +8,7 @@ use crate::wechat::{
 use crate::{app_data, config_runtime, settings, task_store, whatsapp};
 use serde::Serialize;
 use sha2::Digest;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tauri::AppHandle;
 
 #[tauri::command]
@@ -19,6 +19,7 @@ pub(crate) async fn chat_sessions(
     offset: Option<usize>,
     focus_username: Option<String>,
     focus_usernames: Option<Vec<String>>,
+    page_token: Option<String>,
 ) -> Result<Vec<SessionItem>, String> {
     let _read_budget = LOCAL_READ_BUDGET
         .acquire()
@@ -52,13 +53,48 @@ pub(crate) async fn chat_sessions(
         allowed.retain(|v| names.contains(v));
     }
     let wa = whatsapp::is_account(&account_id);
+    if wa {
+        if !value.connectors.whatsapp_enabled { return Ok(Vec::new()); }
+        require_whatsapp_account(&account_id)?;
+    } else if !value.connectors.wechat_enabled {
+        return Ok(Vec::new());
+    }
     let cache = decrypt::cache_dir(&data, &account_id);
+    let limit = limit.unwrap_or(50).clamp(1, 100);
+    let offset = offset.unwrap_or(0);
+    if let Some(token) = page_token {
+        let revision = value.user_settings_revision;
+        return tauri::async_runtime::spawn_blocking(move || {
+            let page = session_pages::page(data.clone(), principal, token, revision, offset, limit, || {
+                let mut catalog = if wa { whatsapp::session_catalog(&data)? } else { query::session_catalog(&cache)? };
+                catalog.retain(|row| allowed.contains(&row.username));
+                Ok(catalog)
+            })?;
+            let wanted = page.iter().filter(|row| allowed.contains(&row.username))
+                .map(|row| row.username.clone()).collect::<HashSet<_>>();
+            if wanted.len() != page.len() {
+                return Err(session_pages::EXPIRED.into());
+            }
+            if wanted.is_empty() { return Ok(page); }
+            // A bounded query reads the current presentation of the frozen IDs.
+            let details = if wa {
+                whatsapp::sessions_page(&data, &wanted, limit, 0)?
+            } else if cache.join("session/session.db").exists() {
+                if wanted.iter().any(|name| name.ends_with("@qy_g") || name.ends_with("@qy_u")) {
+                    let _ = decrypt::prepare_business_cache(&data, &account_id, false);
+                }
+                query::sessions_page(&cache, Some(&wanted), Some(limit), 0)?
+            } else { Vec::new() };
+            let mut details: HashMap<_, _> = details.into_iter().map(|row| (row.username.clone(), row)).collect();
+            Ok(page.into_iter().map(|row| details.remove(&row.username).unwrap_or(row)).collect())
+        }).await.map_err(|e| format!("读取会话失败：{e}"))?;
+    }
     let cache_key = hex::encode(sha2::Sha256::digest(
         serde_json::to_vec(&(
             "sessions-v1",
             &principal,
-            limit.unwrap_or(50),
-            offset.unwrap_or(0),
+            limit,
+            offset,
             &{
                 let mut v: Vec<_> = allowed.iter().cloned().collect();
                 v.sort();
@@ -81,15 +117,15 @@ pub(crate) async fn chat_sessions(
             whatsapp::sessions_page(
                 &data,
                 &allowed,
-                limit.unwrap_or(50).clamp(1, 100),
-                offset.unwrap_or(0).min(1000),
+                limit,
+                offset,
             )
         } else {
             query::sessions_page(
                 &cache,
                 Some(&allowed),
-                Some(limit.unwrap_or(50).clamp(1, 100)),
-                offset.unwrap_or(0).min(1000),
+                Some(limit),
+                offset,
             )
         };
         match result {
@@ -104,8 +140,8 @@ pub(crate) async fn chat_sessions(
                             list.push(item);
                         }
                     }
-                    list.sort_by(|a, b| b.last_time.cmp(&a.last_time));
-                    list.truncate(limit.unwrap_or(50).clamp(1, 100));
+                    list.sort_by(|a, b| b.last_time.cmp(&a.last_time).then_with(|| a.username.cmp(&b.username)));
+                    list.truncate(limit);
                 }
                 if !list.is_empty() {
                     if let Ok(body) = serde_json::to_value(&list) {
@@ -198,15 +234,24 @@ pub(crate) async fn wechat_session_catalog(
     app: AppHandle,
     account_id: String,
 ) -> Result<Vec<SessionItem>, String> {
+    let _budget = LOCAL_READ_BUDGET.acquire().await.map_err(|e| e.to_string())?;
+    validate_account_id(&account_id)?;
+    let data = app_data(&app);
+    tauri::async_runtime::spawn_blocking(move || {
     if whatsapp::is_account(&account_id) {
-        validate_account_id(&account_id)?;
-        let data = app_data(&app);
-        return tauri::async_runtime::spawn_blocking(move || whatsapp::sessions(&data))
-            .await
-            .map_err(|error| format!("读取 WhatsApp 会话失败：{error}"))?;
+        require_whatsapp_account(&account_id)?;
+        whatsapp::session_catalog(&data)
+    } else {
+        query::session_catalog(&decrypt::cache_dir(&data, &account_id))
     }
-    let cache = decrypt::cache_dir(&app_data(&app), &account_id);
-    query::sessions(&cache)
+    }).await.map_err(|e| format!("读取会话失败：{e}"))?
+}
+
+fn require_whatsapp_account(account_id: &str) -> Result<(), String> {
+    if whatsapp::account().is_none_or(|account| account.id != account_id) {
+        return Err("WhatsApp 登录账号已变化，请重新完成连接向导。".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]

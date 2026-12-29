@@ -555,6 +555,9 @@ export async function runConnectorE2E(task, base = 'http://localhost:1420', page
   await click('已退出，继续'); await ready('下一步：选择会话');
   assert.equal((await state()).calls.filter(x => x === 'wechat_capture_start').length, 1);
   await click('下一步：选择会话');
+  await ready('全选全部会话');
+  assert.ok(await page.evaluate(() => document.querySelector('.imports-page .primary').disabled), 'new setup requires explicit consent');
+  await click('全选全部会话');
   await page.waitForSelector('[aria-label="首次备份时间选项"]');
   await page.snapshot({ scope: 'full_page' });
   assert.equal(await page.evaluate(() => document.querySelector('[aria-label="首次备份时间选项"] button[aria-pressed="true"]').textContent), '最近 7 天');

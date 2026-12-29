@@ -28,7 +28,13 @@ const localSnapshot = query.has('local-chat')
  }) : null;
 const wx = 'e2e-wechat', wa = '10000000000@s.whatsapp.net';
 const accounts = [{id:wx,source:'wechat',modified_at:100},{id:wa,source:'whatsapp',modified_at:99}];
-const catalog = (account: string) => localSnapshot ? localSnapshot.sessions[account] ?? [] : Array.from({length:query.has('chat')?query.has('long')?275:125:45},(_,i)=>({username:`${account}-chat-${i}`,display:`${account===wa?'WA':'微信'}测试${i%2?'私聊':'群聊'} ${i+1}`,is_group:i%2===0,last_time:1795000000-i*300,member_count:null,preview:null,unread:0}));
+const largeCount = Number(query.get('large')) || 0;
+const catalogCache = new Map<string, any[]>();
+const catalog = (account: string) => {
+ if (localSnapshot) return localSnapshot.sessions[account] ?? [];
+ if (!catalogCache.has(account)) catalogCache.set(account, Array.from({length:largeCount || (query.has('chat')?query.has('long')?275:125:45)},(_,i)=>({username:`${account}-chat-${i}`,display:`${account===wa?'WA':'微信'}测试${i%2?'私聊':'群聊'} ${i+1}`,is_group:i%2===0,last_time:1795000000-i*300,member_count:null,preview:null,unread:0})));
+ return catalogCache.get(account)!;
+};
 const capture = {pending:false,needs_cleanup:false,stage:'idle',transaction_id:null,wechat_official:true,wechat_ad_hoc:false,platform_supported:!intel,lldb_available:true,user_can_write:true,sip_disabled:true,os_version:intel?'12.7.6':'15.7',arch:intel?'x86_64':'aarch64',recovery_error_code:null,resume_available:false};
 const feedbackDraft = () => ({client_id:'00000000-0000-4000-8000-000000000001',environment:{app_version:'0.1.17',platform:'macos',arch:'aarch64',os_version:'macOS 15.7',wechat_version:'4.1.2'},related_batch_ids:[],receiver:'https://example.invalid',owner_id:1,category:'other',description:'',page:'settings',screenshots:[] as {data:string}[],diagnostics:null as any,attempted:false});
 const state = {
@@ -289,7 +295,8 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
    case 'wechat_session_catalog':return catalog(args.accountId);
    case 'chat_sessions':{
     if(args.offset&&state.chatPageError&&args.accountId===state.chatPageAccount)throw state.chatPageError;
-    const all=state.keys||args.accountId===wa?catalog(args.accountId).filter(s=>(state.settings.chat.allowed_usernames[args.accountId]??[]).includes(s.username))
+    const allowed=new Set(state.settings.chat.allowed_usernames[args.accountId]??[]);
+    const all=state.keys||args.accountId===wa?catalog(args.accountId).filter(s=>allowed.has(s.username))
       .map(session=>({...session,...state.chatSessionPreviews[session.username]})):[];
     if(args.focusUsername)return all.filter(s=>s.username===args.focusUsername);
     if(args.focusUsernames)return all.filter(s=>args.focusUsernames.includes(s.username));

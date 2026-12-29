@@ -27,6 +27,8 @@ pub(super) async fn flush_config_outbox(app: &AppHandle) -> Result<(), String> {
             Ok(())
         })?;
     }
+    let mut failed: Vec<settings::UploadOwner> = Vec::new();
+    let mut first_error = None;
     for _ in 0..128 {
         let value = settings::load(&data)?;
         let pending = value
@@ -34,44 +36,53 @@ pub(super) async fn flush_config_outbox(app: &AppHandle) -> Result<(), String> {
             .pending
             .iter()
             .find(|m| {
-                config_runtime::local_owner(&data, &value, &m.owner.account_id)
+                !failed.iter().any(|owner| config_runtime::same_principal(owner, &m.owner))
+                    && config_runtime::local_owner(&data, &value, &m.owner.account_id)
                     .is_ok_and(|o| config_runtime::same_principal(&o, &m.owner))
             })
             .cloned();
         let Some(mutation) = pending else {
-            return Ok(());
+            break;
         };
         let owner = &mutation.owner;
         // The outbox belongs to its original login, including while another
         // login or service replaces the current settings during an await.
-        let result = async {
-            let token = devify_access_token_async(&data, &owner.base_url).await?;
-            validate_owner_state(&settings::load(&data)?, owner, &token)?;
-            fixed_identity_json(&data, &owner.base_url, &token, reqwest::Method::PUT,
-                &format!("/api/v1/spaces/{}/desktop/sync-config", owner.space_id),
-                Some(&mutation.body)).await
-        }.await;
-        let response = match result {
-            Ok(v) => v,
-            Err(error) => {
+        let result = match value.runtime.blocked.get(mutation.id()) {
+            Some(error) => Err(config_transport::Failure { message: error.clone(), blocked: true }),
+            None => match devify_access_token_async(&data, &owner.base_url).await {
+                Ok(token) => config_transport::submit(&data, &mutation, &token).await,
+                Err(error) => Err(error.to_string().into()),
+            },
+        };
+        if let Err(error) = result {
+            if !value.runtime.blocked.contains_key(mutation.id()) {
+                let mut superseded = false;
                 let _ = settings::update(&data, |s| {
                     if config_runtime::local_owner(&data, s, &owner.account_id)
                         .is_ok_and(|o| config_runtime::same_principal(&o, owner))
+                        && s.runtime.pending.iter().any(|m| m.id() == mutation.id())
                     {
-                        s.runtime.last_error = Some(error.clone());
+                        s.runtime.last_error = Some(error.message.clone());
+                        if error.blocked {
+                            if let Some(index) = s.runtime.pending.iter().position(|m| m.id() == mutation.id()) {
+                                superseded = s.runtime.pending[index + 1..].iter().any(|m| config_runtime::same_principal(&m.owner, owner));
+                                if superseded {
+                                    s.runtime.pending.remove(index);
+                                    s.runtime.staging.remove(mutation.id());
+                                } else {
+                                    s.runtime.blocked.insert(mutation.id().into(), error.message.clone());
+                                }
+                            }
+                        }
                     }
                     Ok(())
                 });
                 emit_task_runtime(app);
-                return Err(error);
+                if superseded { continue; }
             }
-        };
-        if response.get("saved").and_then(serde_json::Value::as_bool) != Some(true)
-            || response.get("mutation_id") != mutation.body.get("mutation_id")
-            || response.get("local_revision") != mutation.body.get("local_revision")
-            || response.get("target") != mutation.body.get("target")
-        {
-            return Err("服务端未确认本次设置，请重试。".into());
+            first_error.get_or_insert(error.message);
+            failed.push(owner.clone());
+            continue;
         }
         settings::update(&data, |s| {
             let live = config_runtime::local_owner(&data, s, &owner.account_id)?;
@@ -83,21 +94,36 @@ pub(super) async fn flush_config_outbox(app: &AppHandle) -> Result<(), String> {
                 .pending
                 .iter()
                 .position(|m| {
-                    m.body == mutation.body && config_runtime::same_principal(&m.owner, owner)
+                    m.id() == mutation.id() && config_runtime::same_principal(&m.owner, owner)
                 })
                 .ok_or("找不到待确认的设置。")?;
             s.runtime.pending.remove(index);
+            s.runtime.staging.remove(mutation.id());
             if let Some(source) = s.runtime.sources.get_mut(&owner.account_id) {
+                if !source.owner.as_ref().is_some_and(|current| config_runtime::same_principal(current, owner)) {
+                    return Err("登录状态已改变。".into());
+                }
+                let revision = mutation.body["local_revision"].as_u64().ok_or("配置版本无效。")?;
+                if revision < source.confirmed_revision {
+                    return Ok(());
+                }
+                source.confirmed_revision = revision;
                 source.acknowledged = Some(mutation.body["payload"].clone());
                 if mutation.body["payload"]["setup_state"] == "completed" {
+                    if source.active.as_ref() != Some(&mutation.body["payload"]) {
+                        source.scan_remaining = 0;
+                        source.last_run_at = None;
+                    }
                     source.active = Some(mutation.body["payload"].clone());
                 }
             }
-            s.runtime.last_error = None;
+            if failed.is_empty() {
+                s.runtime.last_error = None;
+            }
             Ok(())
         })?;
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 #[tauri::command]
@@ -156,10 +182,17 @@ pub(super) async fn connector_setup_state(
         config_runtime::enqueue(s, owner)
     })?;
     emit_task_runtime(&app);
-    flush_config_outbox(&app).await?;
+    let result = flush_config_outbox(&app).await;
+    let current = settings::load(&data)?;
+    let owner = config_runtime::local_owner(&data, &current, &account_id)?;
+    if current.runtime.pending.iter().any(|m| config_runtime::same_principal(&m.owner, &owner))
+        || current.runtime.sources.get(&account_id).is_none_or(|source| source.completed != completed)
+    {
+        return Err(result.err().unwrap_or_else(|| "服务端未确认本次设置，请重试。".into()));
+    }
     TASK_WAKE.notify_one();
     emit_task_runtime(&app);
-    settings::load(&data)
+    Ok(current)
 }
 
 #[tauri::command]
@@ -318,7 +351,7 @@ fn source_snapshots(s: &settings::AppSettings, owners: &HashMap<String, settings
         serde_json::json!({
         "account_id": account,
         "platform": crate::expected_source_type(account),
-        "setup_complete": source.completed && !source.draft,
+        "setup_complete": source.completed && !source.draft && source.active.is_some(),
         "backup_enabled": source.backup_enabled != Some(false),
         "backup_needs_keys": task_runtime::wechat_backup_needs_keys(account, source),
         "recovery_reason": task_runtime::recovery_reason(account, source),
@@ -328,7 +361,7 @@ fn source_snapshots(s: &settings::AppSettings, owners: &HashMap<String, settings
             .and_then(config_runtime::WechatAttachmentIndexRead::issue),
         "attachment_backfill_needed": needs_backfill,
         "wechat_progress": progress,
-        "wizard_step": if source.completed && !source.draft { None } else { Some(resume_step(source)) },
+        "wizard_step": if source.completed && !source.draft && source.active.is_some() { None } else { Some(resume_step(source)) },
     })}).collect()
 }
 
@@ -434,6 +467,9 @@ mod source_snapshot_tests {
         let source = s.runtime.sources.get_mut(&account).unwrap();
         source.draft = false;
         source.completed = true;
+        assert_eq!(source_snapshots(&s, &owners)[0]["setup_complete"], false);
+        let active = config_runtime::payload(&s, &account, false);
+        s.runtime.sources.get_mut(&account).unwrap().active = Some(active);
         assert_eq!(source_snapshots(&s, &owners)[0]["setup_complete"], true);
         let other = settings::UploadOwner { user_id: 2, ..owner };
         assert!(source_snapshots(&s, &HashMap::from([(account, other)])).is_empty());

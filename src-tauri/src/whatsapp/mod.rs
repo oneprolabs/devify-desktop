@@ -343,6 +343,14 @@ pub fn sessions(app_data: &Path) -> Result<Vec<SessionItem>, String> {
 fn sessions_from(conn: &Connection) -> Result<Vec<SessionItem>, String> {sessions_page_from(conn,None,None,0)}
 pub fn sessions_page(data:&Path,allowed:&HashSet<String>,limit:usize,offset:usize)->Result<Vec<SessionItem>,String>{sessions_page_from(&*open(data)?,Some(allowed),Some(limit),offset)}
 fn sessions_page_from(conn:&Connection,allowed:Option<&HashSet<String>>,limit:Option<usize>,offset:usize)->Result<Vec<SessionItem>,String>{
+    read_sessions(conn, allowed, limit, offset, false)
+}
+
+pub fn session_catalog(data: &Path) -> Result<Vec<SessionItem>, String> {
+    read_sessions(&*open(data)?, None, None, 0, true)
+}
+
+fn read_sessions(conn:&Connection,allowed:Option<&HashSet<String>>,limit:Option<usize>,offset:usize,catalog:bool)->Result<Vec<SessionItem>,String>{
     if !table_exists(conn, "ZWACHATSESSION") {
         return Err("WHATSAPP_DATA_UNSUPPORTED: WhatsApp 数据版本不受支持（缺少 ZWACHATSESSION）。".into());
     }
@@ -350,16 +358,16 @@ fn sessions_page_from(conn:&Connection,allowed:Option<&HashSet<String>>,limit:Op
     let jid = require(&cols, &["ZCONTACTJID"], "ZWACHATSESSION")?.to_string();
     let name = cols.iter().find(|column| *column == "ZPARTNERNAME").cloned();
     let last = cols.iter().find(|column| *column == "ZLASTMESSAGEDATE").cloned();
-    let preview = cols.iter().find(|column| *column == "ZLASTMESSAGETEXT").cloned();
-    let unread = cols.iter().find(|column| *column == "ZUNREADCOUNT").cloned();
+    let preview = (!catalog).then(|| cols.iter().find(|column| *column == "ZLASTMESSAGETEXT").cloned()).flatten();
+    let unread = (!catalog).then(|| cols.iter().find(|column| *column == "ZUNREADCOUNT").cloned()).flatten();
     let expr = |column: Option<String>| column.map(|value| format!("s.\"{value}\"")).unwrap_or_else(|| "NULL".into());
-    let group_members = if table_exists(&conn, "ZWAGROUPMEMBER") {
+    let group_members = if !catalog && table_exists(conn, "ZWAGROUPMEMBER") {
         "COALESCE((SELECT COUNT(*) FROM ZWAGROUPMEMBER m WHERE m.ZCHATSESSION = s.Z_PK AND COALESCE(m.ZISACTIVE, 1) = 1), 0)"
     } else {
         "0"
     };
-    let message_cols = columns(conn, "ZWAMESSAGE");
-    let has_last_message = cols.iter().any(|column| column == "ZLASTMESSAGE")
+    let message_cols = if catalog { Vec::new() } else { columns(conn, "ZWAMESSAGE") };
+    let has_last_message = !catalog && cols.iter().any(|column| column == "ZLASTMESSAGE")
         && ["Z_PK", "ZCHATSESSION", "ZMESSAGETYPE", "ZTEXT"]
             .iter().all(|name| message_cols.iter().any(|column| column == name));
     let message_fields = if has_last_message {
@@ -376,24 +384,21 @@ fn sessions_page_from(conn:&Connection,allowed:Option<&HashSet<String>>,limit:Op
     } else {
         ""
     };
-    let representative_order = if cols.iter().any(|column| column == "ZLASTMESSAGEDATE") {
-        "duplicate.ZLASTMESSAGEDATE DESC, duplicate.Z_PK DESC"
-    } else {
-        "duplicate.Z_PK DESC"
-    };
-    let allowed_clause = allowed.map(|allowed| format!(" AND s.\"{jid}\" IN ({})", allowed.iter().map(|value| format!("'{}'", value.replace("'", "''"))).collect::<Vec<_>>().join(","))).unwrap_or_default();
+    let representative_order = if last.is_some() { "ZLASTMESSAGEDATE DESC, Z_PK DESC" } else { "Z_PK DESC" };
+    let allowed_clause = allowed.map(|allowed| format!(" AND \"{jid}\" IN ({})", allowed.iter().filter(|name| is_visible(name)).map(|value| format!("'{}'", value.replace("'", "''"))).collect::<Vec<_>>().join(","))).unwrap_or_default();
     let sql = format!(
-        "SELECT s.\"{jid}\", {}, {}, {}, {}, {group_members}, {message_fields} FROM ZWACHATSESSION s {message_join} \
-         WHERE s.\"{jid}\" IS NOT NULL AND s.\"{jid}\" != '' {allowed_clause} \
-         AND s.Z_PK = (SELECT duplicate.Z_PK FROM ZWACHATSESSION duplicate WHERE duplicate.\"{jid}\" = s.\"{jid}\" ORDER BY {representative_order} LIMIT 1) \
-         ORDER BY {} DESC",
+        "WITH representatives AS (SELECT Z_PK, ROW_NUMBER() OVER (PARTITION BY \"{jid}\" ORDER BY {representative_order}) AS rank \
+          FROM ZWACHATSESSION WHERE \"{jid}\" IS NOT NULL AND \"{jid}\" != '' {allowed_clause}) \
+         SELECT s.\"{jid}\", {}, {}, {}, {}, {group_members}, {message_fields} FROM representatives r \
+         JOIN ZWACHATSESSION s ON s.Z_PK = r.Z_PK {message_join} \
+         WHERE r.rank = 1 ORDER BY {} DESC, s.\"{jid}\" ASC",
         expr(name),
         expr(last.clone()),
         expr(preview),
         expr(unread),
-        last.map(|value| format!("s.\"{value}\"")).unwrap_or_else(|| "0".into()),
+        expr(last),
     );
-    let sql=if let Some(limit)=limit {format!("{sql}, s.Z_PK DESC LIMIT {} OFFSET {offset}",limit.clamp(1,100))} else {sql};
+    let sql=if let Some(limit)=limit {format!("{sql} LIMIT {} OFFSET {offset}",limit.clamp(1,100))} else {sql};
     let mut statement = conn.prepare(&sql).map_err(|error| format!("读取 WhatsApp 会话失败：{error}"))?;
     let rows = statement
         .query_map([], |row| {
@@ -437,7 +442,7 @@ fn sessions_page_from(conn:&Connection,allowed:Option<&HashSet<String>>,limit:Op
             community: None,
         });
     }
-    attach_communities(conn, &mut items);
+    if !catalog { attach_communities(conn, &mut items); }
     Ok(items)
 }
 

@@ -69,3 +69,6 @@
   .chat-workbench-tabs button { padding: 5px 10px; }
   .chat-workbench-embedded .wxv-msg-body { max-width: 90%; }
 }
+.chat-workbench-windowed-row { box-sizing: border-box; overflow: hidden; }
+.chat-workbench-windowed-row .chat-workbench-community-label { height: 18px; box-sizing: border-box; padding: 1px 10px; }
+.chat-workbench-windowed-row:has(.chat-workbench-community-label) .chat-workbench-session { padding-top: 4px; padding-bottom: 4px; }

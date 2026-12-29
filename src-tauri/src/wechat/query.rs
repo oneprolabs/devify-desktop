@@ -797,6 +797,14 @@ pub fn sessions_filtered(
 }
 
 pub fn sessions_page(cache:&Path,allowed_usernames:Option<&HashSet<String>>,limit:Option<usize>,offset:usize)->Result<Vec<SessionItem>,String>{
+    read_sessions(cache, allowed_usernames, limit, offset, false)
+}
+
+pub fn session_catalog(cache: &Path) -> Result<Vec<SessionItem>, String> {
+    read_sessions(cache, None, None, 0, true)
+}
+
+fn read_sessions(cache:&Path,allowed_usernames:Option<&HashSet<String>>,limit:Option<usize>,offset:usize,catalog:bool)->Result<Vec<SessionItem>,String>{
     let path = cache.join("session").join("session.db");
     if !path.exists() {
         return Err("WECHAT_SESSION_DB_MISSING: 未找到解密后的 session.db，请先完成解密。".into());
@@ -813,8 +821,8 @@ pub fn sessions_page(cache:&Path,allowed_usernames:Option<&HashSet<String>>,limi
         &["last_timestamp", "sort_timestamp", "last_time", "timestamp"],
     );
     let name_col = pick(&cols, &["nick_name", "nickname", "display_name", "remark"]);
-    let summary_col = pick(&cols, &["summary", "digest", "last_msg_content"]);
-    let unread_col = pick(&cols, &["unread_count"]);
+    let summary_col = (!catalog).then(|| pick(&cols, &["summary", "digest", "last_msg_content"])).flatten();
+    let unread_col = (!catalog).then(|| pick(&cols, &["unread_count"])).flatten();
 
     let expr = |column: Option<&str>| column.map(quote).unwrap_or_else(|| "NULL".to_string());
     let select = format!(
@@ -851,7 +859,7 @@ pub fn sessions_page(cache:&Path,allowed_usernames:Option<&HashSet<String>>,limi
     let rows=rows.collect::<Result<Vec<_>,_>>().map_err(|e|format!("读取会话失败：{e}"))?;
     let wanted:HashSet<_>=rows.iter().map(|r|r.0.clone()).collect();
     let names = contacts_for(cache,Some(&wanted));
-    let member_counts = group_member_counts_for(cache,Some(&wanted));
+    let member_counts = if catalog { HashMap::new() } else { group_member_counts_for(cache,Some(&wanted)) };
     let mut items: Vec<SessionItem> = rows
         .into_iter()
         .filter(|(username, ..)| {

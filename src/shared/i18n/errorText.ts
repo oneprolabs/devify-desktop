@@ -25,6 +25,7 @@ const nativeErrorCodes = [
   'WHATSAPP_ACCESS_DENIED',
   'WHATSAPP_DATA_UNSUPPORTED',
   'WECHAT_SESSION_DB_MISSING',
+  'SESSION_PAGE_EXPIRED',
   'WECHAT_ACCOUNT_UNAVAILABLE',
   ...Object.keys(refreshMessages) as RefreshErrorCode[],
   'WECHAT_SYNC_BUSY',

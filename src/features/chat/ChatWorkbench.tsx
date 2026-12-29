@@ -8,7 +8,8 @@ import { errorText, nativeErrorCode } from '../../shared/i18n/errorText';
 import { syncWechatForRefresh, type WechatRefreshIssue } from '../connectors/wechat/refresh';
 import { ChatEventsPane, type EventItem } from './ChatEventsPane';
 import { SidebarResizeHandle } from '../../shared/ui/SidebarResizeHandle';
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useDebouncedValue, useListWindow } from '../../shared/ui/useListWindow';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
@@ -38,15 +39,14 @@ type UploadState = { username: string; state: 'pending' | 'local' | 'synced' | '
 
 type View = 'events' | 'raw' | 'summary';
 type Filter = 'all' | 'pending';
-type SessionPage = { account: ChatAccount; offset: number; exhausted: boolean };
+type SessionPage = { account: ChatAccount; offset: number; exhausted: boolean; pageToken: string };
 type PlatformMemory = { session: OwnedSession | null; scrollTop: number; query: string; filter: Filter };
 const needsBackup = (item: UploadState) => ['pending', 'local', 'failed', 'history_failed'].includes(item.state);
 const sessionKey = (accountId: string, username: string) => JSON.stringify([accountId, username]);
 const SESSION_PAGE_SIZE = 50;
 const SESSION_REFRESH_BATCH_SIZE = 100;
 const WECHAT_BUSY_RETRY_DELAYS = [1_000, 2_000, 4_000];
-// shortcut: chat_sessions clamps larger offsets, revisit when the native API supports deeper paging.
-const MAX_SESSION_OFFSET = 1000;
+const SESSION_ROW_HEIGHT = 86;
 const UPLOAD_STATE_BATCH_SIZE = 200;
 
 function orderedSessions(rows: OwnedSession[]) {
@@ -59,7 +59,8 @@ function orderedSessions(rows: OwnedSession[]) {
       unique.set(key, row);
     }
   }
-  return [...unique.values()].sort((a, b) => (b.last_time ?? 0) - (a.last_time ?? 0));
+  return [...unique.values()].sort((a, b) => (b.last_time ?? 0) - (a.last_time ?? 0)
+    || a.accountId.localeCompare(b.accountId) || a.username.localeCompare(b.username));
 }
 
 function keepReadablePreview(row: OwnedSession, previous: OwnedSession) {
@@ -90,6 +91,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   const pageAnchor = useRef<{ source: string; key: string; top: number } | null>(null);
   const [seenActivity, setSeenActivity] = useState<Record<string, number>>({});
   const [query, setQuery] = useState('');
+  const appliedQuery = useDebouncedValue(query);
   const [detailQueries, setDetailQueries] = useState<Partial<Record<View, string>>>({});
   const [searchAdvance, setSearchAdvance] = useState(0);
   const detailQuery = detailQueries[view] ?? '';
@@ -159,8 +161,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   const [loadingSource, setLoadingSource] = useState<string | null>(null);
   const sessionOffsets = useRef(new Map<string, SessionPage>());
   const activeOffsets = [...sessionOffsets.current.values()].filter(entry => (entry.account.source ?? 'wechat') === activeSource);
-  const hasMoreSessions = activeOffsets.some(entry => !entry.exhausted && entry.offset <= MAX_SESSION_OFFSET);
-  const sessionLimitReached = activeOffsets.some(entry => !entry.exhausted && entry.offset > MAX_SESSION_OFFSET);
+  const hasMoreSessions = activeOffsets.some(entry => !entry.exhausted);
   const moreLock = useRef(false);
 
   const rememberPageAnchor = useCallback((source: string) => {
@@ -193,23 +194,22 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
         const account = accounts.find(item => item.id === refresh.wechatAccountId);
         if (!account) { reportError(t("微信聊天记录未能刷新")); return; }
         const previous = sessionOffsets.current.get(account.id);
-        const lastLoadedOffset = previous ? previous.offset - (previous.exhausted ? 0 : SESSION_PAGE_SIZE) : 0;
         const source = account.source ?? 'wechat';
         const rows: OwnedSession[] = [];
+        const pageToken = crypto.randomUUID();
         let offset = 0;
         let exhausted = false;
         // Re-read the loaded window so rows moving between offset pages do not leave a gap.
-        const windowSize = Math.min(lastLoadedOffset, MAX_SESSION_OFFSET) + SESSION_PAGE_SIZE;
+        const windowSize = Math.max(previous?.offset ?? 0, SESSION_PAGE_SIZE);
         do {
           const limit = Math.min(SESSION_REFRESH_BATCH_SIZE, windowSize - offset);
-          const page = await invoke<Session[]>('chat_sessions', { accountId: account.id, limit, offset });
+          const page = await invoke<Session[]>('chat_sessions', { accountId: account.id, limit, offset, pageToken });
           if (!isCurrent()) return;
           rows.push(...page.map(row => ({ ...row, accountId: account.id, source })));
           exhausted = page.length < limit;
-          // Keep the cursor in normal page increments, including a partially filled final page.
-          offset += Math.floor(page.length / SESSION_PAGE_SIZE) * SESSION_PAGE_SIZE;
+          offset += page.length;
         } while (!exhausted && offset < windowSize);
-        sessionOffsets.current.set(account.id, { account, offset, exhausted });
+        sessionOffsets.current.set(account.id, { account, offset, exhausted, pageToken });
         rememberPageAnchor(source);
         const selected = selectedSessionRef.current;
         setSessions(current => {
@@ -226,7 +226,10 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
         return true;
       }
 
-      const results = await Promise.allSettled(accounts.map(async item => ({ account: item, sessions: await invoke<Session[]>('chat_sessions', { accountId: item.id, limit: SESSION_PAGE_SIZE }) })));
+      const results = await Promise.allSettled(accounts.map(async account => {
+        const pageToken = crypto.randomUUID();
+        return { account, pageToken, sessions: await invoke<Session[]>('chat_sessions', { accountId: account.id, limit: SESSION_PAGE_SIZE, pageToken }) };
+      }));
       if (!isCurrent()) return;
       // A source can disappear between sync and the session read. Keep the loaded history.
       if (refresh?.wechatAccountId && !results.some(result => result.status === 'fulfilled' && result.value.account.id === refresh.wechatAccountId)) {
@@ -259,9 +262,9 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
       setActiveSource(source);
       sessionOffsets.current = new Map(results.flatMap(result => {
         if (result.status === 'rejected') return [];
-        const { account, sessions } = result.value;
+        const { account, sessions, pageToken } = result.value;
         const exhausted = sessions.length < SESSION_PAGE_SIZE;
-        return [[account.id, { account, offset: exhausted ? 0 : SESSION_PAGE_SIZE, exhausted }] as const];
+        return [[account.id, { account, offset: sessions.length, exhausted, pageToken }] as const];
       }));
       setSelectedSession(current => {
         const remembered = current?.source === source ? current : platformMemory.current.get(source)?.session;
@@ -396,17 +399,16 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
       const added: OwnedSession[] = [];
       const pages: Array<{ entry: SessionPage; count: number }> = [];
       for (const [id, entry] of sessionOffsets.current) {
-        if ((entry.account.source ?? 'wechat') !== source || entry.exhausted || entry.offset > MAX_SESSION_OFFSET) continue;
-        const rows = await invoke<Session[]>('chat_sessions', { accountId: id, limit: SESSION_PAGE_SIZE, offset: entry.offset });
+        if ((entry.account.source ?? 'wechat') !== source || entry.exhausted) continue;
+        const rows = await invoke<Session[]>('chat_sessions', { accountId: id, limit: SESSION_PAGE_SIZE, offset: entry.offset, pageToken: entry.pageToken });
         if (generation !== loadGeneration.current) return;
         added.push(...rows.map(row => ({ ...row, accountId: id, source: entry.account.source ?? 'wechat' })));
         pages.push({ entry, count: rows.length });
       }
       // Commit offsets only after the whole page succeeds, so a retry cannot skip rows.
       for (const { entry, count } of pages) {
-        // A short page proves exhaustion; a full page at the cap does not.
-        if (count < SESSION_PAGE_SIZE) entry.exhausted = true;
-        else entry.offset += SESSION_PAGE_SIZE;
+        entry.exhausted = count < SESSION_PAGE_SIZE;
+        entry.offset += count;
       }
       rememberPageAnchor(source);
       setSessions(current => orderedSessions([...current, ...added]));
@@ -621,9 +623,10 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   }, [syncing, syncNoticePending, syncNoticeError, syncNotice]);
 
   const visibleSessions = useMemo(() => {
-    const keyword = query.trim().toLowerCase();
+    const keyword = appliedQuery.trim().toLowerCase();
     return platformSessions.filter(session => (!keyword || `${session.display} ${session.username}`.toLowerCase().includes(keyword)) && (filter === 'all' || pendingSessions.has(sessionKey(session.accountId, session.username))));
-  }, [platformSessions, query, filter, pendingSessions]);
+  }, [platformSessions, appliedQuery, filter, pendingSessions]);
+  const rows = useListWindow(sessionList, visibleSessions.length, SESSION_ROW_HEIGHT);
   const scopedEvents = eventsScope === eventScope ? events : [];
   const scopedEventCount = eventCount?.scope === eventScope ? eventCount.total : null;
 
@@ -661,6 +664,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
       </div>
       <div className="chat-workbench-session-label"><span>{t("会话 ·")} {visibleSessions.length}</span><span className="chat-workbench-list-tools">{refreshing || busyAttempts > 0 ? <span role="status">{t("正在刷新…")}</span> : t("按最后更新")} <button type="button" className="chat-workbench-refresh" onClick={() => void refreshSessions()} disabled={loading || refreshing} aria-label={t("刷新会话")} title={t("刷新会话")}>↻</button></span></div>
       <div className="chat-workbench-sessions" ref={sessionList} aria-busy={loading} onScroll={event => {
+        rows.measure();
         const list = event.currentTarget;
         if (!visible || !hasMoreSessions || loading || refreshing) return;
         const viewport = list.getBoundingClientRect();
@@ -675,13 +679,14 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
           {errorText(currentLoadError.message)} <button type="button" disabled={loading || refreshing} onClick={retryLoad}>{t("重试")}</button>
         </p>}
         <div className="chat-workbench-source-section" key={activeSource}>
-            {visibleSessions.map((session, index) => {
+            <div aria-hidden="true" style={{ height: rows.before }} />
+            {visibleSessions.slice(rows.start, rows.end).map((session, index) => {
               const key = sessionKey(session.accountId, session.username);
-              const previous = visibleSessions[index - 1];
+              const previous = visibleSessions[rows.start + index - 1];
               const community = session.community;
               const showCommunity = community && (previous?.accountId !== session.accountId || previous?.community?.id !== community.id);
               const meta = sessionMeta(session);
-              return <Fragment key={key}>
+              return <div key={key} className="chat-workbench-windowed-row" style={{ height: SESSION_ROW_HEIGHT }}>
                 {showCommunity && <div className="chat-workbench-community-label">{community.name} {t("· 社区")}</div>}
                 <button type="button" data-session-key={key} className={`chat-workbench-session${selectedSession?.accountId === session.accountId && selectedSession?.username === session.username ? ' selected' : ''}`} onClick={() => setSelectedSession(session)}>
                   <span className="chat-workbench-avatar">
@@ -694,16 +699,20 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
                     <em className={meta.tone}>{meta.text}</em>
                   </span>
                 </button>
-              </Fragment>;
+              </div>;
             })}
+            <div aria-hidden="true" style={{ height: rows.after }} />
             {hasMoreSessions && <div className="chat-workbench-source-more" data-more-source={activeSource}>
               {loadingSource === activeSource && <p className="chat-workbench-empty" role="status">{t('正在读取会话…')}</p>}
-              {moreSessionsErrors[activeSource] && <p className="chat-workbench-load-error" role="alert">{errorText(moreSessionsErrors[activeSource])} <button type="button" disabled={loading || refreshing} onClick={() => void loadMoreSessions(activeSource)}>{t('重试')}</button></p>}
+              {moreSessionsErrors[activeSource] && <p className="chat-workbench-load-error" role="alert">{errorText(moreSessionsErrors[activeSource])} <button type="button" disabled={loading || refreshing} onClick={() => {
+                if (nativeErrorCode(moreSessionsErrors[activeSource]) === 'SESSION_PAGE_EXPIRED') void load();
+                else void loadMoreSessions(activeSource);
+              }}>{t('重试')}</button></p>}
               {!loading && !moreSessionsErrors[activeSource] && <button type="button" className="connector-quiet" disabled={refreshing} onClick={() => void loadMoreSessions(activeSource)}>{t('加载更多会话')}</button>}
             </div>}
           </div>
-        {!loading && !refreshing && !currentLoadError && !hasMoreSessions && (sessionLimitReached || visibleSessions.length
-          ? <p className="chat-workbench-empty" role="status">{sessionLimitReached ? t("已达到会话读取上限，可能还有更早的会话。") : t("已到列表末尾。")}</p>
+        {!loading && !refreshing && !currentLoadError && !hasMoreSessions && (visibleSessions.length
+          ? <p className="chat-workbench-empty" role="status">{t("已到列表末尾。")}</p>
           : <p className="chat-workbench-empty">{t("没有符合条件的会话。")}</p>)}
       </div>
       <SidebarResizeHandle/>

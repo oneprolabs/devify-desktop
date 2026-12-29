@@ -122,6 +122,10 @@ pub(super) async fn reconcile_current_jobs(app: &AppHandle) {
             })
             .cloned()
             .collect();
+        let deadline = tokio::time::Instant::now() + RECONCILE_TOTAL_BUDGET;
+        for job in jobs.iter().filter(|job| linked_upload::needs_scope_reconciliation(&s, &owner, job)).take(2) {
+            let _ = tokio::time::timeout_at(deadline, linked_upload::cancel_removed_scope(&data, &owner, &token, job)).await;
+        }
         static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         reconcile_owned_round(
             &data,
@@ -129,7 +133,7 @@ pub(super) async fn reconcile_current_jobs(app: &AppHandle) {
             &token,
             &jobs,
             &LAST,
-            tokio::time::Instant::now() + RECONCILE_TOTAL_BUDGET,
+            deadline,
         )
         .await;
     }
@@ -754,12 +758,6 @@ async fn run_source_tick(
         check.skipped = Some(Skip::SourceNotReady);
         return Ok(());
     }
-    let names = value
-        .chat
-        .allowed_usernames
-        .get(account)
-        .cloned()
-        .unwrap_or_default();
     value = settings::update(&data, |s| {
         s.sync.activate_owner(&owner);
         Ok(())
@@ -812,6 +810,8 @@ async fn run_source_tick(
             // The independent status monitor keeps checking without resubmitting.
         }
     }
+    value = settings::load(&data)?;
+    let names: Vec<_> = config_runtime::upload_names(&value, &owner).cloned().collect();
     if names.is_empty() {
         check.skipped = Some(Skip::SourceNotReady);
         return Ok(());

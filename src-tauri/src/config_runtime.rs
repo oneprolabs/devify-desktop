@@ -4,7 +4,7 @@ use crate::{
     settings::{AppSettings, UploadOwner},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::{BTreeMap, HashSet}, path::Path};
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,6 +15,8 @@ pub struct Runtime {
     pub logout_pending: bool,
     pub sources: BTreeMap<String, Source>,
     pub pending: Vec<Mutation>,
+    pub staging: BTreeMap<String, crate::config_transport::Staging>,
+    pub blocked: BTreeMap<String, String>,
     pub last_error: Option<String>,
     pub last_cleanup: Option<String>,
 }
@@ -28,6 +30,7 @@ pub struct Source {
     pub wizard_step: Option<String>,
     pub acknowledged: Option<serde_json::Value>,
     pub active: Option<serde_json::Value>,
+    pub confirmed_revision: u64,
     pub last_run_at: Option<String>,
     pub key_recovery_pending: bool,
     pub wechat_key_failure: Option<WechatKeyFailure>,
@@ -169,15 +172,17 @@ pub fn payload(value: &AppSettings, account: &str, draft: bool) -> serde_json::V
         .chat
         .allowed_usernames
         .get(account)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
+    let mut seen = HashSet::with_capacity(names.len());
+    let names: Vec<_> = names.iter().filter(|name| seen.insert(name.as_str())).collect();
     let ranges: BTreeMap<_, _> = value
         .chat
         .initial_ranges
         .get(account)
         .into_iter()
         .flat_map(|r| r.iter())
-        .filter(|(name, _)| names.contains(name))
+        .filter(|(name, _)| seen.contains(name.as_str()))
         .collect();
     let enabled = value
         .runtime
@@ -259,12 +264,20 @@ fn enqueue_with_pause_reserve(
     }
     let draft = source.draft;
     let desired = payload(value, &account, draft);
+    value.runtime.pending.retain(|m| {
+        if same_principal(&m.owner, &owner) && value.runtime.blocked.remove(m.id()).is_some() {
+            value.runtime.staging.remove(m.id());
+            false
+        } else {
+            true
+        }
+    });
     let last = value
         .runtime
         .pending
         .iter()
         .rev()
-        .find(|m| same_principal(&m.owner, &owner))
+        .find(|m| same_principal(&m.owner, &owner) && !value.runtime.blocked.contains_key(m.id()))
         .map(|m| &m.body["payload"])
         .or_else(|| {
             value
@@ -286,10 +299,56 @@ fn enqueue_with_pause_reserve(
     let mut nonce = [0u8; 16];
     getrandom::getrandom(&mut nonce).map_err(|_| "无法生成配置提交标识。")?;
     let mutation_id = hex::encode(nonce);
-    let body = serde_json::json!({"schema_version":1,"device_id":owner.device_id,"mutation_id":mutation_id,
-        "local_revision":value.settings_revision.saturating_add(1),"target":{"platform":crate::expected_source_type(&account),"source_account_id":account},"payload":desired});
+    let body = envelope(&owner.device_id, &account, &mutation_id, value.settings_revision.saturating_add(1), desired);
     value.runtime.pending.push(Mutation { owner, body });
     Ok(())
+}
+
+impl Mutation {
+    pub(crate) fn id(&self) -> &str {
+        self.body["mutation_id"].as_str().unwrap_or_default()
+    }
+}
+
+pub(crate) fn envelope(device: &str, account: &str, mutation: &str, revision: u64, payload: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"schema_version":1,"device_id":device,"mutation_id":mutation,
+        "local_revision":revision,"target":{"platform":crate::expected_source_type(account),"source_account_id":account},"payload":payload})
+}
+
+fn confirmed<'a>(value: &'a AppSettings, owner: &UploadOwner) -> Option<&'a serde_json::Value> {
+    let source = value.runtime.sources.get(&owner.account_id)?;
+    if !source.completed || source.draft || !source.owner.as_ref().is_some_and(|old| same_principal(old, owner)) {
+        return None;
+    }
+    source.active.as_ref().or_else(|| source.acknowledged.as_ref()
+        .filter(|body| body["setup_state"] == "completed"))
+}
+
+fn range_confirmed(value: &AppSettings, account: &str, active: &serde_json::Value, name: &str) -> bool {
+    match (value.chat.initial_ranges.get(account).and_then(|ranges| ranges.get(name)), active["initial_ranges"].get(name)) {
+        (None, None) => true,
+        (Some(local), Some(remote)) => remote["since"].as_i64() == local.since
+            && remote["until"].as_i64() == local.until,
+        _ => false,
+    }
+}
+
+/// A local removal takes effect at once. Both consent and first-history dates must
+/// already be confirmed before a conversation enters a new batch.
+pub(crate) fn upload_names<'a>(value: &'a AppSettings, owner: &'a UploadOwner) -> impl Iterator<Item = &'a String> {
+    let active = confirmed(value, owner);
+    let approved: HashSet<&str> = active.and_then(|body| body["usernames"].as_array())
+        .into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+    value.chat.allowed_usernames.get(&owner.account_id).into_iter().flatten().filter(move |name| {
+        approved.contains(name.as_str()) && active.is_some_and(|body| range_confirmed(value, &owner.account_id, body, name))
+    })
+}
+
+pub(crate) fn upload_scope_confirmed(value: &AppSettings, owner: &UploadOwner, names: &[String]) -> bool {
+    let Some(active) = confirmed(value, owner) else { return false };
+    let Some(approved) = active["usernames"].as_array() else { return false };
+    names.iter().all(|name| approved.iter().any(|entry| entry.as_str() == Some(name))
+        && range_confirmed(value, &owner.account_id, active, name))
 }
 
 /// A paused backup can still re-read databases. Uploads keep using `ready`.
@@ -315,11 +374,15 @@ pub fn ready(value: &AppSettings, owner: &UploadOwner) -> bool {
         && database_check_allowed(value, owner)
         && (crate::whatsapp::is_account(&owner.account_id)
             || value.runtime.sources[&owner.account_id].wechat_key_failure.is_none())
-        && !value
+        && value
             .runtime
             .pending
             .iter()
-            .any(|m| same_principal(&m.owner, owner))
+            .filter(|m| same_principal(&m.owner, owner))
+            .all(|m| confirmed(value, owner).is_some_and(|active| {
+                ["setup_state", "enabled", "backup", "sync_interval_seconds"].iter()
+                    .all(|field| m.body["payload"][field] == active[field])
+            }))
 }
 
 #[cfg(test)]

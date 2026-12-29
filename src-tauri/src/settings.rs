@@ -1069,13 +1069,10 @@ pub fn validate(settings: &AppSettings) -> Result<(), String> {
     if settings.chat.allowed_usernames.len() > 20 {
         return Err("最多支持 20 个微信账号的白名单配置。".into());
     }
-    if settings.chat.initial_ranges.len() > 20 || settings.chat.initial_ranges.values().any(|ranges| ranges.len() > 1000 || ranges.iter().any(|(name, range)| name.is_empty() || name.len() > 512 || range.since.zip(range.until).is_some_and(|(start, end)| start >= end))) {
+    if settings.chat.initial_ranges.len() > 20 || settings.chat.initial_ranges.values().any(|ranges| ranges.iter().any(|(name, range)| name.is_empty() || name.len() > 512 || range.since.zip(range.until).is_some_and(|(start, end)| start >= end))) {
         return Err("首次上传日期范围无效。".into());
     }
     for usernames in settings.chat.allowed_usernames.values() {
-        if usernames.len() > 1000 {
-            return Err(format!("单个账号最多配置 1000 个会话，当前选择了 {} 个。", usernames.len()));
-        }
         if usernames.iter().any(|username| username.is_empty() || username.len() > 512) {
             return Err("存在空的会话 ID 或超过 512 字节的会话 ID，请检查会话数据。".into());
         }
@@ -1091,8 +1088,7 @@ fn validate_sync(sync: &SyncSettings) -> Result<(), String> {
         return Err("最多支持 20 个微信账号的同步进度。".into());
     }
     for cursors in sync.cursors.values() {
-        if cursors.len() > 1000
-            || cursors.iter().any(|(username, cursor)| {
+        if cursors.iter().any(|(username, cursor)| {
                 username.is_empty()
                     || username.len() > 512
                     || cursor.time < 0
@@ -1481,10 +1477,10 @@ mod tests {
     }
 
     #[test]
-    fn conversation_validation_distinguishes_count_and_id() {
+    fn conversation_validation_retains_id_limits_without_a_count_limit() {
         let mut settings = AppSettings::default();
         settings.chat.allowed_usernames.insert("account".into(), (0..1001).map(|i| format!("chat{i}")).collect());
-        assert!(validate(&settings).unwrap_err().contains("1001"));
+        assert!(validate(&settings).is_ok());
         settings.chat.allowed_usernames.insert("account".into(), vec!["x".repeat(513)]);
         assert!(validate(&settings).unwrap_err().contains("512 字节"));
     }

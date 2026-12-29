@@ -110,7 +110,7 @@ const invoke = async (command, args) => {
       if(offset)pageReads.push([args.accountId,offset]);
       if(offset&&args.accountId===wechat&&failNextWeChatPage){failNextWeChatPage=false;throw Error('temporary local read failure');}
       if (longSessionPages && args.accountId !== account) {
-        const start = Math.min(offset, 1000);
+        const start = offset;
         const other = args.accountId === otherWeChat;
         const count = Math.min(args.limit, pagedTotal(args.accountId) - start);
         return Array.from({ length: count }, (_, i) => {
@@ -155,6 +155,7 @@ const PlatformBar = () => null;
 const RefreshNotice = () => null;
 const component = () => null;
 const mockedRequire = id => {
+  if (id.endsWith('/useListWindow')) return { useDebouncedValue: value => value, useListWindow: (_, count) => ({ start: 0, end: count, before: 0, after: 0, measure() {} }) };
   if (id === 'react') return react;
   if (id === 'react/jsx-runtime') return jsx;
   if (id === '@tauri-apps/api/core') return { isTauri: () => true };
@@ -467,22 +468,19 @@ rows()[0].props.onClick();
 tree = render();
 nodes(tree).find(node => node.type === MessagePane).props.onLatestMessage(wechat, '1', { text: 'Preview from readable messages', time: 10002 });
 tree = render();
-for (let offset = 300; offset <= 1000; offset += 50) await loadWeChatPage();
+for (let offset = 300; offset <= 1100; offset += 50) await loadWeChatPage();
 assert.equal(rowKeys()[0], key(wechat, 1), 'the newest conversation stays at the top after scrolling through later pages');
 assert.ok(textOf(rows()[0]).includes('Preview from readable messages'), 'a later index page cannot replace the message-backed preview');
 assert.ok(!textOf(tree).includes('Unconfirmed index result'));
-assert.deepEqual(pageReads.at(-1), [wechat, 1000]);
-assert.equal(rowKeys().at(-1), key(wechat, 1049), 'the last supported full page is retained');
-const limitNotice = '已达到会话读取上限，可能还有更早的会话。';
-assert.ok(textOf(tree).includes(limitNotice));
-assert.ok(!textOf(tree).includes('已到列表末尾。'), 'a full page at the API cap does not prove exhaustion');
+assert.deepEqual(pageReads.at(-1), [wechat, 1100]);
+assert.equal(rowKeys().at(-1), key(wechat, 1099), 'the conversations past 1000 remain reachable');
+assert.ok(textOf(tree).includes('已到列表末尾。'));
 assert.equal(moreButton(), undefined);
 const lastPageReadCount = pageReads.length;
 await loadWeChatPage();
-assert.equal(pageReads.length, lastPageReadCount, 'do not request an offset the native API would clamp to the same page');
+assert.equal(pageReads.length, lastPageReadCount, 'do not request another page after the end');
 selectPlatform('whatsapp');
-assert.ok(moreButton(), 'a capped WeChat account does not stop WhatsApp pagination');
-assert.ok(!textOf(tree).includes(limitNotice));
+assert.ok(moreButton(), 'the end of WeChat paging does not stop WhatsApp pagination');
 
 selectPlatform('wechat');
 const loadedKeys = rowKeys().sort();

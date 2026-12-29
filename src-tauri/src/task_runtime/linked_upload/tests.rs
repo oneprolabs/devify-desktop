@@ -70,7 +70,7 @@ fn canceled_batch_is_confirmed_by_readback_without_advancing_sync() {
         };
         let token = format!(
             "header.{}.signature",
-            URL_SAFE_NO_PAD.encode(br#"{"device_id":"device-a","exp":4102444800}"#)
+            URL_SAFE_NO_PAD.encode(br#"{"user_id":9,"device_id":"device-a","exp":4102444800}"#)
         );
         let path = "/api/v1/chat/uploads/42";
         let mut requests = vec![(format!("GET {path}"), "200 OK", initial)];
@@ -91,6 +91,7 @@ fn canceled_batch_is_confirmed_by_readback_without_advancing_sync() {
                         Err(error) => panic!("{error}"),
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();

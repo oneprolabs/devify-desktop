@@ -60,7 +60,7 @@ pub(super) async fn cancel_removed_scope(
     let value = settings::load(data)?;
     validate_owner_state(&value, owner, token)?;
     let live = value.upload_queue.iter().find(|item| item.id == job.id);
-    if !config_runtime::ready(&value, owner)
+    if !config_runtime::same_principal(&config_runtime::local_owner(data, &value, &owner.account_id)?, owner)
         || desktop_credentials::load(data, &owner.base_url)?.access != token
         || !live.is_some_and(|live| {
             live.owner.as_ref() == Some(owner)

@@ -58,6 +58,9 @@ For browser and native checks, follow [Connector E2E](../scripts/CONNECTOR_E2E.m
 Report simulated browser tests, packaged smoke checks and real server E2E separately.
 Use Dev and the development service for routine testing.
 
+See [Large backup configuration](large-backup-config.md) for #208 scope, #221
+negotiation, replay and rollback.
+
 ### WeChat backup recovery
 
 The scheduled backup reads message shards independently of the optional
