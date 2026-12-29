@@ -13,7 +13,7 @@ struct Roster {
     data: PathBuf,
     owner: UploadOwner,
     token: String,
-    revision: u64,
+    revision: (u64, u64),
     rows: Vec<SessionItem>,
 }
 
@@ -23,7 +23,7 @@ pub(crate) fn page(
     data: PathBuf,
     owner: UploadOwner,
     token: String,
-    revision: u64,
+    revision: (u64, u64),
     offset: usize,
     limit: usize,
     read: impl FnOnce() -> Result<Vec<SessionItem>, String>,
@@ -136,7 +136,7 @@ mod tests {
                         dir.path().to_owned(),
                         owner,
                         token.clone(),
-                        revision,
+                        (revision, 0),
                         offset,
                         100,
                         load,

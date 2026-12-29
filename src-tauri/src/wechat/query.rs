@@ -804,6 +804,34 @@ pub fn session_catalog(cache: &Path) -> Result<Vec<SessionItem>, String> {
     read_sessions(cache, None, None, 0, true)
 }
 
+pub(crate) fn backup_heads(cache: &Path, selected: &[String]) -> Result<HashMap<String, crate::chat::backup_heads::BackupHead>, String> {
+    use crate::chat::backup_heads::BackupHead;
+    let db = open_readonly(&cache.join("session/session.db"))?;
+    let table = table_like(&tables(&db), "session").ok_or("没有会话摘要表。")?;
+    let cols = columns(&db, &table);
+    let name = pick(&cols, &["username", "user_name"]).ok_or("会话摘要缺少会话标识。")?;
+    let time = pick(&cols, &["last_timestamp", "sort_timestamp", "last_time", "timestamp"]).ok_or("会话摘要缺少活动时间。")?;
+    let expr = |names: &[&str]| pick(&cols, names).map(quote).unwrap_or_else(|| "NULL".into());
+    let local_id = expr(&["last_msg_local_id", "last_local_id"]);
+    let unread = expr(&["unread_count"]);
+    let preview = expr(&["summary", "digest", "last_msg_content"]);
+    let sql = format!("SELECT {},{}, {local_id}, {unread}, substr(CAST({preview} AS BLOB),1,128) FROM {}", quote(name), quote(time), quote(&table));
+    let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let selected: HashSet<_> = selected.iter().map(String::as_str).collect();
+    let mut heads = HashMap::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let name: String = row.get(0).map_err(|e| e.to_string())?;
+        if !selected.contains(name.as_str()) { continue; }
+        let time: i64 = row.get(1).unwrap_or(0);
+        let time = if time > 1_000_000_000_000 { time / 1000 } else { time };
+        let head = BackupHead::new(time, row.get(2).ok(), row.get(3).ok(), row.get_ref(4).ok().and_then(|v| v.as_blob().ok()).unwrap_or_default());
+        let entry = heads.entry(name).or_insert(head);
+        if (head.time, head.local_id) > (entry.time, entry.local_id) { *entry = head; }
+    }
+    Ok(heads)
+}
+
 fn read_sessions(cache:&Path,allowed_usernames:Option<&HashSet<String>>,limit:Option<usize>,offset:usize,catalog:bool)->Result<Vec<SessionItem>,String>{
     let path = cache.join("session").join("session.db");
     if !path.exists() {

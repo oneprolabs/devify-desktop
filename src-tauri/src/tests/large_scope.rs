@@ -215,3 +215,56 @@ fn wechat_tail_can_plan_incremental_messages_after_restart() {
         );
     }
 }
+
+#[test]
+fn completion_of_an_old_range_does_not_consume_new_history() {
+    let mut value = settings::AppSettings::default();
+    let old_range = settings::InitialRange {
+        since: Some(200),
+        until: None,
+    };
+    let new_range = settings::InitialRange {
+        since: Some(100),
+        until: None,
+    };
+    value.chat.initial_ranges.insert(
+        "source".into(),
+        HashMap::from([("chat".into(), new_range.clone())]),
+    );
+    let chunk = settings::InitialChunk {
+        since: Some(200),
+        until: Some(400),
+        baseline: settings::SyncCursor {
+            time: 399,
+            local_id: 5,
+            boundary_count: Some(1),
+        },
+        position: settings::SyncCursor {
+            time: 399,
+            local_id: 5,
+            boundary_count: Some(1),
+        },
+        final_chunk: true,
+        space_id: "test".into(),
+        base_url: "http://localhost".into(),
+    };
+    value.upload_queue.push(settings::UploadJob {
+        account_id: "source".into(),
+        status: "completed".into(),
+        initial_chunks: BTreeMap::from([("chat".into(), chunk.clone())]),
+        initial_policies: BTreeMap::from([("chat".into(), Some(old_range))]),
+        ..Default::default()
+    });
+    assert!(value.upload_queue[0].initial_policy_changed(&value));
+    apply_completed_uploads(&mut value);
+    assert!(value.sync.cursors.is_empty());
+    assert_eq!(value.chat.initial_ranges["source"]["chat"], new_range);
+    value.upload_queue[0]
+        .initial_chunks
+        .insert("chat".into(), chunk);
+    value.upload_queue[0]
+        .initial_policies
+        .insert("chat".into(), Some(new_range));
+    apply_completed_uploads(&mut value);
+    assert_eq!(value.sync.cursors["source"]["chat"].local_id, 5);
+}

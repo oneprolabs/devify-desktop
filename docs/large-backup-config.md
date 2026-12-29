@@ -67,3 +67,84 @@ stub, not a server deployment. A signed Dev smoke check is separate from a full
 real-source/real-server verification. Never run a performance or migration fixture
 against the installed app's data or send synthetic or existing personal history to
 a live server merely for acceptance.
+
+## P1: prioritization and performance evidence
+
+Normal scheduled runs check the source revision first, then read a session-only
+projection when it changes. WeChat reuses its guarded snapshot refresh, combining
+available last-message row ID, time, unread indicator and a bounded preview
+fingerprint; WhatsApp uses database/WAL file metadata and its Core Data last-message
+row ID/date with the same change detection. The projection is a **hint**, never
+upload coverage. The two readers do not rely on a clock or notification as proof
+that a message was uploaded. The regular schedule and wake follow-up still apply.
+
+At most three incremental turns precede a waiting history turn. The original
+8-conversation/approximately 200-message batch and single upload executor remain.
+First history keeps its frozen end and partial position; recent increments in other
+selected conversations can go first. A timed, paged full check resumes from the
+saved scan position when due (daily under a normal interval schedule); the existing
+older-history repair remains the fallback for inserts behind a cursor or a missing
+or identical session hint. A missing/unreadable summary does not suppress the
+previous full check. Under local read pressure or high Unix load, the coordinator
+gives history more time between batches. Failures use the existing bounded backoff
+with jitter. It does not create a new parallel reader or change the backup window.
+
+The coordinator caches the allowed/confirmed intersection by source owner and
+settings/confirmation revision. Only the selected batch's checkpoints are compared
+when committing its plan. Background-only changes skip the legacy JSON mirror and
+no longer build full JSON trees to decide whether user settings changed. The
+SQLite state and upload transaction are still authoritative; **this change does
+not migrate cursors to per-conversation rows**. The chat workbench refreshes the
+head of large loaded lists and bounds deep badge requests to a window and the
+latest loaded tail. Pending counts for large lists include checked rows only.
+
+`python3 scripts/measure-large-backup.py` compares the SQL access shapes in an
+isolated synthetic SQLite fixture: seven samples on the same Mac (`Mac16,1`, 10
+logical CPUs, 16 GiB). It holds message content, indexes and same-second arrivals
+constant and verifies exactly the same new message IDs and synthetic text. The
+P95 of seven cases is the maximum. These are not process or cloud upload latencies.
+
+| Selected / active | Deep conversations, full → priority | SQL wall P50/P95, full → priority | SQL CPU P50, full → priority | Unchanged SQL P50/P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 / 100 | 1,000 → 100 | 30.87/43.87 → 3.69/4.14 ms | 28.33 → 3.67 ms | 0.46/0.50 ms |
+| 10,000 / 100 | 10,000 → 100 | 306.76/342.93 → 8.59/11.28 ms | 278.38 → 8.37 ms | 5.12/5.22 ms |
+| 30,000 / 300 | 30,000 → 300 | 965.72/1209.97 → 29.15/48.35 ms | 833.25 → 25.73 ms | 17.61/21.21 ms |
+
+Peak RSS for the entire benchmark process (both strategies in one run) was
+21,676,032 bytes. `/usr/bin/time -l` reported zero block I/O operations for the
+cached test and there was no network connection. This does not establish a disk
+or per-strategy peak-memory improvement for the desktop app. On the browser IPC
+fixture, native-independent select-all click-to-visible-count measurements were
+193/77 ms (WeChat/WhatsApp, 1001) and 137/133 ms (30,000). These single observations
+include browser automation overhead, and are not first-screen timing targets.
+
+Real source data, a deployed #221 service, large actual SQLite copies/WALs,
+loss and retry across a real network, history convergence under sustained load,
+per-strategy app RSS/disk I/O and discovery-to-ingestion P50/P95 are separate
+acceptance work. Do not infer those results from the synthetic model.
+
+### Signed macOS Dev acceptance against a loopback fixture
+
+- Built with `npm run desktop:build:dev`, verified the `local.wechat.devifybridge.dev`
+  signature, and ran the workspace bundle without installing or replacing either
+  app. Used a new temporary home, temporary local Agent port and a sandbox
+  allowing only loopback outbound traffic. Source databases and credentials were
+  synthetic. The installed Dev process and its data were not used.
+- In the actual native settings window, selected the WhatsApp import editor,
+  searched for synthetic chat 1002, cleared that result, and saved the remaining
+  **1001**. The UI displayed the saved notice; the mock received one config PUT,
+  the native outbox emptied, and the original 1002 cursor records were retained.
+- In a separate native run with **1002** selected per platform, the application
+  archived and submitted one new message in both the 1001st and final conversation
+  of each source. Stopped only the fixture process, inserted a second message at
+  the **same second** in each conversation, then relaunched with the same
+  temporary state. Both platforms advanced the corresponding cursors after
+  completion; the native store still had 1002 cursors per platform. The mock
+  observed four archives and eight unique messages (four per platform), zero
+  out-of-scope messages, and 42 HTTP requests including startup/identity checks.
+  A separate restart also confirmed already-processed pending batches without
+  resending their archives.
+- These checks exercise a real signed UI, native readers, persistence, scheduler,
+  ZIP construction, transport and reconciliation; the storage inputs and server
+  were fixtures. They do not verify a real WeChat/WhatsApp login, production data,
+  network fault conditions, #221 deployment, or production index/dedup behavior.

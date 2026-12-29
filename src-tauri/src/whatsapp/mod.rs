@@ -151,7 +151,7 @@ fn signature(path: &Path) -> SourceSignature {
             .modified()
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|value| value.as_millis() as u64)
+            .map(|value| value.as_nanos() as u64)
             .unwrap_or_default();
         (mtime, meta.len())
     };
@@ -335,6 +335,34 @@ fn is_visible(chat: &str) -> bool {
         && (is_group(chat) || chat.ends_with("@s.whatsapp.net") || chat.ends_with("@lid"))
 }
 
+pub(crate) fn backup_stamp() -> Result<String, String> {
+    serde_json::to_string(&signature(&source_db()?)).map_err(|e| e.to_string())
+}
+
+pub(crate) fn backup_heads(data: &Path, selected: &[String]) -> Result<HashMap<String, crate::chat::backup_heads::BackupHead>, String> {
+    use crate::chat::backup_heads::BackupHead;
+    let db = open(data)?;
+    let cols = columns(&db, "ZWACHATSESSION");
+    let jid = require(&cols, &["ZCONTACTJID"], "ZWACHATSESSION")?;
+    let date = require(&cols, &["ZLASTMESSAGEDATE"], "ZWACHATSESSION")?;
+    let expr = |name: &str| if cols.iter().any(|col| col == name) { name.to_owned() } else { "NULL".into() };
+    let sql = format!("SELECT {jid},{date},{},{},substr(CAST({} AS BLOB),1,128) FROM ZWACHATSESSION WHERE {jid} IS NOT NULL",
+        expr("ZLASTMESSAGE"), expr("ZUNREADCOUNT"), expr("ZLASTMESSAGETEXT"));
+    let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let selected: HashSet<_> = selected.iter().map(String::as_str).collect();
+    let mut heads = HashMap::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let name: String = row.get(0).map_err(|e| e.to_string())?;
+        if !selected.contains(name.as_str()) { continue; }
+        let time = row.get(1).ok().map(core_data_time).unwrap_or_default();
+        let head = BackupHead::new(time, row.get(2).ok(), row.get(3).ok(), row.get_ref(4).ok().and_then(|v| v.as_blob().ok()).unwrap_or_default());
+        let entry = heads.entry(name).or_insert(head);
+        if (head.time, head.local_id) > (entry.time, entry.local_id) { *entry = head; }
+    }
+    Ok(heads)
+}
+
 /// Sessions newest first, mapped onto the same shape the WeChat reader returns.
 pub fn sessions(app_data: &Path) -> Result<Vec<SessionItem>, String> {
     sessions_from(&*open(app_data)?)
@@ -459,10 +487,14 @@ fn attach_communities(conn: &Connection, sessions: &mut [SessionItem]) {
     let parent_names: HashMap<String, String> = sessions.iter().filter(|s| parents.contains(&s.username))
         .map(|s| (s.username.clone(), s.display.clone())).collect();
     let mut memberships: HashMap<String, HashSet<String>> = HashMap::new();
-    if table_exists(conn, "ZWAMESSAGE") {
-        let sql = "SELECT s.ZCONTACTJID, m.ZTEXT FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION WHERE m.ZMESSAGETYPE = 6 AND m.ZTEXT IS NOT NULL";
-        if let Ok(mut statement) = conn.prepare(sql) {
-            if let Ok(rows) = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+    if !parent_names.is_empty() && table_exists(conn, "ZWAMESSAGE") {
+        let mut sql = "SELECT s.ZCONTACTJID, m.ZTEXT FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION WHERE m.ZMESSAGETYPE = 6 AND m.ZTEXT IS NOT NULL".to_owned();
+        let page_names: Vec<_> = if sessions.len() <= 100 { sessions.iter().map(|row| &row.username).collect() } else { Vec::new() };
+        if !page_names.is_empty() {
+            sql.push_str(&format!(" AND s.ZCONTACTJID IN ({})", vec!["?"; page_names.len()].join(",")));
+        }
+        if let Ok(mut statement) = conn.prepare(&sql) {
+            if let Ok(rows) = statement.query_map(rusqlite::params_from_iter(page_names), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
                 for (chat, text) in rows.flatten() {
                     let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
                     if let Some(parent) = event.get("parent_group_jid").and_then(|value| value.as_str()).filter(|parent| parent_names.contains_key(*parent)) {

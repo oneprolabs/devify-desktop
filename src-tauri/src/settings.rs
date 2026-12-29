@@ -69,7 +69,7 @@ pub struct AppSettings {
 /// ``times``, local time) or ``manual`` (never on its own). The window and weekday list only
 /// apply when ``window_enabled`` is set: ``deny`` pauses uploads inside the window, ``allow``
 /// restricts them to it.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct BackupSettings {
     pub mode: String,
@@ -94,7 +94,7 @@ pub const ATTACHMENT_LIMIT_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Output language for generated text. ``ui`` is the interface language, ``summary`` what the
 /// agent writes for summaries and daily reports, ``ask`` the preferred answer language.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct LanguageSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,7 +187,7 @@ impl Default for BackupSettings {
 /// identifier. The time alone cannot tell "nothing new" from "a new message landed in the
 /// same second", so the pair decides whether a run is needed. Uploads still start at
 /// ``time`` (inclusive) and the server deduplicates by ``message_key``.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct SyncCursor {
     pub time: i64,
@@ -207,7 +207,7 @@ impl SyncCursor {
 }
 
 /// Incremental upload state for the allowlisted conversations.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct VoiceUploadSettings {
     /// Automatically decode and transcribe voice messages during upload preparation.
@@ -390,6 +390,9 @@ pub struct UploadJob {
     pub covered: BTreeMap<String, SyncCursor>,
     pub initial_baselines: BTreeMap<String, SyncCursor>,
     pub initial_chunks: BTreeMap<String, InitialChunk>,
+    /// Original user ranges, independent of each chunk's moving lower bound.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub initial_policies: BTreeMap<String, Option<InitialRange>>,
     pub sync_advance: bool,
     pub continue_sync: bool,
     /// None means the source was not recorded by an older version.
@@ -413,7 +416,7 @@ pub struct UploadOwner {
     pub device_id: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct InitialChunk {
     pub since: Option<i64>,
     pub until: Option<i64>,
@@ -453,6 +456,13 @@ pub struct UploadScope {
 }
 
 impl UploadJob {
+    pub(crate) fn initial_policy_changed(&self, settings: &AppSettings) -> bool {
+        let ranges = settings.chat.initial_ranges.get(&self.account_id);
+        self.initial_policies.iter().any(|(name, original)| {
+            original.as_ref() != ranges.and_then(|ranges| ranges.get(name))
+        })
+    }
+
     pub fn can_recover_create(&self) -> bool {
         !self.legacy_failure_confirmed && self.batch_id.is_none()
             && self.create_started == Some(true) && self.package_digest.is_some()
@@ -519,6 +529,7 @@ impl Default for UploadJob {
             covered: BTreeMap::new(),
             initial_baselines: BTreeMap::new(),
             initial_chunks: BTreeMap::new(),
+            initial_policies: BTreeMap::new(),
             sync_advance: false,
             continue_sync: false,
             continuation_manual: None,
@@ -532,7 +543,7 @@ impl Default for UploadJob {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct ConnectorSettings {
     /// Candidate sources the user asked to be told about once they ship. Local only: the
@@ -557,7 +568,7 @@ impl Default for ConnectorSettings {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct ChatPolicy {
     pub allowed_usernames: HashMap<String, Vec<String>>,
@@ -565,14 +576,14 @@ pub struct ChatPolicy {
     pub sync_interval_seconds: u64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct InitialRange {
     pub since: Option<i64>,
     pub until: Option<i64>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct DevifySettings {
     pub base_url: String,
@@ -669,7 +680,7 @@ pub struct AutomationSettings {
 /// Which local agent CLI performs summaries. Credentials and model selection stay in the
 /// agent's own configuration; this only stores the choice, an optional pinned path and the
 /// generation parameters.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct AgentSettings {
     /// None preserves the pre-switch behavior of an existing configured installation.
@@ -684,7 +695,7 @@ pub struct AgentSettings {
 }
 
 /// Per-host overrides; shared summary instructions stay on AgentSettings.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct AgentProfile {
     pub command: String,
@@ -828,7 +839,7 @@ impl Default for AgentSettings {
 /// Where the reference key extractor lives, once the user picks it in the app. Keeping it in
 /// settings means the guided flow never asks the user to set an environment variable and
 /// restart.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct KeysSettings {
     pub extractor_path: String,
@@ -899,7 +910,7 @@ pub fn save(app_data: &Path, settings: &AppSettings) -> Result<(), String> {
     store_base_url(&mut updated);
     let _identity = identity_write_guard(&current, &updated)?;
     assign_revisions(&current, &mut updated)?;
-    save_unlocked(app_data, &updated)?;
+    save_unlocked(app_data, &current, &updated)?;
     if _identity.is_some() { crate::desktop_credentials::advance_generation_locked()?; }
     Ok(())
 }
@@ -914,7 +925,7 @@ pub fn update(app_data: &Path, mutate: impl FnOnce(&mut AppSettings) -> Result<(
     validate(&updated)?;
     let _identity = identity_write_guard(&current, &updated)?;
     assign_revisions(&current, &mut updated)?;
-    save_unlocked(app_data, &updated)?;
+    save_unlocked(app_data, &current, &updated)?;
     if _identity.is_some() { crate::desktop_credentials::advance_generation_locked()?; }
     Ok(updated)
 }
@@ -937,7 +948,7 @@ pub(crate) fn update_identity(app_data: &Path, mutate: impl FnOnce(&mut AppSetti
     validate(&updated)?;
     let changed = identity_changed(&current, &updated);
     assign_revisions(&current, &mut updated)?;
-    save_unlocked(app_data, &updated)?;
+    save_unlocked(app_data, &current, &updated)?;
     if changed { crate::desktop_credentials::advance_generation_locked()?; }
     Ok(updated)
 }
@@ -958,23 +969,27 @@ fn identity_write_guard<'a>(current: &AppSettings, next: &AppSettings) -> Result
     } else { Ok(None) }
 }
 
-fn user_settings_view(settings: &AppSettings) -> Result<serde_json::Value, String> {
-    let mut value = serde_json::to_value(settings).map_err(|e| format!("序列化应用策略失败：{e}"))?;
-    if let Some(root) = value.as_object_mut() {
-        root.remove("settings_revision"); root.remove("user_settings_revision"); root.remove("upload_queue"); root.remove("runtime");
-        if let Some(sync) = root.get_mut("sync").and_then(serde_json::Value::as_object_mut) {
-            for name in ["saved_progress", "owners", "cursors", "initial_progress", "wechat_repairs", "whatsapp_history_repair", "continuation", "pending_voice", "last_run_at", "last_status", "last_error", "last_message_count"] { sync.remove(name); }
-        }
-        if let Some(automation) = root.get_mut("automation").and_then(serde_json::Value::as_object_mut) {
-            for name in ["last_daily_run", "last_daily_status", "last_daily_error", "daily_topic_id", "daily_topic_space_id", "last_schedule_sync_at", "last_schedule_signature", "last_schedule_error"] { automation.remove(name); }
-        }
-    }
-    Ok(value)
+// Compare user fields directly: materializing both full JSON trees also copied
+// every pending configuration, archived profile and confirmed cursor per batch.
+fn user_settings_changed(before: &AppSettings, after: &AppSettings) -> bool {
+    before.active_account_id != after.active_account_id
+        || before.chat != after.chat
+        || before.connectors != after.connectors
+        || before.devify != after.devify
+        || before.agent != after.agent
+        || before.keys != after.keys
+        || before.sync.enabled != after.sync.enabled
+        || before.voice != after.voice
+        || before.backup != after.backup
+        || before.language != after.language
+        || before.automation.enabled != after.automation.enabled
+        || before.automation.daily_summary_enabled != after.automation.daily_summary_enabled
+        || before.automation.daily_time != after.automation.daily_time
 }
 
 fn assign_revisions(current: &AppSettings, updated: &mut AppSettings) -> Result<(), String> {
     updated.settings_revision = current.settings_revision.checked_add(1).ok_or("应用策略版本已耗尽。")?;
-    updated.user_settings_revision = if user_settings_view(current)? != user_settings_view(updated)? {
+    updated.user_settings_revision = if user_settings_changed(current, updated) {
         current.user_settings_revision.checked_add(1).ok_or("用户设置版本已耗尽。")?
     } else { current.user_settings_revision };
     Ok(())
@@ -984,11 +999,13 @@ fn store_base_url(settings: &mut AppSettings) {
     settings.devify.base_url = stored_base_url(&settings.devify.base_url);
 }
 
-fn save_unlocked(app_data: &Path, updated: &AppSettings) -> Result<(), String> {
+fn save_unlocked(app_data: &Path, previous: &AppSettings, updated: &AppSettings) -> Result<(), String> {
     crate::task_store::save(app_data, updated)?;
     // The SQLite transaction above is authoritative. The JSON copy is only a
     // compatibility mirror; failure to refresh it must not replay committed tasks.
-    if let Err(error) = save_json_mirror(app_data, updated) { eprintln!("无法更新配置镜像：{error}"); }
+    if previous.user_settings_revision != updated.user_settings_revision || !path(app_data).exists() {
+        if let Err(error) = save_json_mirror(app_data, updated) { eprintln!("无法更新配置镜像：{error}"); }
+    }
     Ok(())
 }
 

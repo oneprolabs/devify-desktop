@@ -28,9 +28,6 @@ pub(crate) async fn chat_sessions(
     validate_account_id(&account_id)?;
     let data = app_data(&app);
     let value = settings::load(&data)?;
-    let mut allowed: HashSet<String> = config_runtime::browse_names(&value, &account_id)
-        .into_iter()
-        .collect();
     let principal = config_runtime::local_owner(&data, &value, &account_id)?;
     if value
         .runtime
@@ -41,16 +38,6 @@ pub(crate) async fn chat_sessions(
         .is_some_and(|old| !config_runtime::same_principal(old, &principal))
     {
         return Ok(Vec::new());
-    }
-    if let Some(name) = focus_username {
-        allowed.retain(|v| v == &name);
-    }
-    if let Some(names) = focus_usernames {
-        if names.len() > 40 {
-            return Err("一次最多读取 40 个会话名称。".into());
-        }
-        let names: HashSet<_> = names.into_iter().collect();
-        allowed.retain(|v| names.contains(v));
     }
     let wa = whatsapp::is_account(&account_id);
     if wa {
@@ -63,18 +50,22 @@ pub(crate) async fn chat_sessions(
     let limit = limit.unwrap_or(50).clamp(1, 100);
     let offset = offset.unwrap_or(0);
     if let Some(token) = page_token {
-        let revision = value.user_settings_revision;
+        if focus_username.is_some() || focus_usernames.is_some() {
+            return Err(session_pages::EXPIRED.into());
+        }
+        let revision = (value.user_settings_revision, value.runtime.sources.get(&account_id)
+            .map_or(0, |source| source.confirmed_revision));
         return tauri::async_runtime::spawn_blocking(move || {
             let page = session_pages::page(data.clone(), principal, token, revision, offset, limit, || {
+                let allowed: HashSet<_> = config_runtime::browse_names(&value, &account_id).into_iter().collect();
+                if allowed.is_empty() { return Ok(Vec::new()); }
                 let mut catalog = if wa { whatsapp::session_catalog(&data)? } else { query::session_catalog(&cache)? };
                 catalog.retain(|row| allowed.contains(&row.username));
                 Ok(catalog)
             })?;
-            let wanted = page.iter().filter(|row| allowed.contains(&row.username))
-                .map(|row| row.username.clone()).collect::<HashSet<_>>();
-            if wanted.len() != page.len() {
-                return Err(session_pages::EXPIRED.into());
-            }
+            // The owner and both scope revisions were checked before admitting
+            // this page; no need to rebuild the full whitelist for each offset.
+            let wanted = page.iter().map(|row| row.username.clone()).collect::<HashSet<_>>();
             if wanted.is_empty() { return Ok(page); }
             // A bounded query reads the current presentation of the frozen IDs.
             let details = if wa {
@@ -88,6 +79,18 @@ pub(crate) async fn chat_sessions(
             let mut details: HashMap<_, _> = details.into_iter().map(|row| (row.username.clone(), row)).collect();
             Ok(page.into_iter().map(|row| details.remove(&row.username).unwrap_or(row)).collect())
         }).await.map_err(|e| format!("读取会话失败：{e}"))?;
+    }
+    let mut allowed: HashSet<String> = config_runtime::browse_names(&value, &account_id)
+        .into_iter().collect();
+    if let Some(name) = focus_username {
+        allowed.retain(|v| v == &name);
+    }
+    if let Some(names) = focus_usernames {
+        if names.len() > 40 {
+            return Err("一次最多读取 40 个会话名称。".into());
+        }
+        let names: HashSet<_> = names.into_iter().collect();
+        allowed.retain(|v| names.contains(v));
     }
     let cache_key = hex::encode(sha2::Sha256::digest(
         serde_json::to_vec(&(

@@ -8,7 +8,7 @@ import { registerDevifyDevice } from '../../shared/api/devifyDevice';
 import { sameServiceUrl, storedBaseUrl } from '../../shared/api/serviceUrl.ts';
 import { withPageSnapshotScopeChange } from '../../shared/state/pageSnapshots';
 import type { UploadOwner } from '../tasks/taskCloud';
-import { defaultSettings, mergeSettings, mergeSavedSettings, requireSettingsRevision, settingsSaveError, type AppSettings } from './settingsModel';
+import { defaultSettings, isSettingsConflict, mergeSettings, mergeSavedSettings, requireSettingsRevision, settingsSaveError, type AppSettings } from './settingsModel';
 import { AccountPicker } from '../connectors/AccountPicker';
 import { ConnectorIcon } from '../connectors/Connectors';
 import { WizardSessionPicker } from '../connectors/wizard/WizardSessionPicker';
@@ -305,7 +305,9 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
       setNotice(tf("已保存 {0} 个会话，重新打开聊天记录页面后生效。", keep.length));
       onSaved?.(keep.length);
     } catch (e) {
-      if (submitted && String(e).startsWith('设置已在本地保存，等待同步：')) {
+      const pendingPrefix = '设置已在本地保存，等待同步：';
+      const message = e instanceof Error ? e.message : String(e);
+      if (submitted && message.startsWith(pendingPrefix)) {
         const expected = submitted;
         const local = await invoke<AppSettings>('app_settings_get').then(requireSettingsRevision).catch(() => null);
         if (local && local.user_settings_revision >= expected.user_settings_revision && local.user_settings_revision <= expected.user_settings_revision + 1
@@ -318,8 +320,10 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
           }))) {
           confirmedRevision.current = local.user_settings_revision;
         }
+        setSaveError(tf("设置已在本地保存，等待同步：{0}", errorText(message.slice(pendingPrefix.length))));
+      } else {
+        setSaveError(isSettingsConflict(e) ? settingsSaveError(e) : errorText(e));
       }
-      setSaveError(settingsSaveError(e));
     } finally {
       saveLock.current = false;
       setSaving(false);

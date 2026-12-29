@@ -48,3 +48,30 @@ export async function runLargeScopeUi(task, base, pageLabel = 'p1') {
     assert.equal(await page.evaluate(() => window.__E2E__.calls.some(({command}) => command === 'devify_sync_now' || command.startsWith('devify_upload_create'))), false);
   }
 }
+
+export async function runLargeWorkbenchUi(task, base, pageLabel = 'p1') {
+  const page = task.page(pageLabel);
+  await page.goto(`${base}/scripts/connectors-e2e.html?chat&large=1001&backup-disabled`);
+  await page.waitForSelector('.chat-workbench-session');
+  for (const [label, prefix] of [['微信', '微信'], ['WhatsApp', 'WA']]) {
+    await page.click(`button[data-platform="${label === 'WhatsApp' ? 'whatsapp' : 'wechat'}"]`);
+    for (let wanted = 100; wanted <= 1050; wanted += 50) {
+      await page.waitForSelector('.chat-workbench-source-more button');
+      await page.evaluate(() => document.querySelector('.chat-workbench-source-more button').click());
+      await page.waitForFunction(n => document.querySelector('.chat-workbench-session-label span')?.textContent.trim() === `会话 · ${n}`, Math.min(wanted, 1001));
+    }
+    await page.evaluate(() => {
+      const list = document.querySelector('.chat-workbench-sessions');
+      list.scrollTop = list.scrollHeight;
+    });
+    await page.waitForFunction(prefix => [...document.querySelectorAll('.chat-workbench-session strong')].some(el => el.textContent === `${prefix}测试群聊 1001`), prefix);
+    assert.ok(await page.evaluate(() => document.querySelectorAll('.chat-workbench-session').length < 40));
+    assert.ok(await page.evaluate(() => document.querySelector('.chat-workbench-sessions').textContent.includes('已到列表末尾。')));
+  }
+  const reads = await page.evaluate(() => window.__E2E__.calls.filter(({command}) => command === 'chat_sessions' || command === 'devify_sync_now').map(({command,args}) => ({command,limit:args.limit,offset:args.offset??0})));
+  assert.equal(reads.some(row => row.command === 'devify_sync_now'), false);
+  assert.ok(reads.every(row => row.limit == null || row.limit <= 100));
+  assert.ok(reads.filter(row => row.offset === 1000).length >= 2);
+  assert.deepEqual(await page.evaluate(() => window.__E2E__.errors), []);
+  console.log('PASS simulated Workbench: both sources reach conversation 1001 with a virtual list and bounded read-only paging');
+}

@@ -113,6 +113,7 @@ pub(super) async fn flush_config_outbox(app: &AppHandle) -> Result<(), String> {
                     if source.active.as_ref() != Some(&mutation.body["payload"]) {
                         source.scan_remaining = 0;
                         source.last_run_at = None;
+                        source.last_full_scan_at = None;
                     }
                     source.active = Some(mutation.body["payload"].clone());
                 }
@@ -265,6 +266,7 @@ pub(super) fn task_runtime_status(app: AppHandle) -> Result<serde_json::Value, S
         job.voice_pending.clear();
         job.voice_processed.clear();
         job.initial_chunks.clear();
+        job.initial_policies.clear();
         job.initial_baselines.clear();
     }
     let errors: Vec<_> = s
@@ -351,6 +353,7 @@ fn source_snapshots(s: &settings::AppSettings, owners: &HashMap<String, settings
         serde_json::json!({
         "account_id": account,
         "platform": crate::expected_source_type(account),
+        "config_revision": source.confirmed_revision,
         "setup_complete": source.completed && !source.draft && source.active.is_some(),
         "backup_enabled": source.backup_enabled != Some(false),
         "backup_needs_keys": task_runtime::wechat_backup_needs_keys(account, source),

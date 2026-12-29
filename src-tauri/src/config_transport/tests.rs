@@ -259,6 +259,43 @@ fn legacy_and_staged_protocol_on_loopback_with_lost_responses_and_conflict() {
         let reopened = settings::load(data.path()).unwrap();
         assert!(reopened.runtime.staging.contains_key(original.id()));
         let original = reopened.runtime.pending.last().unwrap();
+        let root = format!("{}/uploads/{}", path(&owner), original.id());
+        let url = |suffix: &str| format!("{root}{suffix}?{}", query(&owner));
+        let digest = stub.lock().unwrap().manifest.as_ref().unwrap()["sha256"].clone();
+        let (status, body) = request(
+            data.path(),
+            &owner,
+            &token,
+            Method::POST,
+            &url("/commit"),
+            Some(json!({"sha256":digest}).to_string().into_bytes()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "MISSING_PARTS");
+        assert!(stub.lock().unwrap().saved.is_empty());
+        // A later part can already be staged (and replayed) when an earlier
+        // connection failed. Recovery must query and only fill the missing slots.
+        let chunks = parts(&original.body, 950_000).unwrap();
+        let last = chunks.len() - 1;
+        assert!(last > 1);
+        for _ in 0..2 {
+            let response = require_ok(
+                request(
+                    data.path(),
+                    &owner,
+                    &token,
+                    Method::PUT,
+                    &url(&format!("/parts/{last}")),
+                    Some(chunks[last].bytes.clone()),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(response["sha256"], chunks[last].digest);
+        }
         assert!(submit(data.path(), original, &token).await.is_err());
         submit(data.path(), original, &token).await.unwrap();
         {
@@ -267,7 +304,11 @@ fn legacy_and_staged_protocol_on_loopback_with_lost_responses_and_conflict() {
                 s.inline_requests, 1,
                 "chunks must never be sent as full v1 replacements"
             );
-            assert_eq!(s.part_requests, s.received.len());
+            assert_eq!(
+                s.part_requests,
+                s.received.len() + 1,
+                "the client resumed without re-sending either received slot"
+            );
             assert_eq!(
                 s.saved
                     .iter()

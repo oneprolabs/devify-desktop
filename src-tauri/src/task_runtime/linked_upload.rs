@@ -6,7 +6,7 @@ fn scope_removed(
     owner: &settings::UploadOwner,
     job: &settings::UploadJob,
 ) -> bool {
-    job.scope.as_ref().is_some_and(|scope| {
+    job.initial_policy_changed(value) || job.scope.as_ref().is_some_and(|scope| {
         value
             .chat
             .allowed_usernames

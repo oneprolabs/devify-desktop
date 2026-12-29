@@ -359,9 +359,9 @@ static AUTH_START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 const UPLOAD_ABORTED_MESSAGE: &str = "已退出登录，上传已取消。";
 
 fn shared_backup_changed(before: &settings::AppSettings, after: &settings::AppSettings) -> bool {
-    before.sync.enabled != after.sync.enabled
+    config_runtime::backup_enabled(before) != config_runtime::backup_enabled(after)
         || before.chat.sync_interval_seconds != after.chat.sync_interval_seconds
-        || serde_json::to_value(&before.backup).ok() != serde_json::to_value(&after.backup).ok()
+        || before.backup != after.backup
 }
 
 fn account_backup_changed(
@@ -375,8 +375,11 @@ fn account_backup_changed(
         before.connectors.wechat_enabled != after.connectors.wechat_enabled
     };
     connector_changed
-        || config_runtime::payload(before, account, false)
-            != config_runtime::payload(after, account, false)
+        || shared_backup_changed(before, after)
+        || before.chat.allowed_usernames.get(account) != after.chat.allowed_usernames.get(account)
+        || before.chat.initial_ranges.get(account) != after.chat.initial_ranges.get(account)
+        || before.runtime.sources.get(account).and_then(|s| s.backup_enabled)
+            != after.runtime.sources.get(account).and_then(|s| s.backup_enabled)
 }
 
 fn invalidate_unsent_backups(before: &settings::AppSettings, value: &mut settings::AppSettings) {
@@ -2643,6 +2646,7 @@ async fn devify_upload_selected(
         covered: BTreeMap::new(),
         initial_baselines,
         initial_chunks: BTreeMap::new(),
+        initial_policies: BTreeMap::new(),
         sync_advance: false,
         continue_sync: false,
         continuation_manual: None,
@@ -2858,7 +2862,7 @@ fn validate_owned_job(settings: &settings::AppSettings, job: &settings::UploadJo
         return Err("补传范围、备份时段或授权已改变。".into());
     }
     validate_upload_scope(settings, &owner.account_id, &owner.space_id, &scope.usernames)?;
-    if !config_runtime::upload_scope_confirmed(settings, owner, &scope.usernames) {
+    if job.initial_policy_changed(settings) || !config_runtime::upload_scope_confirmed(settings, owner, &scope.usernames) {
         return Err("服务端尚未确认此会话的备份范围。".into());
     }
     Ok(())
@@ -2898,7 +2902,7 @@ fn validate_cloud_retry_context(
         account_id: auth.account_id.clone(), space_id: auth.space_id.clone(), base_url: auth.base_url.clone(),
         device_id: auth.device_id.clone(), user_id: auth.user_id,
     };
-    if !config_runtime::upload_scope_confirmed(settings, &owner, &auth.scope.usernames) {
+    if job.initial_policy_changed(settings) || !config_runtime::upload_scope_confirmed(settings, &owner, &auth.scope.usernames) {
         return Err(invalid());
     }
     let scope = job.retry_scope(settings).map_err(|_| invalid())?;
@@ -4912,6 +4916,14 @@ fn apply_completed_uploads(value: &mut settings::AppSettings) {
             job.continue_sync = false;
         }
         for (username, chunk) in std::mem::take(&mut job.initial_chunks) {
+            // The server's completion is still valid evidence of ingestion.
+            // Do not let the old first-history checkpoint skip a newly expanded
+            // history range or overwrite a newer partial position.
+            if job.initial_policies.get(&username).is_some_and(|original| original.as_ref()
+                != value.chat.initial_ranges.get(&job.account_id).and_then(|ranges| ranges.get(&username)))
+            {
+                continue;
+            }
             if chunk.final_chunk {
                 let cursors = value.sync.cursors.entry(job.account_id.clone()).or_default();
                 let replace = cursors.get(&username).map_or(true, |old| (chunk.baseline.time, chunk.baseline.local_id) > (old.time, old.local_id)
@@ -5380,6 +5392,7 @@ fn sync_job(
         covered: BTreeMap::new(),
         initial_baselines: BTreeMap::new(),
         initial_chunks: BTreeMap::new(),
+        initial_policies: BTreeMap::new(),
         sync_advance: false,
         continue_sync: false,
         continuation_manual: None,
@@ -5425,7 +5438,7 @@ async fn devify_sync_now(app: AppHandle, scope_confirmation: Option<String>) -> 
     let data=app_data(&app);let value=settings::load(&data)?;
     let owner=config_runtime::local_owner(&data,&value,&value.active_account_id)?;
     if !config_runtime::ready(&value,&owner) {return Err("请先完成连接设置；若已暂停，请在任务中继续备份。".into());}
-    settings::update(&data,|s|{if let Some(source)=s.runtime.sources.get_mut(&owner.account_id) {source.last_run_at=None;source.scan_remaining=0;}Ok(())})?;
+    settings::update(&data,|s|{if let Some(source)=s.runtime.sources.get_mut(&owner.account_id) {source.last_run_at=None;source.last_full_scan_at=None;source.scan_remaining=0;}Ok(())})?;
     TASK_WAKE.notify_one();
     Ok(ChatSyncSummary {status:"queued".into(),uploaded:0,skipped:0,message_count:0,batch_ids:Vec::new(),error:None})
 }
@@ -5499,7 +5512,7 @@ async fn app_settings_save(
         changed_accounts.insert(value.active_account_id.clone());
         for (account,ranges) in &value.chat.initial_ranges {
             if let Some(progress)=value.sync.initial_progress.get_mut(account) {
-                progress.retain(|name,_|serde_json::to_value(ranges.get(name)).ok()==serde_json::to_value(stored.chat.initial_ranges.get(account).and_then(|r|r.get(name))).ok());
+                progress.retain(|name,_| ranges.get(name) == stored.chat.initial_ranges.get(account).and_then(|r|r.get(name)));
             }
         }
         invalidate_unsent_backups(stored, &mut value);
@@ -7385,8 +7398,8 @@ pub fn run() {
             let status_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let _=flush_config_outbox(&status_handle).await;
                     task_runtime::reconcile_current_jobs(&status_handle).await;
+                    let _=flush_config_outbox(&status_handle).await;
                     emit_task_runtime(&status_handle);
                     tokio::time::sleep(Duration::from_secs(30)).await;
                 }
@@ -7397,9 +7410,10 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut wake_pending = Vec::new();
                 let mut skips = diagnostics::wechat_backup::Skips::default();
+                let mut activity = HashMap::new();
                 loop {
                     summary_jobs::tick(&sync_handle).await;
-                    let delay = task_runtime::backup_tick(&sync_handle, &mut wake_pending, &mut skips).await;
+                    let delay = task_runtime::backup_tick(&sync_handle, &mut wake_pending, &mut skips, &mut activity).await;
                     emit_task_runtime(&sync_handle);
                     let idle=sync_handle.state::<UploadState>().syncing.uploading_accounts().is_ok_and(|v|v.is_empty());
                     if idle {let data=app_data(&sync_handle);let _=tauri::async_runtime::spawn_blocking(move||task_store::idle_maintenance(&data)).await;}

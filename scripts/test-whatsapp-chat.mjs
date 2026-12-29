@@ -456,7 +456,7 @@ assert.equal(rowKeys().length, 249 + 52, 'loading beyond 200 keeps the first pag
 assert.equal(rowKeys()[0], key(wechat, 0));
 assert.equal(rowKeys().at(-1), key(wechat, 249));
 assert.equal(new Set(rowKeys()).size, rowKeys().length);
-assert.ok(badgeReads.some(read => read.accountId === wechat && read.usernames.includes('249') && read.usernames.length === 49), 'the second upload-state batch includes newly loaded older rows');
+assert.ok(badgeReads.some(read => read.accountId === wechat && read.usernames.includes('249') && read.usernames.length <= 100), 'newly loaded rows get badges without reproving the entire list');
 pendingFilter().props.onClick(); tree = render();
 assert.deepEqual(rowKeys(), [key(wechat, 249)], 'badges from later batches still feed the pending filter');
 buttons().find(node => textOf(node).startsWith('全部')).props.onClick(); tree = render();
@@ -495,22 +495,21 @@ assert.equal(rowKeys()[0], key(wechat, 1));
 assert.ok(textOf(rows()[0]).includes('Preview from readable messages'), 'background refresh keeps the open chat preview until the message reader commits');
 const backgroundOffsets = pageReads.slice(beforeRefresh).map(([, offset]) => offset);
 
-failNextWeChatPage = true;
+failNextWechatSessionRead = true;
 syncRevision = 'failed-window-update';
 document.hidden = false;
 chatPoll();
 await flush(); tree = render(); await flush(); tree = render();
 document.hidden = true;
 assert.deepEqual(rowKeys().sort(), loadedKeys, 'an incomplete background refresh keeps the prior window');
-const refreshAlert = nodes(tree).find(node => node.props?.role === 'alert' && textOf(node).includes('temporary local read failure'));
+const refreshAlert = nodes(tree).find(node => node.props?.role === 'alert' && textOf(node).includes('failed WeChat session list read'));
 const retryRefresh = nodes(refreshAlert).find(node => node.type === 'button' && textOf(node) === '重试');
 assert.ok(retryRefresh, 'a failed refresh can be retried');
 retryRefresh.props.onClick();
 await flush(); tree = render(); await flush(); tree = render();
 assert.deepEqual(rowKeys().sort(), loadedKeys, 'retry refreshes the already-loaded window without returning to page one');
-assert.ok(!textOf(tree).includes('temporary local read failure'), 'successful retry dismisses the error');
-assert.deepEqual(backgroundOffsets, Array.from({ length: 10 }, (_, index) => (index + 1) * 100),
-  'background refresh reuses the native maximum page size without reading beyond the loaded window');
+assert.ok(!textOf(tree).includes('failed WeChat session list read'), 'successful retry dismisses the error');
+assert.deepEqual(backgroundOffsets, [], 'large online refresh reads the head only and retains the frozen older pages');
 
 const quickPoll = () => [...intervals.values()].find(({ delay }) => delay < 5000)?.fn;
 const openMessagePane = () => nodes(tree).find(node => node.type === MessagePane);

@@ -15,7 +15,7 @@ pub struct Runtime {
     pub logout_pending: bool,
     pub sources: BTreeMap<String, Source>,
     pub pending: Vec<Mutation>,
-    pub staging: BTreeMap<String, crate::config_transport::Staging>,
+    pub(crate) staging: BTreeMap<String, crate::config_transport::Staging>,
     pub blocked: BTreeMap<String, String>,
     pub last_error: Option<String>,
     pub last_cleanup: Option<String>,
@@ -32,6 +32,7 @@ pub struct Source {
     pub active: Option<serde_json::Value>,
     pub confirmed_revision: u64,
     pub last_run_at: Option<String>,
+    pub last_full_scan_at: Option<i64>,
     pub key_recovery_pending: bool,
     pub wechat_key_failure: Option<WechatKeyFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
