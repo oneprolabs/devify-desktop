@@ -157,7 +157,7 @@ function ShareReview({ review, signedIn, authVersion, accountName, onLater, onFi
                 : <p className="wechat-share-empty">{t('这批分享没有可总结的文字。')}</p>}
             </section>
             {review.images > 0 && <section className="wechat-share-card" aria-labelledby="wechat-share-image-title">
-              <h3 id="wechat-share-image-title">{tf('{0} 张图片', review.images)}</h3>
+              <h3 id="wechat-share-image-title">{review.images === 1 ? t('1 张图片') : tf('{0} 张图片', review.images)}</h3>
               <div className="wechat-share-image-preview">
                 {image && <img key={`${imageIndex}:${imageAttempt}`} src={image} alt={tf('图片 {0}', imageIndex + 1)}
                   hidden={!imageReady} onLoad={() => setImageReady(true)}

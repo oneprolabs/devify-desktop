@@ -15,6 +15,12 @@ esac
 [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]
 EXTENSION="$APP/Contents/PlugIns/WeChatShare.appex/Contents"
 mkdir -p "$EXTENSION/MacOS"
+for locale in en zh-Hans; do
+  mkdir -p "$EXTENSION/Resources/$locale.lproj"
+  cp "$ROOT/src-tauri/macos/wechat-share/$locale.lproj/Localizable.strings" \
+    "$EXTENSION/Resources/$locale.lproj/Localizable.strings"
+  plutil -lint "$EXTENSION/Resources/$locale.lproj/Localizable.strings"
+done
 
 xcrun --sdk macosx clang -arch "$(uname -m)" -mmacosx-version-min=10.15 \
   -O2 -fobjc-arc -fapplication-extension -framework AppKit -framework Foundation \
@@ -29,6 +35,8 @@ cat > "$EXTENSION/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>WeChatShare</string>
   <key>CFBundleIdentifier</key><string>$HOST_ID.wechat-share</string>
   <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key><array><string>en</string><string>zh-Hans</string></array>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>10.15</string>

@@ -1,0 +1,13 @@
+"share.local_file" = "没有收到微信分享的本地文件。";
+"share.inbox_unavailable" = "无法打开 AIMyChats 分享暂存区。";
+"share.inbox_full" = "暂存的分享过多，请先打开 AIMyChats 处理待导入的内容。";
+"share.copy_failed" = "无法复制微信分享的文件，请重新分享。";
+"share.too_large" = "单次分享最多 32 MB，请分批分享。";
+"share.zip_missing" = "没有收到微信聊天记录压缩包。";
+"share.receiving" = "正在接收微信分享。确认导入前不会上传。";
+"share.cancel" = "取消";
+"share.close" = "关闭";
+"share.host_unknown" = "无法识别这次分享对应的 AIMyChats 安装。";
+"share.choose_zip" = "请选择微信「逐条转发」生成的一份聊天记录压缩包。";
+"share.file_missing" = "没有收到聊天记录文件，请在微信中重新分享。";
+"share.open_failed" = "已暂存分享。未能打开应用，请手动打开 AIMyChats 预览。";
