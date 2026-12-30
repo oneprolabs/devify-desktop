@@ -61,6 +61,40 @@ Use Dev and the development service for routine testing.
 See [Large backup configuration](large-backup-config.md) for #208 scope, #221
 negotiation, replay and rollback.
 
+### WeChat share import (macOS)
+
+Build a signed **AIMyChats Dev** package. Hot reload does not install the share
+extension. In WeChat, use **Multi-select → Forward individually → Other Apps →
+AIMyChats Dev**. The extension writes to the variant's private inbox. Verify
+cold launch, sign-in, preview, cancel, retry and re-sharing with synthetic data.
+
+On confirmation the app sends the original text and all decoded images in a
+single authenticated multipart request to `POST /api/v1/threadlines/wechat-share`.
+The repeated `images` parts contain the original bytes and detected MIME types;
+`text_content` preserves message order and line breaks. The content-based
+`idempotency_key` is the SHA-256 of the versioned text and sorted image digests,
+independent of ZIP metadata. The service uses the authenticated account and
+the existing Threadline workflow; import time is not an original message time.
+
+The client requires the receipt's source, content fingerprint, attachment count,
+owner, UUID and processing state before removing the staged ZIP. The result
+links to the original summary detail page. A failed or ambiguous response keeps
+the ZIP for the same retry; an unsupported image or other attachment blocks
+submission rather than dropping it. Only explicit 404/405 from the dedicated
+endpoint triggers the older text-only JSON path. An old server cannot accept
+images and shows upgrade guidance, retaining the ZIP instead.
+
+Single share limits: 32 MiB ZIP and expanded content, 1 MiB text, 8 MiB per
+image, 32 images, 8192 pixels per dimension and 32 Mi pixels. Other ZIP safety
+checks remain. Images are associated with the whole share, not guessed messages.
+Unreviewed shares expire after three days and are cleaned when the inbox is read.
+
+The browser fixture simulates IPC and checks actual image decoding, image
+switching, explicit submission, cancel, login, retry and old server rejection.
+Native tests cover ZIP safety, decode, multipart bytes, receipt identity, and
+legacy text fallback. Use a signed build and isolated test account to verify
+the actual WeChat menu and server workflow (including image analysis).
+
 ### WeChat backup recovery
 
 The scheduled backup reads message shards independently of the optional

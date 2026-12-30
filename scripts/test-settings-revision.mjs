@@ -108,6 +108,7 @@ const mockedRequire = id => {
     currentAccount: (accounts, remembered) => accounts.find(item => item.id === remembered) ?? accounts[0],
   };
   if (id === '../../shared/api/serviceUrl.ts' || id === './serviceUrl') return serviceUrl;
+  if (id === '../../shared/api/wechatShareLink') return { isWechatShareLink: url => url === 'devify://wechat-share' };
   if (['../../../shared/i18n/locale', '../../shared/i18n/locale', '../i18n/locale'].includes(id)) return {
     t: text => uiLanguage === 'English' ? englishCopy[text] ?? text : text,
     useUiLanguage: () => uiLanguage,

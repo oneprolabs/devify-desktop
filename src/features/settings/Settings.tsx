@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { listen } from '@tauri-apps/api/event';
 import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
+import { isWechatShareLink } from '../../shared/api/wechatShareLink';
 import { registerDevifyDevice } from '../../shared/api/devifyDevice';
 import { sameServiceUrl, storedBaseUrl } from '../../shared/api/serviceUrl.ts';
 import { withPageSnapshotScopeChange } from '../../shared/state/pageSnapshots';
@@ -571,7 +572,7 @@ export function DevifySettings({ initialUser = '', initialAuthenticated = false,
     };
     void onOpenUrl(urls => {
       for (const url of urls) {
-        void finishLogin(url);
+        if (!isWechatShareLink(url)) void finishLogin(url);
       }
     }).then(unlisten => { if (active) cleanDeepLink = unlisten; else unlisten(); }).catch(e => { if (active) setError(String(e)); });
     void listen<string>('devify-auth-loopback', event => {

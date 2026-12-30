@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { listen } from '@tauri-apps/api/event';
 import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
+import { isWechatShareLink } from '../../shared/api/wechatShareLink';
 import brandMark from '../../assets/app-mark-transparent.png';
 import { isSettingsConflict, requireSettingsRevision, settingsSaveError } from '../settings/settingsModel';
 import { apiBaseUrl, storedBaseUrl, sameServiceUrl } from '../../shared/api/serviceUrl.ts';
@@ -89,7 +90,7 @@ export function LoginGate({ notice = '', onAuthenticated }: { notice?: string; o
     let cleanDeepLink: (() => void) | undefined;
     let cleanLoopback: (() => void) | undefined;
     void onOpenUrl(urls => {
-      for (const url of urls) void finishBrowserLogin(url);
+      for (const url of urls) if (!isWechatShareLink(url)) void finishBrowserLogin(url);
     }).then(unlisten => { if (active) cleanDeepLink = unlisten; else unlisten(); }).catch(() => {});
     void listen<string>('devify-auth-loopback', event => {
       void finishBrowserLogin(event.payload);
