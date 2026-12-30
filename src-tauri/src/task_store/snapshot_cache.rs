@@ -70,7 +70,7 @@ pub(super) fn load(data: &Path, policy_only: bool) -> Result<Option<Arc<AppSetti
         entry.policy = None;
         entry.generation = revision;
     }
-    if let Some(value) = entry.full.as_ref().or_else(|| {
+    if let Some(value) = entry.full.as_ref().or({
         if policy_only {
             entry.policy.as_ref()
         } else {

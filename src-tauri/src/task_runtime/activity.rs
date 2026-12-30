@@ -221,10 +221,11 @@ impl Activity {
         }
         if let Some(job) = job {
             for (name, chunk) in &job.initial_chunks {
-                if !chunk.final_chunk && cursors.is_some_and(|entries| entries.contains_key(name)) {
-                    if !self.waiting.contains(name) {
-                        self.waiting.push_back(name.clone());
-                    }
+                if !chunk.final_chunk
+                    && cursors.is_some_and(|entries| entries.contains_key(name))
+                    && !self.waiting.contains(name)
+                {
+                    self.waiting.push_back(name.clone());
                 }
             }
         }
@@ -256,8 +257,8 @@ pub(super) fn history_busy() -> bool {
         let mut load = 0.0;
         // A one-minute load sample is a throttle hint, never a backup gate.
         let readable = unsafe { libc::getloadavg(&mut load, 1) } == 1;
-        return readable
-            && std::thread::available_parallelism().is_ok_and(|cpus| load > cpus.get() as f64);
+        readable
+            && std::thread::available_parallelism().is_ok_and(|cpus| load > cpus.get() as f64)
     }
     #[cfg(not(unix))]
     false

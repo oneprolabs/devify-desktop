@@ -109,6 +109,7 @@ fn read_state(db: &Connection, version: u32, policy_only: bool) -> Result<AppSet
     Ok(state)
 }
 
+#[cfg(test)]
 pub fn load(data: &Path) -> Result<Option<AppSettings>, String> {
     Ok(load_shared(data)?.map(|value| (*value).clone()))
 }
