@@ -3,7 +3,10 @@
 use crate::settings::{AppSettings, ReadPolicy};
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, path::Path, time::Duration};
+use std::{collections::HashSet, fs, path::Path, sync::Arc, time::Duration};
+
+#[cfg(unix)]
+mod snapshot_cache;
 
 mod progress;
 
@@ -107,6 +110,10 @@ fn read_state(db: &Connection, version: u32, policy_only: bool) -> Result<AppSet
 }
 
 pub fn load(data: &Path) -> Result<Option<AppSettings>, String> {
+    Ok(load_shared(data)?.map(|value| (*value).clone()))
+}
+
+pub(crate) fn load_shared(data: &Path) -> Result<Option<Arc<AppSettings>>, String> {
     load_snapshot(data, false)
 }
 
@@ -114,11 +121,20 @@ pub(crate) fn load_policy(data: &Path) -> Result<Option<ReadPolicy>, String> {
     Ok(load_snapshot(data, true)?.map(ReadPolicy::from_snapshot))
 }
 
-fn load_snapshot(data: &Path, policy_only: bool) -> Result<Option<AppSettings>, String> {
+#[cfg(unix)]
+fn load_snapshot(data: &Path, policy_only: bool) -> Result<Option<Arc<AppSettings>>, String> {
+    snapshot_cache::load(data, policy_only)
+}
+
+#[cfg(not(unix))]
+fn load_snapshot(data: &Path, policy_only: bool) -> Result<Option<Arc<AppSettings>>, String> {
     if !data.join(FILE).try_exists().map_err(|e| e.to_string())? {
         return Ok(None);
     }
-    let mut connection = open(data)?;
+    Ok(read_snapshot(&mut open(data)?, policy_only)?.map(Arc::new))
+}
+
+fn read_snapshot(connection: &mut Connection, policy_only: bool) -> Result<Option<AppSettings>, String> {
     let transaction = connection.transaction().map_err(|e| e.to_string())?;
     // Version, state, progress and uploads must share the same read snapshot.
     let version = storage_version(&transaction)?;
@@ -126,12 +142,12 @@ fn load_snapshot(data: &Path, policy_only: bool) -> Result<Option<AppSettings>, 
         return Ok(None);
     }
     let mut state = read_state(&transaction, version, policy_only)?;
+    if policy_only {
+        return Ok(Some(state));
+    }
     let mut statement = transaction
         .prepare("SELECT body FROM uploads ORDER BY ordinal")
         .map_err(|e| e.to_string())?;
-    if version == VERSION && policy_only {
-        return Ok(Some(state));
-    }
     let rows = statement
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
@@ -171,27 +187,61 @@ pub fn save(data: &Path, previous: &AppSettings, state: &mut AppSettings) -> Res
              CREATE TABLE uploads(id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL, body TEXT NOT NULL);",
         ).map_err(|e| format!("初始化任务数据库失败：{e}"))?;
     }
-    if version != VERSION {
+    // Keep the legacy TEXT representation for ordinary profiles. Large
+    // profiles cannot be safely written by a v1 binary regardless of storage
+    // format, so migrate only then and never silently downgrade a v2 store.
+    let target_version = if version == VERSION || needs_v2(state) {
+        VERSION
+    } else {
+        1
+    };
+    if target_version == VERSION && version != VERSION {
         progress::create(&transaction)?;
+    }
+    if version != target_version {
         transaction
-            .pragma_update(None, "user_version", VERSION)
+            .pragma_update(None, "user_version", target_version)
             .map_err(|e| e.to_string())?;
     }
-    let body = encode_state(state)?;
-    transaction.execute("INSERT INTO state(id,revision,body) VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,body=excluded.body", params![state.settings_revision, body]).map_err(|e| e.to_string())?;
-    // A migration has no progress rows yet, even when the legacy maps are unchanged.
-    progress::save(
-        &transaction,
-        (version == VERSION).then_some(&previous.sync),
-        &state.sync,
-    )?;
-    let mut ids = HashSet::new();
-    for (ordinal, job) in state.upload_queue.iter().enumerate() {
-        if job.id.is_empty() || !ids.insert(job.id.as_str()) {
-            return Err("任务标识为空或重复，无法保存。".into());
+    let statement = "INSERT INTO state(id,revision,body) VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,body=excluded.body";
+    if target_version == VERSION {
+        let body = encode_state(state)?;
+        transaction
+            .execute(statement, params![state.settings_revision, body])
+            .map_err(|e| e.to_string())?;
+        progress::save(
+            &transaction,
+            (version == VERSION).then_some(&previous.sync),
+            &state.sync,
+        )?;
+    } else {
+        let queue = std::mem::take(&mut state.upload_queue);
+        let body = serde_json::to_string(&*state);
+        state.upload_queue = queue;
+        let body = body.map_err(|error| error.to_string())?;
+        transaction
+            .execute(statement, params![state.settings_revision, body])
+            .map_err(|e| e.to_string())?;
+    }
+    let mut ids = HashSet::with_capacity(state.upload_queue.len());
+    {
+        let mut upsert = transaction.prepare_cached(
+            "INSERT INTO uploads(id,ordinal,body) VALUES(?1,?2,?3)
+             ON CONFLICT(id) DO UPDATE SET ordinal=excluded.ordinal,body=excluded.body
+             WHERE uploads.body<>excluded.body OR uploads.ordinal<>excluded.ordinal",
+        ).map_err(|e| e.to_string())?;
+        for (ordinal, job) in state.upload_queue.iter().enumerate() {
+            if job.id.is_empty() || !ids.insert(job.id.as_str()) {
+                return Err("任务标识为空或重复，无法保存。".into());
+            }
+            // The revision check above ties previous to this transaction.
+            // Legacy JSON jobs still need inserting when SQLite is initialized.
+            if version != 0 && previous.upload_queue.get(ordinal) == Some(job) {
+                continue;
+            }
+            let body = serde_json::to_string(job).map_err(|e| e.to_string())?;
+            upsert.execute(params![job.id, ordinal, body]).map_err(|e| e.to_string())?;
         }
-        let body = serde_json::to_string(job).map_err(|e| e.to_string())?;
-        transaction.execute("INSERT INTO uploads(id,ordinal,body) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET ordinal=excluded.ordinal,body=excluded.body WHERE uploads.body<>excluded.body OR uploads.ordinal<>excluded.ordinal", params![job.id, ordinal, body]).map_err(|e| e.to_string())?;
     }
     let existing = {
         let mut query = transaction
@@ -212,7 +262,30 @@ pub fn save(data: &Path, previous: &AppSettings, state: &mut AppSettings) -> Res
     }
     transaction
         .commit()
-        .map_err(|e| format!("提交任务状态失败：{e}"))
+        .map_err(|e| format!("提交任务状态失败：{e}"))?;
+    #[cfg(unix)]
+    snapshot_cache::invalidate(data);
+    Ok(())
+}
+
+fn needs_v2(state: &AppSettings) -> bool {
+    crate::config_runtime::exceeds_legacy_selection(&state.chat, &state.runtime.sources)
+        || state.sync.exceeds_legacy_progress_limit()
+        || state
+            .runtime
+            .profiles
+            .values()
+            .any(crate::config_runtime::Profile::exceeds_legacy_limit)
+        || state.runtime.pending.iter().any(|mutation| {
+            mutation.body["payload"]["usernames"]
+                .as_array()
+                .is_some_and(|rows| rows.len() > 1000)
+        })
+        || state
+            .runtime
+            .staging
+            .values()
+            .any(crate::config_transport::Staging::is_multipart)
 }
 
 fn encode_state(state: &mut AppSettings) -> Result<Vec<u8>, String> {
@@ -236,6 +309,44 @@ fn encode_state(state: &mut AppSettings) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use crate::settings::UploadJob;
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_snapshot_reuses_only_unchanged_database_and_invalidates() {
+        use std::sync::Arc;
+        let data = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut state = AppSettings::default();
+        state.settings_revision = 1;
+        state.active_account_id = "first".into();
+        save(data.path(), &AppSettings::default(), &mut state).unwrap();
+        let first = load_shared(data.path()).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &load_shared(data.path()).unwrap().unwrap()));
+        let mut next = (*first).clone();
+        next.settings_revision = 2;
+        next.active_account_id = "second".into();
+        save(data.path(), &first, &mut next).unwrap();
+        let latest = load_shared(data.path()).unwrap().unwrap();
+        assert_eq!(latest.active_account_id, "second");
+        assert!(!Arc::ptr_eq(&first, &latest));
+        assert!(save(data.path(), &first, &mut next).is_err());
+        // External SQLite changes must invalidate, even without a revision bump.
+        open(data.path()).unwrap().execute("UPDATE state SET body='invalid'", []).unwrap();
+        assert!(load_shared(data.path()).is_err());
+        // A different data directory cannot inherit this account's state.
+        let mut independent = AppSettings::default();
+        independent.settings_revision = 1;
+        independent.active_account_id = "independent".into();
+        save(other.path(), &AppSettings::default(), &mut independent).unwrap();
+        let other_snapshot = load_shared(other.path()).unwrap().unwrap();
+        assert_eq!(other_snapshot.active_account_id, "independent");
+        // Same path but a replacement file with the same revision is not the old database.
+        fs::remove_file(other.path().join(FILE)).unwrap();
+        assert!(load_shared(other.path()).unwrap().is_none());
+        independent.active_account_id = "replacement".into();
+        save(other.path(), &AppSettings::default(), &mut independent).unwrap();
+        assert_eq!(load_shared(other.path()).unwrap().unwrap().active_account_id, "replacement");
+    }
 
     #[test]
     fn tasks_and_progress_commit_together_and_survive_reopen() {

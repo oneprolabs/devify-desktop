@@ -26,6 +26,7 @@ import { requestFeedback } from '../../shared/api/desktopInvoke';
 import { currentAccount as pickAccount, type ChatAccount } from '../connectors/connectorDetect';
 import { useTaskRuntime } from '../tasks/taskRuntime';
 import { usePendingSessions, type Session, type UploadState } from './usePendingSessions';
+import { useSessionSearch } from './useSessionSearch';
 
 type OwnedSession = Session & { accountId: string; source: string; previewFromMessages?: boolean; pendingBadge?: UploadState };
 type Settings = { sync?: { enabled?: boolean }; backup?: { mode?: string }; active_account_id?: string; user_settings_revision?: number; connectors?: { wechat_enabled?: boolean; whatsapp_enabled?: boolean }; chat?: { sync_interval_seconds?: number; allowed_usernames?: Record<string, string[]> }; devify?: { active_space_id?: string | null; base_url?: string }; upload_queue?: Array<{ status?: string }> };
@@ -92,6 +93,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   const pageAnchor = useRef<{ source: string; key: string; top: number } | null>(null);
   const [seenActivity, setSeenActivity] = useState<Record<string, number>>({});
   const [query, setQuery] = useState('');
+  const [searchRefresh, setSearchRefresh] = useState(0);
   const appliedQuery = useDebouncedValue(query);
   const [detailQueries, setDetailQueries] = useState<Partial<Record<View, string>>>({});
   const [searchAdvance, setSearchAdvance] = useState(0);
@@ -511,14 +513,21 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   const pending = usePendingSessions(pendingScope, pendingFilter ? appliedQuery.trim() : null,
     pendingFilter && query.trim() !== appliedQuery.trim(), runtime.revision, eventRefresh,
     Boolean(runtime.running || activeUploads.length || syncing || syncNoticePending));
+  const searchAccounts = useMemo(() => connectedAccounts.filter(account => (account.source ?? 'wechat') === activeSource), [connectedAccounts, activeSource]);
+  const keyword = appliedQuery.trim();
+  const searching = !pendingFilter && !!query.trim();
+  const waitingSearch = searching && query.trim() !== keyword;
+  const search = useSessionSearch(searchAccounts, keyword, searching && !waitingSearch && visible
+    && loadedConnectionScope === connectionScope, connectionScope, searchRefresh);
   const visibleSessions = useMemo(() => {
     if (pendingFilter) return orderedSessions(pending.rows.map(({ accountId, session, badge }) => ({ ...session, accountId, source: activeSource, pendingBadge: badge })));
-    const keyword = appliedQuery.trim().toLowerCase();
-    return platformSessions.filter(session => !keyword || `${session.display} ${session.username}`.toLowerCase().includes(keyword));
-  }, [platformSessions, appliedQuery, pendingFilter, pending.rows, activeSource]);
+    if (searching) return waitingSearch ? [] : orderedSessions(search.rows);
+    return platformSessions;
+  }, [platformSessions, searching, waitingSearch, search.rows, pendingFilter, pending.rows, activeSource]);
   const rows = useListWindow(sessionList, visibleSessions.length, SESSION_ROW_HEIGHT);
   const badgeSessions = useMemo(() => {
     if (pendingFilter || loadedConnectionScope !== connectionScope) return [];
+    if (searching) return visibleSessions.slice(rows.start, rows.end);
     if (platformSessions.length <= UPLOAD_STATE_BATCH_SIZE) return platformSessions;
     // Bound repeated deep reads to the current viewport and the newly loaded
     // page, keeping earlier confirmed badges rather than rereading all pages.
@@ -528,7 +537,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
       seen.set(sessionKey(item.accountId, item.username), item);
     }
     return [...seen.values()];
-  }, [platformSessions, rows.start, pendingFilter, loadedConnectionScope, connectionScope]);
+  }, [platformSessions, visibleSessions, rows.start, rows.end, searching, pendingFilter, loadedConnectionScope, connectionScope]);
 
   // Read badges only for the displayed platform. A slow scan cannot overlap another
   // scan or commit after a platform/account/space change.
@@ -556,7 +565,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
         }
       }
       if (currentUploadStateScope.current === scope) setUploadStates(current => {
-        const retained = new Set(sessions.map(session => sessionKey(session.accountId, session.username)));
+        const retained = new Set([...sessions, ...visibleSessions].map(session => sessionKey(session.accountId, session.username)));
         const merged = Object.fromEntries(Object.entries(current?.owner === backupScope ? current.badges : {}).filter(([key]) => retained.has(key)));
         for (const session of badgeSessions) delete merged[sessionKey(session.accountId, session.username)];
         return { owner: backupScope, badges: { ...merged, ...next } };
@@ -567,7 +576,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
       // A new platform may have become visible while this scan was in flight.
       if (currentUploadStateScope.current && currentUploadStateScope.current !== scope) setBadgeRetry(value => value + 1);
     }
-  }, [visible, sessions, badgeSessions, backupScope, uploadStateScope]);
+  }, [visible, sessions, visibleSessions, badgeSessions, backupScope, uploadStateScope]);
   useEffect(() => {
     if (!visible || pendingFilter) return;
     void refreshUploadState();
@@ -723,12 +732,12 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
             : pendingCount === undefined ? t("正在检查待传会话…")
             : tf("已发现 {0} 个待传 · 检查中", pendingCount),
         ].filter(Boolean).join(' · ');
-  const listLoading = pendingFilter ? pending.loading || (!pendingScope.enabled && loading) : loading;
-  const listHasMore = pendingFilter ? pending.hasMore : hasMoreSessions;
+  const listLoading = pendingFilter ? pending.loading || (!pendingScope.enabled && loading) : searching ? waitingSearch || search.loading : loading;
+  const listHasMore = pendingFilter ? pending.hasMore : searching ? search.hasMore : hasMoreSessions;
   const moreError = pendingFilter
     ? pending.moreFailed ? t("无法读取更多待传会话。") : ''
-    : moreSessionsErrors[activeSource];
-  const loadNextPage = pendingFilter ? pending.loadMore : () => { void loadMoreSessions(activeSource); };
+    : searching ? search.error : moreSessionsErrors[activeSource];
+  const loadNextPage = pendingFilter ? pending.loadMore : searching ? search.loadMore : () => { void loadMoreSessions(activeSource); };
 
   return <div className="chat-workbench">
     <aside className="chat-workbench-sidebar">
@@ -739,14 +748,14 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
       </header>
       <ChatPlatformBar platforms={platforms} selected={activeSource} onSelect={selectPlatform} onAddPlatform={onAddPlatform} visible={visible}/>
       <input className="chat-workbench-search" value={query} onChange={event => {
-        if (pendingFilter && event.target.value.trim() !== query.trim()) resetListScroll();
+        if (event.target.value.trim() !== query.trim()) resetListScroll();
         setQuery(event.target.value);
       }} placeholder={t("搜索会话")}/>
       <div className="chat-workbench-filters">
         <button type="button" className={!pendingFilter ? 'active' : ''} aria-pressed={!pendingFilter} onClick={() => selectFilter('all')}>{t("全部")} <small>{selectedCount ?? platformSessions.length}</small></button>
         <button type="button" className={pendingFilter ? 'active' : ''} aria-pressed={pendingFilter} onClick={() => selectFilter('pending')}>{t("待传")} <small>{pendingCount === undefined || pending.readFailed ? '—' : `${pendingCount}${pending.complete ? '' : '+'}`}</small></button>
       </div>
-      <div className="chat-workbench-session-label"><span>{t("会话 ·")} {visibleSessions.length}</span><span className="chat-workbench-list-tools">{refreshing || busyAttempts > 0 ? <span role="status">{t("正在刷新…")}</span> : t("按最后更新")} <button type="button" className="chat-workbench-refresh" onClick={() => void refreshSessions()} disabled={loading || refreshing} aria-label={t("刷新会话")} title={t("刷新会话")}>↻</button></span></div>
+      <div className="chat-workbench-session-label"><span>{t("会话 ·")} {visibleSessions.length}</span><span className="chat-workbench-list-tools">{refreshing || busyAttempts > 0 ? <span role="status">{t("正在刷新…")}</span> : t("按最后更新")} <button type="button" className="chat-workbench-refresh" onClick={() => { setSearchRefresh(value => value + 1); void refreshSessions(); }} disabled={loading || refreshing} aria-label={t("刷新会话")} title={t("刷新会话")}>↻</button></span></div>
       <div className="chat-workbench-sessions" ref={sessionList} aria-busy={listLoading} onScroll={event => {
         rows.measure();
         const list = event.currentTarget;

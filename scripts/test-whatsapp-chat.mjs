@@ -132,6 +132,17 @@ const invoke = async (command, args) => {
       }
     }
     if(removedWhatsApp&&args.accountId===account)return [];
+    if (args.search) {
+      const rows = pagedSessions
+        ? Array.from({length:pagedTotal(args.accountId)},(_,index)=>({
+            username:longSessionPages && args.accountId!==account?String(index):`${args.accountId}-${index}`,
+            display:`${args.accountId} chat ${index}`,last_time:1000-index,is_group:false,
+          }))
+        : args.accountId===wechat ? [wechatSession] : [session];
+      const keyword = args.search.toLowerCase();
+      return rows.filter(row=>row.display.toLowerCase().includes(keyword)||row.username.toLowerCase().includes(keyword))
+        .slice(args.offset??0,(args.offset??0)+args.limit);
+    }
     if (pagedSessions) {
       const offset=args.offset??0;
       if(offset)pageReads.push([args.accountId,offset]);
@@ -202,6 +213,7 @@ const mockedRequire = id => {
   if (id === './ChatPlatformBar') return { ChatPlatformBar: PlatformBar };
   if (id === './ChatRefreshNotice') return { ChatRefreshNotice: RefreshNotice };
   if (id === './usePendingSessions') return load('../src/features/chat/usePendingSessions.ts');
+  if (id === './useSessionSearch') return load('../src/features/chat/useSessionSearch.ts');
   if (id === '../connectors/wechat/refresh') return wechatRefresh;
   if (id === '../tasks/taskRuntime') return { useTaskRuntime: () => runtime };
   if (id === './local-reader/WeChatLocal') return { default: MessagePane };
@@ -427,12 +439,17 @@ selectPlatform('wechat');
 assert.ok(!textOf(tree).includes('已到列表末尾。'),'the end marker follows the platform');
 const moreButton = () => buttons().find(node => textOf(node) === '加载更多会话');
 assert.ok(moreButton(), 'the unfiltered list offers a manual paging fallback');
+const readsBeforeSearch = pageReads.length;
 searchInput('chat-workbench-search').props.onChange({ target: { value: `${wechat} chat 999` } });tree=render();
-assert.equal(rows().length,0);
-assert.ok(!textOf(tree).includes('没有符合条件的会话。'),'unread pages can still match the search');
+await renderSettled();
+assert.equal(rows().length,1,'complete-catalog search finds an unloaded tail without paging the All list');
+assert.ok(textOf(rows()[0]).includes(`${wechat} chat 999`));
+assert.ok(sessionRequests.some(read=>read.accountId===wechat&&read.search===`${wechat} chat 999`&&read.offset===0));
+assert.equal(pageReads.length, readsBeforeSearch, "search must not fetch unfiltered pages");
+searchInput('chat-workbench-search').props.onChange({ target: { value: '' } });tree=render();
+// The ordinary roster continuation is unchanged by remote search.
 moreButton().props.onClick();await flush();tree=render();
 assert.deepEqual(pageReads.at(-1),[wechat,100]);
-searchInput('chat-workbench-search').props.onChange({ target: { value: '' } });tree=render();
 resolvePagedBadges = true;
 resolveUploadState([]);await flush();tree=render();await flush();tree=render();
 for (let offset = 150; offset <= 1000; offset += 50) {

@@ -2296,9 +2296,9 @@ fn validate_upload_scope(
     }
     let allowed = settings.chat.allowed_usernames.get(account_id);
     if usernames.is_empty()
-        || usernames
-            .iter()
-            .any(|name| !allowed.is_some_and(|list| list.contains(name)))
+        || !allowed.is_some_and(|list| {
+            config_runtime::contains_all(list.iter().map(String::as_str), usernames)
+        })
     {
         return Err("上传范围包含不在当前白名单中的会话。".into());
     }
@@ -2810,7 +2810,7 @@ async fn verified_upload_identity(data: &Path, account_id: &str, space_id: &str)
     static VERIFY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static CACHE: std::sync::Mutex<Option<(PathBuf,String,String,i64,String,std::time::Instant)>> = std::sync::Mutex::new(None);
     let _single=VERIFY.lock().await;
-    let value=settings::load(data)?;
+    let value=settings::load_shared(data)?;
     let base_url=upload_list_base_url(&value,space_id)?;
     let token=devify_access_token_async(data,&base_url).await?;
     let device_id=cloud_retry_device_id(&value.devify.device_id,&token)?;
@@ -2825,7 +2825,7 @@ async fn verified_upload_identity(data: &Path, account_id: &str, space_id: &str)
         user_id
     };
     let owner=settings::UploadOwner {base_url,space_id:space_id.into(),account_id:account_id.into(),user_id,device_id};
-    validate_owner_state(&settings::load(data)?,&owner,&token)?;
+    validate_owner_state(settings::load_shared(data)?.as_ref(),&owner,&token)?;
     if desktop_credentials::load(data,&owner.base_url)?.access!=token {return Err("登录状态已改变。".into());}
     Ok((owner,token))
 }
@@ -2870,7 +2870,7 @@ fn validate_owned_job(settings: &settings::AppSettings, job: &settings::UploadJo
 
 fn validate_live_owned_job(data: &Path, job_id: &str, owner: &settings::UploadOwner,
     token: &str, scope: &settings::UploadScope) -> Result<(), String> {
-    let settings = settings::load(data)?;
+    let settings = settings::load_shared(data)?;
     let job = settings.upload_queue.iter().find(|job| job.id == job_id)
         .ok_or("找不到原始上传任务。")?;
     if desktop_credentials::load(data, &owner.base_url)?.access != token {
@@ -3206,7 +3206,7 @@ async fn devify_upload_wechat(
         return Err("请至少选择一个会话。".into());
     }
     let upload_epoch_at_start = upload_epoch();
-    if settings::load(&app_data(&app))?.runtime.paused {return Err("后台任务已暂停。".into());}
+    if settings::load_shared(&app_data(&app))?.runtime.paused {return Err("后台任务已暂停。".into());}
     let whatsapp_source = whatsapp::is_account(&account_id);
     let allowed = if whatsapp_source {
         whatsapp_allowed_usernames(&app, &account_id)?
@@ -3218,7 +3218,7 @@ async fn devify_upload_wechat(
     }
     trace.advance("upload_identity");
     let (owner, token) = verified_upload_identity(&data, &account_id, &space_id).await?;
-    let current_settings = settings::load(&data)?;
+    let current_settings = settings::load_shared(&data)?;
     let job_snapshot = current_settings.upload_queue.iter().find(|job| job.id == job_id)
         .ok_or("找不到原始上传任务。")?;
     let scope = job_snapshot.scope.clone().ok_or("找不到原始上传范围。")?;
@@ -3375,7 +3375,7 @@ async fn devify_upload_wechat(
             )
         },
     )?;
-    let settings = settings::load(&data)?;
+    let settings = settings::load_shared(&data)?;
     if expected_base_url.as_deref().is_some_and(|url| {
         !settings::same_service_url(url, &settings.devify.base_url)
     }) {
@@ -3417,7 +3417,7 @@ async fn devify_upload_wechat(
     {
     let _archive_guard=upload_archive::lock()?;
     upload_archive::save(&data,&digest,&body)?;
-    if matches!(trigger,UploadTrigger::Scheduled) && !config_runtime::ready(&settings::load(&data)?,&owner) {return Err("备份配置正在更新，稍后会自动继续。".into());}
+    if matches!(trigger,UploadTrigger::Scheduled) && !config_runtime::ready(settings::load_shared(&data)?.as_ref(),&owner) {return Err("备份配置正在更新，稍后会自动继续。".into());}
     // Record the exact ZIP and the possibility of a sent request *before* POST. If the
     // response is lost, the unknown batch cannot be blindly created a second time.
     if upload_aborted(upload_epoch_at_start) { return Err(UPLOAD_ABORTED_MESSAGE.into()); }
@@ -3473,6 +3473,9 @@ async fn devify_upload_wechat(
     }
     let retry_request = request.try_clone().ok_or("无法准备创建批次请求。")?;
     trace.advance("upload_create_batch");
+    if matches!(trigger, UploadTrigger::Scheduled) {
+        config_transport::ensure_upload_backoff(&data, &owner)?;
+    }
     let first = request.send_traced(&data, diagnostics::Module::Upload).await;
     let retry_create = match &first {
         Err(error) => error.is_timeout() || error.is_connect(),
@@ -3490,6 +3493,9 @@ async fn devify_upload_wechat(
         first
     }.map_err(|error| devify_network_message("创建上传批次失败", &error))?;
     if !created.status().is_success() {
+        if created.status().as_u16() == 429 && matches!(trigger, UploadTrigger::Scheduled) {
+            config_transport::record_upload_backpressure(&data, &owner, &token, created.headers())?;
+        }
         return Err(devify_status_message("创建上传批次失败", created.status()));
     }
     let payload: serde_json::Value = created
@@ -5328,6 +5334,9 @@ async fn reconcile_owned_job(data: &Path, owner: &settings::UploadOwner, token: 
             (Ok(_), false) => (Outcome::Skipped, "no_progress_applied"),
         };
         let _ = flow::record(data, "upload_progress", "background", &id, outcome, reason, None);
+        if update.is_ok() && applied && snapshot.continuation_manual == Some(false) {
+            TASK_WAKE.notify_one();
+        }
     }
     update.map(|_| ())
 }
@@ -5447,6 +5456,7 @@ async fn devify_sync_now(app: AppHandle, scope_confirmation: Option<String>) -> 
 
 
 static TASK_WAKE:tokio::sync::Notify=tokio::sync::Notify::const_new();
+static BACKUP_STATUS_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[derive(Serialize)]
 struct AppSettingsView {
@@ -5526,8 +5536,9 @@ async fn app_settings_save(
         value.automation.last_schedule_sync_at = stored.automation.last_schedule_sync_at.clone();
         value.automation.last_schedule_signature = stored.automation.last_schedule_signature.clone();
         value.automation.last_schedule_error = stored.automation.last_schedule_error.clone();
+        let restrictive = config_transport::restricts_consent(stored, &value);
         *stored = value;
-        config_runtime::enqueue_current_sources(&app_data(&app), stored, stopped_backup)?;
+        config_runtime::enqueue_current_sources(&app_data(&app), stored, restrictive)?;
         Ok(())
     })?;
     if context_changed {
@@ -7403,7 +7414,14 @@ pub fn run() {
                     task_runtime::reconcile_current_jobs(&status_handle).await;
                     let _=flush_config_outbox(&status_handle).await;
                     emit_task_runtime(&status_handle);
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+                        _ = BACKUP_STATUS_WAKE.notified() => {
+                            // This early check is coalesced per submission. If the
+                            // server is still processing, return to the normal poll.
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    }
                 }
             });
             #[cfg(target_os = "macos")]

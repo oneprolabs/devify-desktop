@@ -55,6 +55,11 @@ export async function runLargeWorkbenchUi(task, base, pageLabel = 'p1') {
   await page.waitForSelector('.chat-workbench-session');
   for (const [label, prefix] of [['微信', '微信'], ['WhatsApp', 'WA']]) {
     await page.click(`button[data-platform="${label === 'WhatsApp' ? 'whatsapp' : 'wechat'}"]`);
+    await page.fill('.chat-workbench-search', `${prefix}测试群聊 1001`);
+    await page.waitForFunction(prefix => [...document.querySelectorAll('.chat-workbench-session strong')].some(el => el.textContent === `${prefix}测试群聊 1001`), prefix);
+    assert.ok(await page.evaluate(() => window.__E2E__.calls.some(({command,args}) => command === 'chat_sessions' && args.search && args.offset === 0)));
+    await page.fill('.chat-workbench-search', '');
+    await page.waitForFunction(() => document.querySelector('.chat-workbench-session-label span')?.textContent.trim() === '会话 · 50');
     for (let wanted = 100; wanted <= 1050; wanted += 50) {
       await page.waitForSelector('.chat-workbench-source-more button');
       await page.evaluate(() => document.querySelector('.chat-workbench-source-more button').click());

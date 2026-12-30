@@ -303,7 +303,9 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
       .map(session=>({...session,...state.chatSessionPreviews[session.username]})):[];
     if(args.focusUsername)return all.filter(s=>s.username===args.focusUsername);
     if(args.focusUsernames)return all.filter(s=>args.focusUsernames.includes(s.username));
-    return all.slice(args.offset??0,(args.offset??0)+(args.limit??50));
+    const search = (args.search ?? '').trim().toLowerCase();
+    const matches = search ? all.filter(row => row.display.toLowerCase().includes(search) || row.username.toLowerCase().includes(search)) : all;
+    return matches.slice(args.offset??0,(args.offset??0)+(args.limit??50));
    }
    case 'chat_pending_sessions': {
     const { accountId, limit, offset = 0, search = '' } = args;

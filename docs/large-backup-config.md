@@ -26,18 +26,27 @@ advertise the capability until the server implementation and proxy limits are
 verified. The client does **not** infer support from the installed server version
 or from a successful small save. With no explicit compatible capability, large
 edits show the upgrade/reduce-scope message; the previous settings stay in force.
-Small edits still send the existing v1 `PUT /api/v1/spaces/{space}/desktop/sync-config`.
+Small edits still send the existing full v1 `PUT /api/v1/spaces/{space}/desktop/sync-config`. The client discovers capability before sending, freezes the protocol and base revision, includes the optional `base_revision` for a capable server, and falls back to unversioned v1 only when the route is explicitly unsupported
+and the target has no evidence of a protected write. A protection marker persists
+before sending a large or staged mutation and survives shrinking to a small
+selection; a supported server's `requires_revision` flag is recognized as well.
+The server still must protect older executables, which cannot know this marker.
+Local revocation is persisted before network checks; unconfirmed additions never
+enter the upload intersection. A full 128-entry outbox does not prevent local
+revocation: a source may retain one latest restrictive intent, coalescing unsent
+ones while preserving possibly-sent inline mutations and unrelated owners.
 
 Proposed server contract under that path (all routes require an authenticated user,
 active device, scoped space permission and exact platform/source account):
 
 | Request | Required behavior |
 | --- | --- |
-| `GET /capabilities?device_id=…&platform=…&source_account_id=…` | Return `protocol: "desktop-sync-config/staged-v1"`, `unlimited_usernames: true`, current target `config_revision`, `inline_bytes` and `part_bytes` (effective UTF-8 HTTP body limits). A qualifying inline edit still uses the existing full v1 PUT. |
+| `GET /capabilities?device_id=…&platform=…&source_account_id=…` | Return `protocol: "desktop-sync-config/staged-v1"`, `unlimited_usernames: true`, current target `config_revision`, `inline_bytes` and `part_bytes` (effective UTF-8 HTTP body limits). Optional `staging_bytes`, `max_parts`, `max_uploads`, `ttl_seconds`, and `requires_revision` advertise temporary budgets and sticky target protection. A qualifying inline edit uses the existing full v1 PUT with top-level `base_revision`. A target that has accepted a large configuration requires versioned writes thereafter. |
 | `GET /uploads/{mutation_id}` | Return `404` for a never-created upload, or `upload_id`, `base_revision`, `sha256`, `received` (map of zero-based part number to digest). Return the final receipt after a commit, including after a lost response. |
 | `PUT /uploads/{mutation_id}` | Start or replay the identical immutable manifest: `header_json`, `base_revision`, `parts`, `sha256`. Reject conflicting manifest or target revision. |
 | `PUT /uploads/{mutation_id}/parts/{index}` | Accept `{"sha256":…, "sessions":[{"username":…, "range":…}, …]}`. The hash covers exact UTF-8 bytes of the `sessions` array. Return `upload_id`, `index`, `sha256`. Accept identical replays; reject conflicting content. |
-| `POST /uploads/{mutation_id}/commit` | `{"sha256":…}`. Atomically validate every part and authorization, then compare-and-swap the exact scoped target. Return the ordinary v1 receipt plus the manifest `sha256`. No staging state may be visible as effective settings. |
+| `DELETE /uploads/{mutation_id}` | Cancel an abandoned stage idempotently; return a cancellation marker or an already-committed receipt without activating it locally. |
+| `POST /uploads/{mutation_id}/commit` | `{"sha256":…}`. Atomically validate every part and authorization, then compare-and-swap the exact scoped target. Return the ordinary v1 receipt plus the manifest `sha256` and `config_revision`. A recovered receipt is compared with a current capability read before it is treated as active. No staging state may be visible as effective settings. |
 
 Upload routes use the same query scope as capabilities. The string `header_json`
 is the compact v1 envelope excluding `payload.usernames` and `payload.initial_ranges`;
@@ -51,6 +60,19 @@ The server must keep final receipts beyond staging expiry and make an abandoned,
 expired operation incapable of committing. It must bound staging bytes and concurrent
 sessions and garbage-collect abandoned staging. Server-side cancel/expiry and
 cross-client version arbitration require joint acceptance before enabling this capability.
+
+The client checks encoded total staging bytes (manifest plus parts) and number of
+parts when advertised. HTTP 413 `BODY_LIMIT` and `CONFIG_TOO_LARGE` are permanent
+capacity errors; HTTP 429 `UPLOAD_LIMIT` is a temporary staging quota and follows
+`Retry-After` (the older 413 `UPLOAD_LIMIT` response is also treated as temporary).
+Scheduled upload admission 429 similarly persists the server's delay, with
+bounded jitter, and retries the same durable archive/mutation. Incomplete or
+transiently failed stages are not cancelled merely for failing. Explicitly
+superseded or terminal staged IDs are queued durably for cancellation with
+their original owner before a replacement stage starts. A lost cancellation
+response is reconciled on the next attempt; a 404 on a service whose capability
+route is missing does not prove the stage was removed. No old receipt can
+activate a superseded client configuration.
 
 ## Rollback and testing
 

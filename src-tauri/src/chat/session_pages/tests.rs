@@ -12,6 +12,7 @@ fn scope() -> Scope {
             device_id: "test-device".into(),
         },
         revision: (1, 2),
+        search: String::new(),
     }
 }
 
@@ -191,6 +192,7 @@ fn token_lookup_and_roster_sharing_require_the_exact_scope() {
         }};
     }
     change!(data = PathBuf::from("other-data"));
+    change!(search = "other query".into());
     change!(owner.account_id = "other-account".into());
     change!(owner.base_url = "https://other.invalid".into());
     change!(owner.space_id = "other-space".into());

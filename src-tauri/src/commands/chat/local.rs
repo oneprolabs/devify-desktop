@@ -11,6 +11,8 @@ use sha2::Digest;
 use std::collections::HashSet;
 use tauri::AppHandle;
 
+// Preserve the existing flat IPC contract while adding an optional search.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn chat_sessions(
     app: AppHandle,
@@ -20,12 +22,20 @@ pub(crate) async fn chat_sessions(
     focus_username: Option<String>,
     focus_usernames: Option<Vec<String>>,
     page_token: Option<String>,
+    search: Option<String>,
 ) -> Result<Vec<SessionItem>, String> {
     let _read_budget = LOCAL_READ_BUDGET
         .acquire()
         .await
         .map_err(|e| e.to_string())?;
     validate_account_id(&account_id)?;
+    let search = search.unwrap_or_default().trim().to_lowercase();
+    if search.chars().count() > 512 {
+        return Err("搜索文字过长。".into());
+    }
+    if !search.is_empty() && page_token.is_none() {
+        return Err(session_pages::EXPIRED.into());
+    }
     let data = app_data(&app);
     let generation = crate::desktop_credentials::generation()?;
     let value = settings::load_policy(&data)?;
@@ -63,6 +73,7 @@ pub(crate) async fn chat_sessions(
                 principal,
                 token,
                 revision,
+                search.clone(),
                 offset,
                 limit,
                 || {
@@ -77,7 +88,12 @@ pub(crate) async fn chat_sessions(
                     } else {
                         query::session_catalog(&cache)?
                     };
-                    catalog.retain(|row| allowed.contains(&row.username));
+                    catalog.retain(|row| {
+                        allowed.contains(&row.username)
+                            && (search.is_empty()
+                                || row.display.to_lowercase().contains(&search)
+                                || row.username.to_lowercase().contains(&search))
+                    });
                     Ok(catalog)
                 },
             )?;

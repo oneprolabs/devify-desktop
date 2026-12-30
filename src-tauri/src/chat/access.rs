@@ -23,7 +23,7 @@ pub(crate) fn allowed_usernames(
     account_id: &str,
 ) -> Result<HashSet<String>, String> {
     validate_account_id(account_id)?;
-    let settings = settings::load(&app_data(app))?;
+    let settings = settings::load_shared(&app_data(app))?;
     if !settings.connectors.wechat_enabled {
         return Err(WECHAT_DISCONNECTED.into());
     }
@@ -38,7 +38,7 @@ pub(crate) fn whatsapp_allowed_usernames(
     account_id: &str,
 ) -> Result<HashSet<String>, String> {
     validate_account_id(account_id)?;
-    let settings = settings::load(&app_data(app))?;
+    let settings = settings::load_shared(&app_data(app))?;
     if !settings.connectors.whatsapp_enabled {
         return Err("WhatsApp 已断开，已停止读取本机消息。".into());
     }

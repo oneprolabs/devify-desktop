@@ -347,3 +347,10 @@ fn verification_is_due_after_a_day_and_on_recovery() {
     state.key_recovery_pending = true;
     assert!(full_scan_due(&state, 101));
 }
+
+#[test]
+fn device_pressure_reduces_history_without_removing_its_turn() {
+    assert_eq!(batch_budget(false, true), (2, 40));
+    assert_eq!(batch_budget(false, false), (8, 200));
+    assert_eq!(batch_budget(true, true), (8, 200));
+}

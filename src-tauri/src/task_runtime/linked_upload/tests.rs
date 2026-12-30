@@ -21,6 +21,15 @@ fn an_explicit_scope_change_blocks_the_entire_old_archive() {
     };
     let mut value = settings::AppSettings::default();
     assert!(!scope_removed(&value, &owner, &job));
+    value.runtime.sources.insert(
+        owner.account_id.clone(),
+        config_runtime::Source {
+            completed: true,
+            owner: Some(owner.clone()),
+            ..Default::default()
+        },
+    );
+    assert!(scope_removed(&value, &owner, &job));
     value
         .chat
         .allowed_usernames

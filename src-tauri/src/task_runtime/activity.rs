@@ -184,6 +184,10 @@ impl Activity {
         !self.waiting.is_empty() || !self.cold.is_empty()
     }
 
+    pub fn has_priority_work(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     pub fn live_batch(&self, has_history_work: bool) -> Vec<String> {
         if has_history_work && self.live_turns >= MAX_LIVE_TURNS {
             return Vec::new();
@@ -232,6 +236,15 @@ pub(super) fn full_scan_due(source: &config_runtime::Source, now: i64) -> bool {
         .last_full_scan_at
         .is_none_or(|last| now.saturating_sub(last) >= FULL_CHECK_SECONDS)
         || source.key_recovery_pending
+}
+
+/// Keep new-message work responsive and let history still make progress under load.
+pub(super) fn batch_budget(live: bool, busy: bool) -> (usize, usize) {
+    if !live && busy {
+        (2, 40)
+    } else {
+        (8, 200)
+    }
 }
 
 pub(super) fn history_busy() -> bool {

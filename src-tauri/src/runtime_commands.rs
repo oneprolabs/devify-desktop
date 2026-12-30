@@ -31,16 +31,63 @@ pub(super) async fn flush_config_outbox(app: &AppHandle) -> Result<(), String> {
     let mut first_error = None;
     for _ in 0..128 {
         let value = settings::load(&data)?;
-        let pending = value
-            .runtime
-            .pending
-            .iter()
-            .find(|m| {
-                !failed.iter().any(|owner| config_runtime::same_principal(owner, &m.owner))
-                    && config_runtime::local_owner(&data, &value, &m.owner.account_id)
-                    .is_ok_and(|o| config_runtime::same_principal(&o, &m.owner))
-            })
-            .cloned();
+        let now = Utc::now().timestamp();
+        let eligible = |owner: &settings::UploadOwner| {
+            !failed
+                .iter()
+                .any(|old| config_runtime::same_principal(old, owner))
+                && config_runtime::local_owner(&data, &value, &owner.account_id)
+                    .is_ok_and(|live| config_runtime::same_principal(&live, owner))
+        };
+        // Cancel superseded multipart stages before negotiating new ones. A
+        // durable tombstone survives lost cancellation responses/restarts.
+        if let Some((id, owner)) = value.runtime.cancelled_staging.iter().find(|(id, owner)| {
+            eligible(owner)
+                && value
+                    .runtime
+                    .config_retry_until
+                    .get(*id)
+                    .is_none_or(|until| *until <= now)
+        }) {
+            let result = match devify_access_token_async(&data, &owner.base_url).await {
+                Ok(token) => config_transport::cancel_abandoned(&data, owner, id, &token).await,
+                Err(error) => Err(error.to_string().into()),
+            };
+            settings::update(&data, |s| {
+                if s.runtime
+                    .cancelled_staging
+                    .get(id)
+                    .is_some_and(|old| config_runtime::same_principal(old, owner))
+                {
+                    match &result {
+                        Ok(()) => {
+                            s.runtime.cancelled_staging.remove(id);
+                            s.runtime.config_retry_until.remove(id);
+                        }
+                        Err(error) => {
+                            s.runtime.config_retry_until.insert(
+                                id.clone(),
+                                error.retry_until.unwrap_or_else(|| {
+                                    config_transport::retry_deadline(
+                                        &reqwest::header::HeaderMap::new(),
+                                        30,
+                                        Utc::now(),
+                                    )
+                                }),
+                            );
+                            s.runtime.last_error = Some(error.message.clone());
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            if let Err(error) = result {
+                first_error.get_or_insert(error.message);
+                failed.push(owner.clone());
+            }
+            continue;
+        }
+        let pending = value.runtime.next_pending(now, eligible).cloned();
         let Some(mutation) = pending else {
             break;
         };
@@ -48,37 +95,57 @@ pub(super) async fn flush_config_outbox(app: &AppHandle) -> Result<(), String> {
         // The outbox belongs to its original login, including while another
         // login or service replaces the current settings during an await.
         let result = match value.runtime.blocked.get(mutation.id()) {
-            Some(error) => Err(config_transport::Failure { message: error.clone(), blocked: true }),
+            Some(error) => Err(config_transport::Failure {
+                message: error.clone(),
+                blocked: true,
+                retry_until: None,
+            }),
             None => match devify_access_token_async(&data, &owner.base_url).await {
                 Ok(token) => config_transport::submit(&data, &mutation, &token).await,
                 Err(error) => Err(error.to_string().into()),
             },
         };
         if let Err(error) = result {
-            if !value.runtime.blocked.contains_key(mutation.id()) {
-                let mut superseded = false;
-                let _ = settings::update(&data, |s| {
-                    if config_runtime::local_owner(&data, s, &owner.account_id)
+            let mut superseded = false;
+            settings::update(&data, |s| {
+                if !s.runtime.pending.iter().any(|m| m.id() == mutation.id()) {
+                    superseded = true;
+                    return Ok(());
+                }
+                if !s.runtime.blocked.contains_key(mutation.id())
+                    && config_runtime::local_owner(&data, s, &owner.account_id)
                         .is_ok_and(|o| config_runtime::same_principal(&o, owner))
-                        && s.runtime.pending.iter().any(|m| m.id() == mutation.id())
-                    {
-                        s.runtime.last_error = Some(error.message.clone());
-                        if error.blocked {
-                            if let Some(index) = s.runtime.pending.iter().position(|m| m.id() == mutation.id()) {
-                                superseded = s.runtime.pending[index + 1..].iter().any(|m| config_runtime::same_principal(&m.owner, owner));
-                                if superseded {
-                                    s.runtime.pending.remove(index);
-                                    s.runtime.staging.remove(mutation.id());
-                                } else {
-                                    s.runtime.blocked.insert(mutation.id().into(), error.message.clone());
-                                }
+                {
+                    s.runtime.last_error = Some(error.message.clone());
+                    if let Some(until) = error.retry_until {
+                        s.runtime
+                            .config_retry_until
+                            .insert(mutation.id().into(), until);
+                    }
+                    if error.blocked {
+                        if let Some(index) = s
+                            .runtime
+                            .pending
+                            .iter()
+                            .position(|m| m.id() == mutation.id())
+                        {
+                            superseded = s.runtime.pending[index + 1..]
+                                .iter()
+                                .any(|m| config_runtime::same_principal(&m.owner, owner));
+                            config_runtime::abandon_mutation(s, mutation.id(), superseded);
+                            if !superseded {
+                                s.runtime
+                                    .blocked
+                                    .insert(mutation.id().into(), error.message.clone());
                             }
                         }
                     }
-                    Ok(())
-                });
-                emit_task_runtime(app);
-                if superseded { continue; }
+                }
+                Ok(())
+            })?;
+            emit_task_runtime(app);
+            if superseded {
+                continue;
             }
             first_error.get_or_insert(error.message);
             failed.push(owner.clone());
@@ -89,16 +156,17 @@ pub(super) async fn flush_config_outbox(app: &AppHandle) -> Result<(), String> {
             if !config_runtime::same_principal(&live, owner) {
                 return Err("登录状态已改变。".into());
             }
-            let index = s
-                .runtime
-                .pending
-                .iter()
-                .position(|m| {
-                    m.id() == mutation.id() && config_runtime::same_principal(&m.owner, owner)
-                })
-                .ok_or("找不到待确认的设置。")?;
+            let Some(index) = s.runtime.pending.iter().position(|m| {
+                m.id() == mutation.id() && config_runtime::same_principal(&m.owner, owner)
+            }) else {
+                // A more restrictive selection may have replaced this multipart
+                // while its last request was already on the wire. Never activate
+                // an obsolete local acknowledgement; reconcile its tombstone.
+                return Ok(());
+            };
             s.runtime.pending.remove(index);
             s.runtime.staging.remove(mutation.id());
+            s.runtime.config_retry_until.remove(mutation.id());
             if let Some(source) = s.runtime.sources.get_mut(&owner.account_id) {
                 if !source.owner.as_ref().is_some_and(|current| config_runtime::same_principal(current, owner)) {
                     return Err("登录状态已改变。".into());
@@ -225,7 +293,7 @@ pub(super) fn set_backup_paused(data: &Path, paused: bool) -> Result<(), String>
 #[tauri::command]
 pub(super) fn task_runtime_status(app: AppHandle) -> Result<serde_json::Value, String> {
     let data = app_data(&app);
-    let s = settings::load(&data)?;
+    let s = settings::load_shared(&data)?;
     let accounts: HashSet<_> = s
         .upload_queue
         .iter()

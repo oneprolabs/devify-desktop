@@ -230,12 +230,28 @@ fn actual_settings_updates() {
     let timebase = unsafe { timebase.assume_init() };
     let label =
         std::env::var("AIMYCHATS_STORAGE_BENCH_LABEL").unwrap_or_else(|_| "unlabeled".into());
+    let focused = std::env::var_os("AIMYCHATS_STORAGE_BENCH_FOCUSED").is_some();
     println!();
     for total in [1_000, 5_000, 10_000, 30_000] {
         for changed in [0, 1, 8, 100] {
+            if focused && (changed != 8 || total == 5_000) {
+                continue;
+            }
             let data = tempfile::tempdir().unwrap();
             settings::update(data.path(), |s| {
                 seed(s, total);
+                if focused {
+                    let template = s.upload_queue[0].clone();
+                    for index in 0..500 {
+                        let mut job = template.clone();
+                        job.id = format!("confirmed-fixture-{index:03}");
+                        job.status = "completed".into();
+                        job.covered = (0..64).map(|session| {
+                            (name(session), SyncCursor { time: 1_700_020_000, local_id: index, boundary_count: Some(2) })
+                        }).collect();
+                        s.upload_queue.push(job);
+                    }
+                }
                 Ok(())
             })
             .unwrap();

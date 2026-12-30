@@ -262,6 +262,15 @@ pub struct SavedSyncProgress {
 }
 
 impl SyncSettings {
+    pub(crate) fn exceeds_legacy_progress_limit(&self) -> bool {
+        self.cursors.values().any(|rows| rows.len() > 1000)
+            || self.initial_progress.values().any(|rows| rows.len() > 1000)
+            || self
+                .saved_progress
+                .iter()
+                .any(|rows| rows.cursors.len() > 1000 || rows.initial_progress.len() > 1000)
+    }
+
     pub fn has_progress(&self, account: &str) -> bool {
         self.cursors.get(account).is_some_and(|v| !v.is_empty())
             || self.initial_progress.get(account).is_some_and(|v| !v.is_empty())
@@ -343,7 +352,7 @@ impl Default for SyncSettings {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct UploadJob {
     pub id: String,
@@ -858,15 +867,19 @@ pub fn path(app_data: &Path) -> std::path::PathBuf {
 }
 
 pub fn load(app_data: &Path) -> Result<AppSettings, String> {
-    if let Some(state) = crate::task_store::load(app_data)? { return Ok(state); }
-    load_legacy(app_data)
+    Ok((*load_shared(app_data)?).clone())
+}
+
+pub(crate) fn load_shared(app_data: &Path) -> Result<std::sync::Arc<AppSettings>, String> {
+    if let Some(state) = crate::task_store::load_shared(app_data)? { return Ok(state); }
+    load_legacy(app_data).map(std::sync::Arc::new)
 }
 
 /// Policy/identity checks only. Deliberately cannot become a saveable AppSettings.
-pub(crate) struct ReadPolicy(AppSettings);
+pub(crate) struct ReadPolicy(std::sync::Arc<AppSettings>);
 
 impl ReadPolicy {
-    pub(crate) fn from_snapshot(value: AppSettings) -> Self {
+    pub(crate) fn from_snapshot(value: std::sync::Arc<AppSettings>) -> Self {
         Self(value)
     }
 
@@ -900,7 +913,7 @@ pub(crate) fn load_policy(app_data: &Path) -> Result<ReadPolicy, String> {
     if let Some(value) = crate::task_store::load_policy(app_data)? {
         return Ok(value);
     }
-    load_legacy(app_data).map(ReadPolicy)
+    load_legacy(app_data).map(|old| ReadPolicy(std::sync::Arc::new(old)))
 }
 
 fn load_legacy(app_data: &Path) -> Result<AppSettings, String> {
@@ -947,7 +960,7 @@ fn load_legacy(app_data: &Path) -> Result<AppSettings, String> {
 pub fn save(app_data: &Path, settings: &AppSettings) -> Result<(), String> {
     validate(settings)?;
     let _guard = SETTINGS_LOCK.lock().map_err(|_| "无法锁定应用策略。")?;
-    let current = load(app_data)?;
+    let current = load_shared(app_data)?;
     if current.settings_revision != settings.settings_revision {
         return Err("应用策略已被其他操作修改，请重新加载后重试。".into());
     }
@@ -963,8 +976,8 @@ pub fn save(app_data: &Path, settings: &AppSettings) -> Result<(), String> {
 /// Mutate only the caller's fields while holding the shared settings transaction lock.
 pub fn update(app_data: &Path, mutate: impl FnOnce(&mut AppSettings) -> Result<(), String>) -> Result<AppSettings, String> {
     let _guard = SETTINGS_LOCK.lock().map_err(|_| "无法锁定应用策略。")?;
-    let current = load(app_data)?;
-    let mut updated = current.clone();
+    let current = load_shared(app_data)?;
+    let mut updated = (*current).clone();
     mutate(&mut updated)?;
     store_base_url(&mut updated);
     validate(&updated)?;
@@ -980,14 +993,15 @@ pub fn update(app_data: &Path, mutate: impl FnOnce(&mut AppSettings) -> Result<(
 pub(crate) fn with_identity<T>(app_data: &Path, check: impl FnOnce(&AppSettings) -> Result<T, String>) -> Result<T, String> {
     let _settings = SETTINGS_LOCK.lock().map_err(|_| "无法锁定应用策略。")?;
     let _identity = crate::UPLOAD_IDENTITY_LOCK.try_write().map_err(|_| "上传期间无法更改登录状态，请稍后重试。")?;
-    check(&load(app_data)?)
+    let current = load_shared(app_data)?;
+    check(&current)
 }
 
 pub(crate) fn update_identity(app_data: &Path, mutate: impl FnOnce(&mut AppSettings) -> Result<(), String>) -> Result<AppSettings, String> {
     let _settings = SETTINGS_LOCK.lock().map_err(|_| "无法锁定应用策略。")?;
     let _identity = crate::UPLOAD_IDENTITY_LOCK.try_write().map_err(|_| "上传期间无法更改登录状态，请稍后重试。")?;
-    let current = load(app_data)?;
-    let mut updated = current.clone();
+    let current = load_shared(app_data)?;
+    let mut updated = (*current).clone();
     mutate(&mut updated)?;
     store_base_url(&mut updated);
     validate(&updated)?;

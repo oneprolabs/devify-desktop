@@ -400,7 +400,7 @@ pub(super) async fn backup_tick(
 ) -> std::time::Duration {
     recover_due_wechat_accounts(app, skips).await;
     let data = app_data(app);
-    let Ok(value) = settings::load(&data) else {
+    let Ok(value) = settings::load_shared(&data) else {
         return std::time::Duration::from_secs(30);
     };
     let woke = backup_wake::take();
@@ -441,7 +441,7 @@ pub(super) async fn backup_tick(
     // normal coordinator so live sync, pause, network and ownership gates win.
     let mut audit_delay = std::time::Duration::from_secs(30);
     for account in accounts {
-        let Ok(value) = settings::load(&data) else {
+        let Ok(value) = settings::load_shared(&data) else {
             return std::time::Duration::from_secs(30);
         };
         let Ok(owner) = config_runtime::local_owner(&data, &value, &account) else {
@@ -459,11 +459,12 @@ pub(super) async fn backup_tick(
             skips.record(&data, &account, Skip::SourceNotReady, Some(source));
             continue;
         }
-        if source
-            .retry_after
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|t| t > Utc::now())
+        if source.upload_retry_until > Utc::now().timestamp()
+            || source
+                .retry_after
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|t| t > Utc::now())
         {
             skips.record(&data, &account, Skip::Backoff, Some(source));
             continue;
@@ -528,7 +529,7 @@ pub(super) async fn backup_tick(
         }
     }
     emit_task_runtime(app);
-    settings::load(&data)
+    settings::load_shared(&data)
         .map(|value| scheduler_delay(&value.runtime.sources, Utc::now()).min(audit_delay))
         .unwrap_or(std::time::Duration::from_secs(30))
 }
@@ -702,8 +703,11 @@ pub(super) fn record_source_result(
                     let jitter = i64::from(Utc::now().timestamp_subsec_millis() % 11);
                     (30_i64.saturating_mul(1_i64 << source.failures.min(6)) + jitter).min(1800)
                 };
-                source.retry_after =
-                    Some((Utc::now() + chrono::Duration::seconds(delay)).to_rfc3339());
+                let local = Utc::now() + chrono::Duration::seconds(delay);
+                let deadline =
+                    chrono::DateTime::<Utc>::from_timestamp(source.upload_retry_until, 0)
+                        .map_or(local, |server| server.max(local));
+                source.retry_after = Some(deadline.to_rfc3339());
                 source.last_error = Some(error.clone());
             }
             Err(SourceTickError::WakeFollowUp(error)) => {
@@ -770,17 +774,17 @@ async fn run_source_tick(
     let state = app.state::<UploadState>();
     let _guard = begin_account_upload(&state, account)?;
     emit_task_runtime(app);
-    let mut value = settings::load(&data)?;
+    let mut value = settings::load_shared(&data)?;
     if !config_runtime::ready(&value, &owner) {
         check.skipped = Some(Skip::SourceNotReady);
         return Ok(());
     }
     if value.sync.owners.get(account) != Some(&owner) {
-        value = settings::update(&data, |s| {
+        value = std::sync::Arc::new(settings::update(&data, |s| {
             validate_owner_state(s, &owner, &token)?;
             s.sync.activate_owner(&owner);
             Ok(())
-        })?;
+        })?);
     }
     let pending: Vec<_> = value
         .upload_queue
@@ -813,10 +817,11 @@ async fn run_source_tick(
                 UploadOutcome::Submitted
             );
         }
-        let fresh = settings::load(&data)?
+        let fresh = settings::load_shared(&data)?
             .upload_queue
-            .into_iter()
+            .iter()
             .find(|j| j.id == job.id)
+            .cloned()
             .ok_or("找不到任务。")?;
         if upload_job_needs_reconciliation(&fresh) {
             // Upload and status polling are separate operations. Allocate the
@@ -830,7 +835,7 @@ async fn run_source_tick(
             // The independent status monitor keeps checking without resubmitting.
         }
     }
-    value = settings::load(&data)?;
+    value = settings::load_shared(&data)?;
     let source = value.runtime.sources.get(account).ok_or("找不到来源配置。")?;
     activity.bind(&owner, value.user_settings_revision, source.confirmed_revision);
     let names = activity.names(&value, &owner);
@@ -846,7 +851,7 @@ async fn run_source_tick(
     }) {
         reconcile_unlinked_creates(&data, &owner, &token, &names).await;
     }
-    value = settings::load(&data)?;
+    value = settings::load_shared(&data)?;
     if value.upload_queue.iter().any(|j| {
         j.owner.as_ref() == Some(&owner)
             && j.batch_id.is_some()
@@ -928,14 +933,14 @@ async fn run_source_tick(
         return Ok(());
     }
     if whatsapp_history_repair::needs_initialization(&value, &owner) {
-        value = settings::update(&data, |live| {
+        value = std::sync::Arc::new(settings::update(&data, |live| {
             validate_owner_state(live, &owner, &token)?;
             if account_backup_changed(&value, live, account) {
                 return Err("备份配置已改变。".into());
             }
             whatsapp_history_repair::initialize(live, &owner, &names);
             Ok(())
-        })?;
+        })?);
     }
     let source = &value.runtime.sources[account];
     let unfinished = unfinished_scan_names(&value, &owner, &names);
@@ -1047,7 +1052,7 @@ async fn run_source_tick(
         activity.checked(now, stamp);
     }
     let scan_all = scan_remaining > 0 || full_due || (activity.stamp.is_none() && (regular_due || wake_allowed));
-    let live = activity.live_batch(scan_all || finishing);
+    let mut live = activity.live_batch(scan_all || finishing);
     let use_live = !live.is_empty();
     let start = scan_index % scan_names.len();
     let remaining = if finishing || (scan_all && scan_remaining == 0) {
@@ -1055,7 +1060,13 @@ async fn run_source_tick(
     } else {
         scan_remaining.min(scan_names.len())
     };
-    let scan_count = remaining.min(8);
+    // On a cold start, unclassified chats share the same queue as genuine
+    // changes, but only the priority lane should keep the full batch budget.
+    let priority = use_live && activity.has_priority_work();
+    let history_busy = !priority && activity::history_busy();
+    let (chat_budget, message_budget) = activity::batch_budget(priority, history_busy);
+    live.truncate(chat_budget);
+    let scan_count = remaining.min(chat_budget);
     let scan_complete = !use_live && !finishing && remaining == scan_count;
     let selected: Vec<_> = if use_live { live } else { (0..scan_count)
         .map(|i| scan_names[(start + i) % scan_names.len()].clone())
@@ -1077,7 +1088,7 @@ async fn run_source_tick(
         let copy = data.clone();
         let batch = selected.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            plan_automatic_batch(&copy, &snapshot, &owner_copy, &batch)
+            plan_automatic_batch_with_budget(&copy, &snapshot, &owner_copy, &batch, message_budget)
         }).await.map_err(|error| scan_error(error.to_string()))?
             .map_err(|error| match error {
                 BatchPlanError::CacheRead(error) => {
@@ -1169,8 +1180,7 @@ async fn run_source_tick(
     let _ = activity.remember_empty(&data, &owner, &value, &selected, job.as_ref());
     activity.committed(use_live, &selected, job.as_ref(), value.sync.cursors.get(account));
     if activity.pending() || persisted.runtime.sources[account].scan_remaining > 0 || finishing {
-        let busy = !use_live && activity::history_busy();
-        *audit_delay = (*audit_delay).min(Duration::from_secs(if busy { 15 } else { 3 }));
+        *audit_delay = (*audit_delay).min(Duration::from_secs(if history_busy { 15 } else { 3 }));
     }
     if let Some(job) = &job {
         check.queued_messages = job
@@ -1237,17 +1247,28 @@ impl From<String> for BatchPlanError {
     }
 }
 
+#[cfg(test)]
 pub(super) fn plan_automatic_batch(
     data: &Path,
     value: &settings::AppSettings,
     owner: &settings::UploadOwner,
     names: &[String],
 ) -> Result<Option<settings::UploadJob>, BatchPlanError> {
+    plan_automatic_batch_with_budget(data, value, owner, names, activity::batch_budget(false, false).1)
+}
+
+fn plan_automatic_batch_with_budget(
+    data: &Path,
+    value: &settings::AppSettings,
+    owner: &settings::UploadOwner,
+    names: &[String],
+    message_budget: usize,
+) -> Result<Option<settings::UploadJob>, BatchPlanError> {
     let cache = decrypt::cache_dir(data, &owner.account_id);
     let wa = whatsapp::is_account(&owner.account_id);
     let mut selection = BTreeMap::new();
     let mut chunks = BTreeMap::new();
-    let per_chat = 200 / names.len().max(1);
+    let per_chat = message_budget / names.len().max(1);
     for name in names {
         // Session lists may outlive a deleted local transcript. It has nothing
         // to upload, but must not prevent the other selected chats from backing up.
@@ -1383,7 +1404,7 @@ async fn resume_archive(
     let scope = job.scope.as_ref().ok_or("缺少原任务范围。")?;
     let digest = job.package_digest.as_deref().ok_or("缺少原归档摘要。")?;
     let key = job.create_key.as_deref().ok_or("缺少原请求标识。")?;
-    let value = settings::load(&data)?;
+    let value = settings::load_shared(&data)?;
     let epoch = upload_epoch();
     if value.runtime.paused {
         return Err("后台任务已暂停。".into());
@@ -1411,6 +1432,7 @@ async fn resume_archive(
         );
         payload["archive_sha256"] = serde_json::json!(digest);
         payload["archive_size"] = serde_json::json!(body.len());
+        config_transport::ensure_upload_backoff(&data, owner)?;
         let mut response = client
             .post(format!(
                 "{}/api/v1/spaces/{}/chat/uploads",
@@ -1422,6 +1444,14 @@ async fn resume_archive(
             .await
             .map_err(|e| devify_network_message("恢复上传失败", &e))?;
         if !response.status().is_success() {
+            if response.status().as_u16() == 429 {
+                config_transport::record_upload_backpressure(
+                    &data,
+                    owner,
+                    token,
+                    response.headers(),
+                )?;
+            }
             return Err(devify_status_message("恢复上传失败", response.status()));
         }
         let mut raw = Vec::new();
@@ -1530,10 +1560,13 @@ async fn run_automatic_job(
 ) -> Result<UploadOutcome, String> {
     let data = app_data(app);
     let scope = job.scope.clone().ok_or("任务缺少范围。")?;
-    if !config_runtime::ready(&settings::load(&data)?, owner) {
+    let value = settings::load_shared(&data)?;
+    if !config_runtime::ready(&value, owner) {
         return Ok(UploadOutcome::Skipped);
     }
-    if !wechat_repair::allowed(&settings::load(&data)?, owner, job) {
+    let repair_allowed = wechat_repair::allowed(&value, owner, job);
+    drop(value);
+    if !repair_allowed {
         settings::update(&data, |s| {
             wechat_repair::defer_unsent(s, owner, &job.id, "补传条件已变化。");
             Ok(())
@@ -1587,6 +1620,9 @@ async fn run_automatic_job(
     if retired {
         Ok(UploadOutcome::Skipped)
     } else {
-        result.map(|_| UploadOutcome::Submitted)
+        result.map(|_| {
+            BACKUP_STATUS_WAKE.notify_one();
+            UploadOutcome::Submitted
+        })
     }
 }

@@ -29,6 +29,7 @@ struct Scope {
     data: PathBuf,
     owner: UploadOwner,
     revision: (u64, u64),
+    search: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,11 +81,14 @@ pub(crate) fn clear(data: &std::path::Path) {
     }
 }
 
+// Keep the scoped identity and bounded page parameters explicit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn page(
     data: PathBuf,
     owner: UploadOwner,
     token: String,
     revision: (u64, u64),
+    search: String,
     offset: usize,
     limit: usize,
     read: impl FnOnce() -> Result<Vec<SessionItem>, String>,
@@ -95,6 +99,7 @@ pub(crate) fn page(
             data,
             owner,
             revision,
+            search,
         },
         &token,
         offset,
@@ -288,6 +293,7 @@ impl Roster {
         size_of::<Self>()
             + 2 * size_of::<usize>()
             + scope.data.capacity()
+            + scope.search.capacity()
             + owner.account_id.capacity()
             + owner.base_url.capacity()
             + owner.space_id.capacity()

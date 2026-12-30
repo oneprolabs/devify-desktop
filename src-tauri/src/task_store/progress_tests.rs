@@ -43,6 +43,10 @@ fn fixture() -> AppSettings {
         .chat
         .allowed_usernames
         .insert(ACCOUNT.into(), vec![CHAT.into(), HISTORY.into()]);
+    value.chat.allowed_usernames.insert(
+        "large-fixture".into(),
+        (0..1001).map(|i| format!("chat-{i}")).collect(),
+    );
     value.chat.initial_ranges.insert(
         ACCOUNT.into(),
         HashMap::from([(
@@ -472,4 +476,38 @@ fn policy_reads_preserve_legacy_scope_and_skip_decoding_v2_progress_and_jobs() {
     .unwrap();
     assert!(settings::load(data.path()).is_err());
     check();
+}
+
+#[test]
+fn ordinary_profile_remains_legacy_compatible_until_large_scope_and_never_downgrades() {
+    let data = tempfile::tempdir().unwrap();
+    let mut ordinary = fixture();
+    ordinary.chat.allowed_usernames.remove("large-fixture");
+    let conn = v1(data.path(), ordinary.clone());
+    settings::save(data.path(), &ordinary).unwrap();
+    assert_eq!(version(&conn), 1);
+    let text: String = conn
+        .query_row("SELECT body FROM state WHERE id=1", [], |r| r.get(0))
+        .unwrap();
+    let state: AppSettings = serde_json::from_str(&text).unwrap();
+    assert_eq!(state.sync.cursors[ACCOUNT][CHAT], cursor(7));
+    settings::update(data.path(), |s| {
+        s.chat.allowed_usernames.insert(
+            "large-fixture".into(),
+            (0..1001).map(|i| format!("chat-{i}")).collect(),
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_migrated(&conn);
+    settings::update(data.path(), |s| {
+        s.chat.allowed_usernames.remove("large-fixture");
+        Ok(())
+    })
+    .unwrap();
+    assert_migrated(&conn);
+    assert_eq!(
+        settings::load(data.path()).unwrap().sync.cursors[ACCOUNT][CHAT],
+        cursor(7)
+    );
 }

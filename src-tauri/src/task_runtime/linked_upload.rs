@@ -6,13 +6,36 @@ fn scope_removed(
     owner: &settings::UploadOwner,
     job: &settings::UploadJob,
 ) -> bool {
-    job.initial_policy_changed(value) || job.scope.as_ref().is_some_and(|scope| {
-        value
-            .chat
-            .allowed_usernames
-            .get(&owner.account_id)
-            .is_some_and(|allowed| scope.usernames.iter().any(|name| !allowed.contains(name)))
-    })
+    job.initial_policy_changed(value)
+        || job.scope.as_ref().is_some_and(|scope| {
+            value
+                .chat
+                .allowed_usernames
+                .get(&owner.account_id)
+                .map_or_else(
+                    || {
+                        // An initialized source without a whitelist is an explicit
+                        // empty selection, not permission to continue old uploads.
+                        // Keep unknown legacy source states on the reconciliation path.
+                        value
+                            .runtime
+                            .sources
+                            .get(&owner.account_id)
+                            .is_some_and(|source| {
+                                source.completed
+                                    && source.owner.as_ref().is_some_and(|live| {
+                                        config_runtime::same_principal(live, owner)
+                                    })
+                            })
+                    },
+                    |allowed| {
+                        !config_runtime::contains_all(
+                            allowed.iter().map(String::as_str),
+                            &scope.usernames,
+                        )
+                    },
+                )
+        })
 }
 
 pub(super) fn needs_scope_reconciliation(

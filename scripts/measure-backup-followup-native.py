@@ -29,7 +29,7 @@ from collections import Counter
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 
 
 DEV = 'local.wechat.devifybridge.dev'
@@ -92,6 +92,8 @@ class LocalServer(ThreadingHTTPServer):
         self.counts = Counter()
         self.batches = {}
         self.allowed = {}
+        self.config_revisions = {account: 1 for account in ACCOUNTS.values()}
+        self.config_receipts = {}
         self.expected = {k: {} for k in ACCOUNTS}  # {(chat, local_id): timestamp}
         self.prior = {k: {} for k in ACCOUNTS}  # Already confirmed boundary rows.
         self.seen = {k: {} for k in ACCOUNTS}
@@ -182,12 +184,22 @@ class Handler(BaseHTTPRequestHandler):
             s.counts['legacy_session_probes'] += 1
             return 404, None
         if path.endswith('/sync-config/capabilities'):
+            target = parse_qs(urlsplit(self.path).query)['source_account_id'][0]
             return 200, dict(protocol='desktop-sync-config/staged-v1', unlimited_usernames=True,
-                             config_revision=1, inline_bytes=2097152, part_bytes=2097152)
+                             config_revision=s.config_revisions[target], inline_bytes=2097152, part_bytes=2097152)
         if path.endswith('/sync-config') and method == 'PUT':
             s.counts['config_writes'] += 1
             data = json.loads(body)
-            return 200, {**{k: data[k] for k in ('mutation_id', 'local_revision', 'target')}, 'saved': True}
+            target = data['target']['source_account_id']
+            key = data['mutation_id']
+            if key in s.config_receipts:
+                return 200, s.config_receipts[key]
+            require(data.get('base_revision', s.config_revisions[target]) == s.config_revisions[target], 'config revision')
+            s.config_revisions[target] += 1
+            receipt = {**{k: data[k] for k in ('mutation_id', 'local_revision', 'target')}, 'saved': True,
+                       'config_revision': s.config_revisions[target]}
+            s.config_receipts[key] = receipt
+            return 200, receipt
         if path == space_path + '/desktop/message-keys':
             data = json.loads(body)
             kind = next(k for k, a in ACCOUNTS.items() if a == data['source_account_id'])
@@ -282,7 +294,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Case:
-    def __init__(self, root, size, server, restart=False, head=False):
+    def __init__(self, root, size, server, restart=False, head=False, active_chats=1):
         self.root, self.size, self.server, self.restart = root, size, server, restart
         self.home = root / 'home'
         self.data = self.home / 'Library/Application Support' / DEV
@@ -293,6 +305,16 @@ class Case:
         self.control_at = self.now - 600
         self.stale_at = self.now - 8 * 86400
         self.probes = {'absent': size - 2, 'stale': size - 1, 'control': 1 if head else size, 'unselected': size + 1}
+        self.active_roles = ['control']
+        if active_chats > 1:
+            reserved = set(self.probes.values())
+            candidates = range(1, size + 1) if head else range(size, 0, -1)
+            for index in (i for i in candidates if i not in reserved):
+                role = f'active-{index}'
+                self.probes[role] = index
+                self.active_roles.append(role)
+                if len(self.active_roles) == active_chats:
+                    break
         self.wa = self.home / 'Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite'
         wx = self.home / 'Documents/xwechat_files' / ACCOUNTS['wechat'] / 'db_storage'
         self.wx_session, self.wx_message = wx / 'session/session.db', wx / 'message/message_0.db'
@@ -357,11 +379,12 @@ class Case:
                            ((self.name('wechat', i), self.control_at - 1, 'Synthetic', 'Synthetic')
                             for i in range(1, n + 2) if not self.restart or i != n - 2))
         for kind in ACCOUNTS:
-            i = self.probes['control']
-            old = self._write(kind, i, self.control_at, False)
-            s.prior[kind][(self.name(kind, i), old)] = self.control_at
-            old_key = f'srv:fixture-{old}' if kind == 'whatsapp' else f'src:{old}'
-            s.seen[kind][(self.name(kind, i), old_key)] = self.control_at
+            for role in self.active_roles:
+                i = self.probes[role]
+                old = self._write(kind, i, self.control_at, False)
+                s.prior[kind][(self.name(kind, i), old)] = self.control_at
+                old_key = f'srv:fixture-{old}' if kind == 'whatsapp' else f'src:{old}'
+                s.seen[kind][(self.name(kind, i), old_key)] = self.control_at
             self._write(kind, self.probes['unselected'], self.control_at, False)
             if self.restart:
                 self._write(kind, self.probes['stale'], self.stale_at, False)
@@ -444,13 +467,14 @@ class Case:
                     require(version in (1, 2), f'unrecognized task-store schema version {version}')
                     state = raw if version == 1 else raw['settings']
                     if version == 2:
-                        # Read only the four fixture probes from row-backed progress;
+                        # Read only the fixture probes from row-backed progress;
                         # never load the full cursor matrix into the polling process.
                         cursors = state['sync']['cursors']
                         for kind, account in ACCOUNTS.items():
                             names = [self.name(kind, index) for index in self.probes.values()]
+                            placeholders = ','.join('?' for _ in names)
                             cursors[account] = {name: json.loads(body) for name, body in db.execute(
-                                'SELECT username,body FROM sync_progress WHERE kind=0 AND account_id=? AND username IN (?,?,?,?)',
+                                f'SELECT username,body FROM sync_progress WHERE kind=0 AND account_id=? AND username IN ({placeholders})',
                                 (account, *names))}
                     jobs = [json.loads(row[0]) for row in db.execute('SELECT body FROM uploads ORDER BY ordinal')]
                     self._snapshot, self._revision = (state, jobs), rev
@@ -766,6 +790,19 @@ def active(exe, guard, out, args, restart=False):
             result.update(status='blocked', error=unexpected)
         elif state is None:
             result.update(status='no_durable_state_within_window')
+        if args.deadline_seconds is not None:
+            confirmations = [
+                probe['confirmed_s']
+                for platform in result['platforms'].values()
+                for probe in platform['probes'].values()
+            ]
+            elapsed = (round(max(confirmations) + result['insert_to_launch_s'], 3)
+                       if confirmations and all(t is not None for t in confirmations) else None)
+            met = elapsed is not None and elapsed <= args.deadline_seconds
+            result.update(confirmation_deadline_s=args.deadline_seconds,
+                          insert_to_last_confirm_s=elapsed, confirmation_deadline_met=met)
+            if result['status'] == 'pass' and not met:
+                result['status'] = 'confirmation_deadline_missed'
         report(out / ('relaunch.json' if restart else 'active.json'), result)
         return result
 
@@ -818,7 +855,8 @@ def retry(exe, guard, out, args):
 def with_case(args, out, exe, size, purpose, restart=False):
     out.mkdir()
     with tempfile.TemporaryDirectory(prefix='isolated-', dir=out) as tmp, LocalServer() as server:
-        case = Case(Path(tmp), size, server, restart, head=not restart and args.active_position == 'head')
+        case = Case(Path(tmp), size, server, restart, head=not restart and args.active_position == 'head',
+                    active_chats=args.active_chats if purpose == 'active' and not restart else 1)
         guard = Guard(case)
         if purpose == 'retry':
             return retry(exe, guard, out, args)
@@ -837,7 +875,7 @@ def with_case(args, out, exe, size, purpose, restart=False):
                    next_normal_check_utc=utc(next_due), full_scan_requested=False))
             print(f'{utc()} restart: initial check recorded; waiting {remaining:.0f}s with app stopped', flush=True)
             time.sleep(remaining)
-        case.insert(('absent', 'stale', 'control') if restart else ('control',), same_second=restart)
+        case.insert(('absent', 'stale', 'control') if restart else case.active_roles, same_second=restart)
         return active(exe, guard, out, args, restart)
 
 
@@ -873,17 +911,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--qa-dir', type=Path, help='QA output parent (defaults to /tmp/aimychats-208-followup.path)')
     parser.add_argument('--bundle', type=Path, required=True, help='explicit path to a QA copy of signed AIMyChats Dev.app')
-    parser.add_argument('--only', choices=('all', 'restart', 'perf', 'idle', 'retry'), default='all',
+    parser.add_argument('--only', choices=('all', 'restart', 'perf', 'idle', 'active', 'retry'), default='all',
                         help='idle runs only the no-change half of the resource fixture (also for soaks)')
     parser.add_argument('--sizes', type=int, nargs='+', default=SIZES)
+    parser.add_argument('--active-chats', type=int, default=1, help='selected conversations with one new message per platform in each active performance case')
     parser.add_argument('--active-position', choices=('head', 'tail'), default='tail',
                         help='perf/retry control position in the sorted scope; restart always uses the tail')
     parser.add_argument('--timeout', type=float, default=125, help='seconds per observed app phase')
+    parser.add_argument('--deadline-seconds', type=float,
+                        help='fail active cases if the last simulated confirmation is later than this many seconds after insertion')
     parser.add_argument('--idle-seconds', type=float, default=8, help='idle sampling after first durable due check')
     parser.add_argument('--sample-seconds', type=float, default=.4)
     args = parser.parse_args()
     if sys.platform != 'darwin' or min(args.sizes) < 4 or max(args.sizes) > 30000 or len(set(args.sizes)) != len(args.sizes) or not (args.timeout > 0 and args.idle_seconds > 0 and args.sample_seconds >= .2):
         parser.error('requires macOS, unique scope sizes 4..30000, positive durations and sampling >= .2 seconds')
+    if not 1 <= args.active_chats <= min(300, min(args.sizes) - 2):
+        parser.error('active chats must fit the requested roster and the fixture limit of 300')
+    if args.deadline_seconds is not None and not 0 < args.deadline_seconds <= args.timeout:
+        parser.error('confirmation deadline must be positive and within the observation timeout')
     os.umask(0o077)
     qa = (args.qa_dir or Path(Path('/tmp/aimychats-208-followup.path').read_text().strip())).resolve(strict=True)
     bundle = args.bundle.resolve(strict=True)
@@ -895,7 +940,7 @@ def main():
     (out / 'harness-source.py').write_bytes(source)
     report(out / 'provenance.json', info)
     results = dict(provenance=info, started_at=utc(), host_load_at_start=os.getloadavg(), mode=args.only, sample_seconds=args.sample_seconds,
-                   idle_seconds=args.idle_seconds, timeout_seconds=args.timeout, active_position=args.active_position,
+                   idle_seconds=args.idle_seconds, timeout_seconds=args.timeout, active_position=args.active_position, active_chats_per_source=args.active_chats,
                    measurement='ps main Dev PID only; sampled current RSS; CPU percentage of one core; excludes WebKit helpers, Python/mock and real services',
                    timing='persisted job created_at/updated_at minus app launch; cold startup included; loopback simulated confirmation',
                    scope='N configured session heads per source, sparse synthetic transcripts. Restart requires a recent '
@@ -906,9 +951,10 @@ def main():
         cases.append(('restart-1001', 1001, 'active', True))
     if args.only in ('all', 'retry'):
         cases.append(('retry-1001', 1001, 'retry', False))
-    if args.only in ('all', 'perf', 'idle'):
+    if args.only in ('all', 'perf', 'idle', 'active'):
         for n in args.sizes:
-            cases.append((f'perf-{n}-0', n, 'idle', False))
+            if args.only != 'active':
+                cases.append((f'perf-{n}-0', n, 'idle', False))
             if args.only != 'idle':
                 cases.append((f'perf-{n}-1', n, 'active', False))
     for key, n, purpose, restart in cases:
