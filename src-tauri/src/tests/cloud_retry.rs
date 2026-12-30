@@ -38,6 +38,14 @@ fn fixture() -> (settings::AppSettings, settings::UploadJob, CloudRetryAuth) {
         idempotency_key: "package-key".into(),
         scope,
     };
+    let owner = settings::UploadOwner {
+        account_id: auth.account_id.clone(), space_id: auth.space_id.clone(), user_id: auth.user_id,
+        device_id: auth.device_id.clone(), base_url: auth.base_url.clone(),
+    };
+    let active = config_runtime::payload(&settings, &owner.account_id, false);
+    settings.runtime.sources.insert(owner.account_id.clone(), config_runtime::Source {
+        owner: Some(owner), completed: true, active: Some(active), ..Default::default()
+    });
     (settings, job, auth)
 }
 

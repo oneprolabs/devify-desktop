@@ -258,6 +258,8 @@
 .wizard-session-selection button:disabled { color: #6c6c67; cursor: default; }
 .wizard-session-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) 84px; align-items: center; gap: 12px; padding: 9px 0; border-bottom: 1px solid #f3f3f1; }
 .wizard-session-table-head { padding: 6px 0; border-color: #eaeae7; color: #6c6c67; font-size: 11.5px; }
+.wizard-session-viewport { max-height: 520px; overflow: auto; }
+.wizard-session-viewport .wizard-session-row { box-sizing: border-box; height: 52px; padding: 4px 0; }
 .wizard-session-row input[type="checkbox"] { display: block; width: 16px; height: 16px; margin: 0; accent-color: #1a1a19; cursor: pointer; }
 .wizard-session-name { min-width: 0; }
 .wizard-session-name button { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; margin: 0; padding: 0; border: 0; background: transparent; color: #1a1a19; text-align: left; font: inherit; cursor: pointer; }

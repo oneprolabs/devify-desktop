@@ -24,6 +24,7 @@ export type WechatProgress = {
 export type RuntimeSource = {
   wechat_progress?: WechatProgress | null;
   account_id: string; platform: string; setup_complete: boolean; backup_enabled: boolean;
+  config_revision?: number;
   backup_needs_keys?: boolean; recovery_reason?: WechatRecoveryReason | null;
   recovery_phase?: 'idle' | 'submitted' | 'checking' | 'failed' | 'recovered' | 'backup_succeeded';
   attachment_index_issue?: WechatRecoveryReason | null;

@@ -45,3 +45,10 @@ Post-merge checks also cover the upstream untrusted-signature import path and En
 `runLoginUiE2E(task)` checks the V7 login surface: password validation, pending and failed requests, browser wait/cancel/open errors, registration and password-recovery URLs, keyboard submission and focus, first-use server setup, English copy, and the 940×640 minimum window. Browser/password IPC is simulated; this does not validate the live authorization callback lifecycle. Preview with `/scripts/connectors-e2e.html?anonymous` without signing out the installed client; append `&no-server` or `&english` for the other states.
 
 `runLoginCopyE2E(task, base)` checks the Chinese and English recovery messages for a saved sign-in check, an incomplete or rejected browser callback, a browser timeout, and a failed device heartbeat that recovers without signing out.
+
+For #208, `runLargeScopeUi(task, base)` and `runLargeWorkbenchUi(task, base)` in
+`test-large-scope.browser.mjs` cover filtered versus account-wide selection,
+Chinese and English labels, visible row limits and both platforms after offset
+1000. The 30,000-chat selection uses an isolated catalog, not a live account.
+`python3 scripts/measure-large-backup.py` measures the candidate SQL access
+shapes separately; it does not open a user's chat database.

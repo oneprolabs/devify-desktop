@@ -22,6 +22,7 @@ use crate::settings;
 use crate::wechat::query::{CommunityInfo, MessageCursor, MessageItem, SearchHit, SearchReport, SearchSnippet, SessionItem};
 
 pub(crate) mod attachments;
+pub(crate) mod pending;
 
 /// Seconds between the Unix epoch and Core Data's reference date (2001-01-01 UTC).
 const CORE_DATA_EPOCH: i64 = 978_307_200;
@@ -151,7 +152,7 @@ fn signature(path: &Path) -> SourceSignature {
             .modified()
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|value| value.as_millis() as u64)
+            .map(|value| value.as_nanos() as u64)
             .unwrap_or_default();
         (mtime, meta.len())
     };
@@ -335,6 +336,34 @@ fn is_visible(chat: &str) -> bool {
         && (is_group(chat) || chat.ends_with("@s.whatsapp.net") || chat.ends_with("@lid"))
 }
 
+pub(crate) fn backup_stamp() -> Result<String, String> {
+    serde_json::to_string(&signature(&source_db()?)).map_err(|e| e.to_string())
+}
+
+pub(crate) fn backup_heads(data: &Path, selected: &[String]) -> Result<HashMap<String, crate::chat::backup_heads::BackupHead>, String> {
+    use crate::chat::backup_heads::BackupHead;
+    let db = open(data)?;
+    let cols = columns(&db, "ZWACHATSESSION");
+    let jid = require(&cols, &["ZCONTACTJID"], "ZWACHATSESSION")?;
+    let date = require(&cols, &["ZLASTMESSAGEDATE"], "ZWACHATSESSION")?;
+    let expr = |name: &str| if cols.iter().any(|col| col == name) { name.to_owned() } else { "NULL".into() };
+    let sql = format!("SELECT {jid},{date},{},{},substr(CAST({} AS BLOB),1,128) FROM ZWACHATSESSION WHERE {jid} IS NOT NULL",
+        expr("ZLASTMESSAGE"), expr("ZUNREADCOUNT"), expr("ZLASTMESSAGETEXT"));
+    let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let selected: HashSet<_> = selected.iter().map(String::as_str).collect();
+    let mut heads = HashMap::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let name: String = row.get(0).map_err(|e| e.to_string())?;
+        if !selected.contains(name.as_str()) { continue; }
+        let time = row.get(1).ok().map(core_data_time).unwrap_or_default();
+        let head = BackupHead::new(time, row.get(2).ok(), row.get(3).ok(), row.get_ref(4).ok().and_then(|v| v.as_blob().ok()).unwrap_or_default());
+        let entry = heads.entry(name).or_insert(head);
+        if (head.time, head.local_id) > (entry.time, entry.local_id) { *entry = head; }
+    }
+    Ok(heads)
+}
+
 /// Sessions newest first, mapped onto the same shape the WeChat reader returns.
 pub fn sessions(app_data: &Path) -> Result<Vec<SessionItem>, String> {
     sessions_from(&*open(app_data)?)
@@ -343,6 +372,14 @@ pub fn sessions(app_data: &Path) -> Result<Vec<SessionItem>, String> {
 fn sessions_from(conn: &Connection) -> Result<Vec<SessionItem>, String> {sessions_page_from(conn,None,None,0)}
 pub fn sessions_page(data:&Path,allowed:&HashSet<String>,limit:usize,offset:usize)->Result<Vec<SessionItem>,String>{sessions_page_from(&*open(data)?,Some(allowed),Some(limit),offset)}
 fn sessions_page_from(conn:&Connection,allowed:Option<&HashSet<String>>,limit:Option<usize>,offset:usize)->Result<Vec<SessionItem>,String>{
+    read_sessions(conn, allowed, limit, offset, false)
+}
+
+pub fn session_catalog(data: &Path) -> Result<Vec<SessionItem>, String> {
+    read_sessions(&*open(data)?, None, None, 0, true)
+}
+
+fn read_sessions(conn:&Connection,allowed:Option<&HashSet<String>>,limit:Option<usize>,offset:usize,catalog:bool)->Result<Vec<SessionItem>,String>{
     if !table_exists(conn, "ZWACHATSESSION") {
         return Err("WHATSAPP_DATA_UNSUPPORTED: WhatsApp 数据版本不受支持（缺少 ZWACHATSESSION）。".into());
     }
@@ -350,16 +387,16 @@ fn sessions_page_from(conn:&Connection,allowed:Option<&HashSet<String>>,limit:Op
     let jid = require(&cols, &["ZCONTACTJID"], "ZWACHATSESSION")?.to_string();
     let name = cols.iter().find(|column| *column == "ZPARTNERNAME").cloned();
     let last = cols.iter().find(|column| *column == "ZLASTMESSAGEDATE").cloned();
-    let preview = cols.iter().find(|column| *column == "ZLASTMESSAGETEXT").cloned();
-    let unread = cols.iter().find(|column| *column == "ZUNREADCOUNT").cloned();
+    let preview = (!catalog).then(|| cols.iter().find(|column| *column == "ZLASTMESSAGETEXT").cloned()).flatten();
+    let unread = (!catalog).then(|| cols.iter().find(|column| *column == "ZUNREADCOUNT").cloned()).flatten();
     let expr = |column: Option<String>| column.map(|value| format!("s.\"{value}\"")).unwrap_or_else(|| "NULL".into());
-    let group_members = if table_exists(&conn, "ZWAGROUPMEMBER") {
+    let group_members = if !catalog && table_exists(conn, "ZWAGROUPMEMBER") {
         "COALESCE((SELECT COUNT(*) FROM ZWAGROUPMEMBER m WHERE m.ZCHATSESSION = s.Z_PK AND COALESCE(m.ZISACTIVE, 1) = 1), 0)"
     } else {
         "0"
     };
-    let message_cols = columns(conn, "ZWAMESSAGE");
-    let has_last_message = cols.iter().any(|column| column == "ZLASTMESSAGE")
+    let message_cols = if catalog { Vec::new() } else { columns(conn, "ZWAMESSAGE") };
+    let has_last_message = !catalog && cols.iter().any(|column| column == "ZLASTMESSAGE")
         && ["Z_PK", "ZCHATSESSION", "ZMESSAGETYPE", "ZTEXT"]
             .iter().all(|name| message_cols.iter().any(|column| column == name));
     let message_fields = if has_last_message {
@@ -376,24 +413,21 @@ fn sessions_page_from(conn:&Connection,allowed:Option<&HashSet<String>>,limit:Op
     } else {
         ""
     };
-    let representative_order = if cols.iter().any(|column| column == "ZLASTMESSAGEDATE") {
-        "duplicate.ZLASTMESSAGEDATE DESC, duplicate.Z_PK DESC"
-    } else {
-        "duplicate.Z_PK DESC"
-    };
-    let allowed_clause = allowed.map(|allowed| format!(" AND s.\"{jid}\" IN ({})", allowed.iter().map(|value| format!("'{}'", value.replace("'", "''"))).collect::<Vec<_>>().join(","))).unwrap_or_default();
+    let representative_order = if last.is_some() { "ZLASTMESSAGEDATE DESC, Z_PK DESC" } else { "Z_PK DESC" };
+    let allowed_clause = allowed.map(|allowed| format!(" AND \"{jid}\" IN ({})", allowed.iter().filter(|name| is_visible(name)).map(|value| format!("'{}'", value.replace("'", "''"))).collect::<Vec<_>>().join(","))).unwrap_or_default();
     let sql = format!(
-        "SELECT s.\"{jid}\", {}, {}, {}, {}, {group_members}, {message_fields} FROM ZWACHATSESSION s {message_join} \
-         WHERE s.\"{jid}\" IS NOT NULL AND s.\"{jid}\" != '' {allowed_clause} \
-         AND s.Z_PK = (SELECT duplicate.Z_PK FROM ZWACHATSESSION duplicate WHERE duplicate.\"{jid}\" = s.\"{jid}\" ORDER BY {representative_order} LIMIT 1) \
-         ORDER BY {} DESC",
+        "WITH representatives AS (SELECT Z_PK, ROW_NUMBER() OVER (PARTITION BY \"{jid}\" ORDER BY {representative_order}) AS rank \
+          FROM ZWACHATSESSION WHERE \"{jid}\" IS NOT NULL AND \"{jid}\" != '' {allowed_clause}) \
+         SELECT s.\"{jid}\", {}, {}, {}, {}, {group_members}, {message_fields} FROM representatives r \
+         JOIN ZWACHATSESSION s ON s.Z_PK = r.Z_PK {message_join} \
+         WHERE r.rank = 1 ORDER BY {} DESC, s.\"{jid}\" ASC",
         expr(name),
         expr(last.clone()),
         expr(preview),
         expr(unread),
-        last.map(|value| format!("s.\"{value}\"")).unwrap_or_else(|| "0".into()),
+        expr(last),
     );
-    let sql=if let Some(limit)=limit {format!("{sql}, s.Z_PK DESC LIMIT {} OFFSET {offset}",limit.clamp(1,100))} else {sql};
+    let sql=if let Some(limit)=limit {format!("{sql} LIMIT {} OFFSET {offset}",limit.clamp(1,100))} else {sql};
     let mut statement = conn.prepare(&sql).map_err(|error| format!("读取 WhatsApp 会话失败：{error}"))?;
     let rows = statement
         .query_map([], |row| {
@@ -437,7 +471,7 @@ fn sessions_page_from(conn:&Connection,allowed:Option<&HashSet<String>>,limit:Op
             community: None,
         });
     }
-    attach_communities(conn, &mut items);
+    if !catalog { attach_communities(conn, &mut items); }
     Ok(items)
 }
 
@@ -454,10 +488,14 @@ fn attach_communities(conn: &Connection, sessions: &mut [SessionItem]) {
     let parent_names: HashMap<String, String> = sessions.iter().filter(|s| parents.contains(&s.username))
         .map(|s| (s.username.clone(), s.display.clone())).collect();
     let mut memberships: HashMap<String, HashSet<String>> = HashMap::new();
-    if table_exists(conn, "ZWAMESSAGE") {
-        let sql = "SELECT s.ZCONTACTJID, m.ZTEXT FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION WHERE m.ZMESSAGETYPE = 6 AND m.ZTEXT IS NOT NULL";
-        if let Ok(mut statement) = conn.prepare(sql) {
-            if let Ok(rows) = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+    if !parent_names.is_empty() && table_exists(conn, "ZWAMESSAGE") {
+        let mut sql = "SELECT s.ZCONTACTJID, m.ZTEXT FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION WHERE m.ZMESSAGETYPE = 6 AND m.ZTEXT IS NOT NULL".to_owned();
+        let page_names: Vec<_> = if sessions.len() <= 100 { sessions.iter().map(|row| &row.username).collect() } else { Vec::new() };
+        if !page_names.is_empty() {
+            sql.push_str(&format!(" AND s.ZCONTACTJID IN ({})", vec!["?"; page_names.len()].join(",")));
+        }
+        if let Ok(mut statement) = conn.prepare(&sql) {
+            if let Ok(rows) = statement.query_map(rusqlite::params_from_iter(page_names), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
                 for (chat, text) in rows.flatten() {
                     let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
                     if let Some(parent) = event.get("parent_group_jid").and_then(|value| value.as_str()).filter(|parent| parent_names.contains_key(*parent)) {
@@ -582,17 +620,6 @@ fn messages_from(
         before = Some(next);
     }
     Ok(messages)
-}
-
-pub fn upload_page(
-    data: &Path,
-    chat: &str,
-    since: Option<i64>,
-    until: Option<i64>,
-    after: Option<MessageCursor>,
-    limit: usize,
-) -> Result<Vec<MessageItem>, String> {
-    read_upload_page(&*open(data)?, chat, since, until, after, limit)
 }
 
 pub(super) fn history_repair_page(
@@ -1274,9 +1301,39 @@ fn stanza_keys(conn: &Connection, messages: &[MessageItem]) -> HashMap<i64, Stri
     keys
 }
 
+/// One guarded read-only snapshot for a bounded list of backup/badge queries.
+pub(crate) struct BackupReader(SnapshotConnection);
+
+impl BackupReader {
+    pub(crate) fn open(data: &Path) -> Result<Self, String> {
+        Ok(Self(open(data)?))
+    }
+
+    pub(crate) fn latest_position(&self, chat: &str) -> Result<Option<(i64, i64)>, String> {
+        latest_position_from(&self.0, chat)
+    }
+
+    pub(crate) fn count_at_time(&self, chat: &str, time: i64) -> Result<usize, String> {
+        count_at_time_from(&self.0, chat, time)
+    }
+
+    pub(crate) fn count_after(&self, chat: &str, time: i64, local_id: i64) -> Result<usize, String> {
+        count_after_from(&self.0, chat, time, local_id)
+    }
+
+    pub(crate) fn upload_page(
+        &self, chat: &str, since: Option<i64>, until: Option<i64>, limit: usize,
+    ) -> Result<Vec<MessageItem>, String> {
+        read_upload_page(&self.0, chat, since, until, None, limit)
+    }
+}
+
 /// Messages sharing the given second, for a correct coverage boundary.
 pub fn count_at_time(app_data: &Path, chat: &str, time: i64) -> Result<usize, String> {
-    let conn = open(app_data)?;
+    count_at_time_from(&*open(app_data)?, chat, time)
+}
+
+fn count_at_time_from(conn: &Connection, chat: &str, time: i64) -> Result<usize, String> {
     let session_pk: i64 = conn
         .query_row(
             "SELECT Z_PK FROM ZWACHATSESSION WHERE ZCONTACTJID = ?1 LIMIT 1",
@@ -1297,8 +1354,7 @@ pub fn count_at_time(app_data: &Path, chat: &str, time: i64) -> Result<usize, St
 
 
 /// Messages newer than a `(time, local id)` position, used for the "new since last upload" badge.
-pub fn count_after(app_data: &Path, chat: &str, time: i64, local_id: i64) -> Result<usize, String> {
-    let conn = open(app_data)?;
+fn count_after_from(conn: &Connection, chat: &str, time: i64, local_id: i64) -> Result<usize, String> {
     let session_pk: i64 = conn
         .query_row(
             "SELECT Z_PK FROM ZWACHATSESSION WHERE ZCONTACTJID = ?1 LIMIT 1",
@@ -1337,13 +1393,35 @@ fn latest_position_from(conn: &Connection, chat: &str) -> Result<Option<(i64, i6
         .map_err(|error| format!("读取 WhatsApp 最新消息失败：{error}"))?;
     let row: Option<(f64, i64)> = statement
         .query_row([session_pk], |row| Ok((row.get(0)?, row.get(1)?)))
-        .ok();
+        .optional().map_err(|error| format!("读取 WhatsApp 最新消息失败：{error}"))?;
     Ok(row.map(|(time, id)| (core_data_time(time), id)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_reader_keeps_one_snapshot_and_refreshes_on_the_next_read() {
+        let fixture = crate::runtime_tests::WhatsappBackupFixture::new();
+        let now = 1_800_000_000;
+        fixture.message(1, now, "first synthetic message");
+        fixture.message(2, now, "second synthetic message");
+        let reader = BackupReader::open(&fixture.data).unwrap();
+        assert_eq!(reader.latest_position("chat@g.us").unwrap(), Some((now, 2)));
+        assert_eq!(reader.count_at_time("chat@g.us", now).unwrap(), 2);
+        assert_eq!(reader.count_after("chat@g.us", now, 1).unwrap(), 1);
+        assert_eq!(reader.latest_position("empty@g.us").unwrap(), None);
+        fixture.message(3, now + 1, "new synthetic message");
+        // The live database may advance, but one bounded badge/planning read uses
+        // the same copied database for its latest position and boundary count.
+        assert_eq!(reader.latest_position("chat@g.us").unwrap(), Some((now, 2)));
+        assert_eq!(reader.upload_page("chat@g.us", None, None, 10).unwrap().len(), 2);
+        drop(reader);
+        let refreshed = BackupReader::open(&fixture.data).unwrap();
+        assert_eq!(refreshed.latest_position("chat@g.us").unwrap(), Some((now + 1, 3)));
+        assert_eq!(refreshed.count_after("chat@g.us", now, 2).unwrap(), 1);
+    }
 
     fn fixture() -> (tempfile::TempDir, Connection) {
         let root = tempfile::tempdir().unwrap();

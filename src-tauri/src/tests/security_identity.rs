@@ -150,7 +150,7 @@ fn stale_refresh_401_cannot_report_new_credentials_as_logged_out() {
         let (mut socket, _) = listener.accept().unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut request = [0u8; 4096];
-        socket.read(&mut request).unwrap();
+        assert!(socket.read(&mut request).unwrap() > 0);
         desktop_credentials::save(&data, &credentials(&server_base, "new-login")).unwrap();
         socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
     });
@@ -323,7 +323,7 @@ fn refresh_server_error_keeps_credentials_and_reports_unavailable() {
     let server = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         let mut request = [0u8; 4096];
-        socket.read(&mut request).unwrap();
+        assert!(socket.read(&mut request).unwrap() > 0);
         socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
     });
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -465,7 +465,7 @@ fn refresh_blocked_by_upload_preserves_login_and_recovers_after_the_lease_ends()
             let (mut socket, _) = listener.accept().unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut request = [0u8; 4096];
-            socket.read(&mut request).unwrap();
+            assert!(socket.read(&mut request).unwrap() > 0);
             let body = r#"{"access":"synthetic-refreshed","refresh":"synthetic-rotated"}"#;
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
         }
@@ -502,7 +502,7 @@ fn invalid_refresh_response_does_not_log_out_or_discard_credentials() {
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let mut request = [0u8; 4096];
-            socket.read(&mut request).unwrap();
+            assert!(socket.read(&mut request).unwrap() > 0);
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
         });
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();

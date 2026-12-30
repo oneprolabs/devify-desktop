@@ -21,6 +21,15 @@ fn an_explicit_scope_change_blocks_the_entire_old_archive() {
     };
     let mut value = settings::AppSettings::default();
     assert!(!scope_removed(&value, &owner, &job));
+    value.runtime.sources.insert(
+        owner.account_id.clone(),
+        config_runtime::Source {
+            completed: true,
+            owner: Some(owner.clone()),
+            ..Default::default()
+        },
+    );
+    assert!(scope_removed(&value, &owner, &job));
     value
         .chat
         .allowed_usernames
@@ -70,7 +79,7 @@ fn canceled_batch_is_confirmed_by_readback_without_advancing_sync() {
         };
         let token = format!(
             "header.{}.signature",
-            URL_SAFE_NO_PAD.encode(br#"{"device_id":"device-a","exp":4102444800}"#)
+            URL_SAFE_NO_PAD.encode(br#"{"user_id":9,"device_id":"device-a","exp":4102444800}"#)
         );
         let path = "/api/v1/chat/uploads/42";
         let mut requests = vec![(format!("GET {path}"), "200 OK", initial)];

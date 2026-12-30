@@ -4,7 +4,7 @@ use crate::{
     settings::{AppSettings, UploadOwner},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::{BTreeMap, HashSet}, path::Path};
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,9 +15,41 @@ pub struct Runtime {
     pub logout_pending: bool,
     pub sources: BTreeMap<String, Source>,
     pub pending: Vec<Mutation>,
+    pub(crate) staging: BTreeMap<String, crate::config_transport::Staging>,
+    pub blocked: BTreeMap<String, String>,
+    /// Abandoned multipart IDs must be cancelled by their immutable owner.
+    pub(crate) cancelled_staging: BTreeMap<String, UploadOwner>,
+    /// Retry deadlines survive restarts for both pending and cancellation IDs.
+    pub(crate) config_retry_until: BTreeMap<String, i64>,
     pub last_error: Option<String>,
     pub last_cleanup: Option<String>,
 }
+impl Runtime {
+    /// FIFO within each immutable owner; another account remains independent.
+    pub(crate) fn next_pending(
+        &self,
+        now: i64,
+        eligible: impl Fn(&UploadOwner) -> bool,
+    ) -> Option<&Mutation> {
+        self.pending.iter().find(|mutation| {
+            eligible(&mutation.owner)
+                && !self
+                    .cancelled_staging
+                    .values()
+                    .any(|owner| same_principal(owner, &mutation.owner))
+                && self
+                    .pending
+                    .iter()
+                    .find(|first| same_principal(&first.owner, &mutation.owner))
+                    .is_some_and(|first| first.id() == mutation.id())
+                && self
+                    .config_retry_until
+                    .get(mutation.id())
+                    .is_none_or(|until| *until <= now)
+        })
+    }
+}
+
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Source {
@@ -28,7 +60,14 @@ pub struct Source {
     pub wizard_step: Option<String>,
     pub acknowledged: Option<serde_json::Value>,
     pub active: Option<serde_json::Value>,
+    pub confirmed_revision: u64,
+    /// A target known to have accepted, or attempted, protected config must
+    /// never downgrade to an unversioned writer after a service rollback.
+    pub(crate) protected_config: bool,
+    /// Backpressure from the server is distinct from local recovery backoff.
+    pub(crate) upload_retry_until: i64,
     pub last_run_at: Option<String>,
+    pub last_full_scan_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_backup_confirmed_at: Option<String>,
     pub key_recovery_pending: bool,
@@ -141,7 +180,7 @@ pub fn set_backup_enabled(value: &mut AppSettings, enabled: bool) {
 pub fn enqueue_current_sources(
     data: &Path,
     value: &mut AppSettings,
-    allow_pause_overflow: bool,
+    allow_restriction_overflow: bool,
 ) -> Result<(), String> {
     let accounts: std::collections::BTreeSet<_> = value
         .chat
@@ -159,7 +198,7 @@ pub fn enqueue_current_sources(
                 .and_then(|s| s.owner.as_ref())
                 .is_none_or(|old| same_principal(old, &owner))
             {
-                enqueue_with_pause_reserve(value, owner, allow_pause_overflow)?;
+                enqueue_with_restriction_reserve(value, owner, allow_restriction_overflow)?;
             }
         }
     }
@@ -171,15 +210,17 @@ pub fn payload(value: &AppSettings, account: &str, draft: bool) -> serde_json::V
         .chat
         .allowed_usernames
         .get(account)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
+    let mut seen = HashSet::with_capacity(names.len());
+    let names: Vec<_> = names.iter().filter(|name| seen.insert(name.as_str())).collect();
     let ranges: BTreeMap<_, _> = value
         .chat
         .initial_ranges
         .get(account)
         .into_iter()
         .flat_map(|r| r.iter())
-        .filter(|(name, _)| names.contains(name))
+        .filter(|(name, _)| seen.contains(name.as_str()))
         .collect();
     let enabled = value
         .runtime
@@ -226,13 +267,13 @@ pub fn same_principal(a: &UploadOwner, b: &UploadOwner) -> bool {
 }
 
 pub fn enqueue(value: &mut AppSettings, owner: UploadOwner) -> Result<(), String> {
-    enqueue_with_pause_reserve(value, owner, false)
+    enqueue_with_restriction_reserve(value, owner, false)
 }
 
-fn enqueue_with_pause_reserve(
+fn enqueue_with_restriction_reserve(
     value: &mut AppSettings,
     owner: UploadOwner,
-    allow_pause_overflow: bool,
+    allow_restriction_overflow: bool,
 ) -> Result<(), String> {
     let account = owner.account_id.clone();
     let source = value.runtime.sources.entry(account.clone()).or_default();
@@ -261,12 +302,46 @@ fn enqueue_with_pause_reserve(
     }
     let draft = source.draft;
     let desired = payload(value, &account, draft);
+    // An explicit replacement abandons terminal or multipart mutations. An
+    // in-flight/ambiguous inline write must retain its original body and ID.
+    // If there is no frozen send plan, the mutation has never been sent.
+    let superseded: Vec<_> = value
+        .runtime
+        .pending
+        .iter()
+        .filter(|m| same_principal(&m.owner, &owner))
+        .filter(|m| {
+            value.runtime.blocked.contains_key(m.id())
+                || (m.body["payload"] != desired
+                    && value
+                        .runtime
+                        .staging
+                        .get(m.id())
+                        .is_some_and(|plan| plan.is_multipart()))
+                || (allow_restriction_overflow
+                    && m.body["payload"] != desired
+                    && !value.runtime.staging.contains_key(m.id()))
+        })
+        .map(|m| m.id().to_owned())
+        .collect();
+    let explicit_replacement = superseded.iter().any(|id| {
+        value.runtime.blocked.contains_key(id)
+            || value.runtime.cancelled_staging.contains_key(id)
+            || value
+                .runtime
+                .staging
+                .get(id)
+                .is_some_and(|plan| plan.is_multipart())
+    });
+    for id in superseded {
+        abandon_mutation(value, &id, true);
+    }
     let last = value
         .runtime
         .pending
         .iter()
         .rev()
-        .find(|m| same_principal(&m.owner, &owner))
+        .find(|m| same_principal(&m.owner, &owner) && !value.runtime.blocked.contains_key(m.id()))
         .map(|m| &m.body["payload"])
         .or_else(|| {
             value
@@ -275,23 +350,164 @@ fn enqueue_with_pause_reserve(
                 .get(&account)
                 .and_then(|s| s.acknowledged.as_ref())
         });
-    if last == Some(&desired) {
+    // A superseded stage may have committed just before its cancellation.
+    // Even if the earlier acknowledged payload equals this new intent, send
+    // a fresh revision after the cancellation receipt has been reconciled.
+    if last == Some(&desired) && !explicit_replacement {
         return Ok(());
     }
-    // A stop intent must fit even when normal edits have filled the outbox.
-    // Do not discard or rewrite frozen requests. Repeated pauses deduplicate
-    // above; enabling and other edits retain the normal capacity limit.
-    let pause_reserve = allow_pause_overflow && value.runtime.paused && !value.sync.enabled;
-    if value.runtime.pending.len() >= 128 && !pause_reserve {
+    // The 128-entry limit applies to normal edits. Revocation must fit: at
+    // most one unfrozen restrictive replacement per source is retained, even
+    // while offline. Preserve previously sent inline mutations for safe replay.
+    if value.runtime.pending.len() >= 128 && !allow_restriction_overflow {
         return Err("待提交的设置较多，请恢复连接后重试。".into());
     }
     let mut nonce = [0u8; 16];
     getrandom::getrandom(&mut nonce).map_err(|_| "无法生成配置提交标识。")?;
     let mutation_id = hex::encode(nonce);
-    let body = serde_json::json!({"schema_version":1,"device_id":owner.device_id,"mutation_id":mutation_id,
-        "local_revision":value.settings_revision.saturating_add(1),"target":{"platform":crate::expected_source_type(&account),"source_account_id":account},"payload":desired});
+    let body = envelope(&owner.device_id, &account, &mutation_id, value.settings_revision.saturating_add(1), desired);
     value.runtime.pending.push(Mutation { owner, body });
     Ok(())
+}
+
+/// A committed receipt is not a cancellation receipt. Only abandon operations
+/// that were superseded or terminal, never transient network/rate failures.
+pub(crate) fn abandon_mutation(value: &mut AppSettings, id: &str, remove: bool) {
+    if let Some(mutation) = value.runtime.pending.iter().find(|m| m.id() == id) {
+        if value
+            .runtime
+            .staging
+            .remove(id)
+            .is_some_and(|plan| plan.is_multipart())
+        {
+            value
+                .runtime
+                .cancelled_staging
+                .insert(id.to_owned(), mutation.owner.clone());
+            value.runtime.config_retry_until.remove(id);
+        }
+    }
+    if !value.runtime.cancelled_staging.contains_key(id) {
+        value.runtime.config_retry_until.remove(id);
+    }
+    if remove {
+        value.runtime.pending.retain(|m| m.id() != id);
+        value.runtime.blocked.remove(id);
+    }
+}
+
+pub(crate) fn protected_config(value: &AppSettings, owner: &UploadOwner) -> bool {
+    value
+        .runtime
+        .sources
+        .get(&owner.account_id)
+        .filter(|source| {
+            source
+                .owner
+                .as_ref()
+                .is_some_and(|old| same_principal(old, owner))
+        })
+        .is_some_and(|source| {
+            source.protected_config
+                || [&source.acknowledged, &source.active]
+                    .into_iter()
+                    .flatten()
+                    .any(|payload| {
+                        payload["usernames"]
+                            .as_array()
+                            .is_some_and(|rows| rows.len() > 1000)
+                            || serde_json::to_vec(payload)
+                                .is_ok_and(|bytes| bytes.len() > 2 * 1024 * 1024)
+                    })
+        })
+        || value
+            .runtime
+            .pending
+            .iter()
+            .filter(|m| same_principal(&m.owner, owner))
+            .any(|m| {
+                value.runtime.staging.get(m.id()).is_some_and(|plan| {
+                    plan.is_multipart()
+                        || m.body["payload"]["usernames"]
+                            .as_array()
+                            .is_some_and(|rows| rows.len() > 1000)
+                })
+            })
+}
+
+impl Mutation {
+    pub(crate) fn id(&self) -> &str {
+        self.body["mutation_id"].as_str().unwrap_or_default()
+    }
+}
+
+pub(crate) fn envelope(device: &str, account: &str, mutation: &str, revision: u64, payload: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"schema_version":1,"device_id":device,"mutation_id":mutation,
+        "local_revision":revision,"target":{"platform":crate::expected_source_type(account),"source_account_id":account},"payload":payload})
+}
+
+fn confirmed<'a>(value: &'a AppSettings, owner: &UploadOwner) -> Option<&'a serde_json::Value> {
+    let source = value.runtime.sources.get(&owner.account_id)?;
+    if !source.completed || source.draft || !source.owner.as_ref().is_some_and(|old| same_principal(old, owner)) {
+        return None;
+    }
+    source.active.as_ref().or_else(|| source.acknowledged.as_ref()
+        .filter(|body| body["setup_state"] == "completed"))
+}
+
+fn range_confirmed(value: &AppSettings, account: &str, active: &serde_json::Value, name: &str) -> bool {
+    match (value.chat.initial_ranges.get(account).and_then(|ranges| ranges.get(name)), active["initial_ranges"].get(name)) {
+        (None, None) => true,
+        (Some(local), Some(remote)) => remote["since"].as_i64() == local.since
+            && remote["until"].as_i64() == local.until,
+        _ => false,
+    }
+}
+
+/// A local removal takes effect at once. Both consent and first-history dates must
+/// already be confirmed before a conversation enters a new batch.
+pub(crate) fn upload_names<'a>(value: &'a AppSettings, owner: &'a UploadOwner) -> impl Iterator<Item = &'a String> {
+    let active = confirmed(value, owner);
+    let approved: HashSet<&str> = active.and_then(|body| body["usernames"].as_array())
+        .into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+    value.chat.allowed_usernames.get(&owner.account_id).into_iter().flatten().filter(move |name| {
+        approved.contains(name.as_str()) && active.is_some_and(|body| range_confirmed(value, &owner.account_id, body, name))
+    })
+}
+
+/// Scan the allowed roster once, allocating only the requested batch's IDs.
+pub(crate) fn contains_all<'a>(
+    approved: impl IntoIterator<Item = &'a str>,
+    names: &[String],
+) -> bool {
+    let mut missing: HashSet<&str> = names.iter().map(String::as_str).collect();
+    if missing.is_empty() {
+        return true;
+    }
+    for name in approved {
+        missing.remove(name);
+        if missing.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn upload_scope_confirmed(
+    value: &AppSettings,
+    owner: &UploadOwner,
+    names: &[String],
+) -> bool {
+    let Some(active) = confirmed(value, owner) else {
+        return false;
+    };
+    let Some(approved) = active["usernames"].as_array() else {
+        return false;
+    };
+    names
+        .iter()
+        .all(|name| range_confirmed(value, &owner.account_id, active, name))
+        && contains_all(approved.iter().filter_map(serde_json::Value::as_str), names)
 }
 
 /// A paused backup can still re-read databases. Uploads keep using `ready`.
@@ -317,11 +533,15 @@ pub fn ready(value: &AppSettings, owner: &UploadOwner) -> bool {
         && database_check_allowed(value, owner)
         && (crate::whatsapp::is_account(&owner.account_id)
             || value.runtime.sources[&owner.account_id].wechat_key_failure.is_none())
-        && !value
+        && value
             .runtime
             .pending
             .iter()
-            .any(|m| same_principal(&m.owner, owner))
+            .filter(|m| same_principal(&m.owner, owner))
+            .all(|m| confirmed(value, owner).is_some_and(|active| {
+                ["setup_state", "enabled", "backup", "sync_interval_seconds"].iter()
+                    .all(|field| m.body["payload"][field] == active[field])
+            }))
 }
 
 #[cfg(test)]
@@ -336,6 +556,143 @@ mod tests {
             account_id: "a".into(),
         }
     }
+    #[test]
+    fn large_scope_membership_visits_the_roster_only_once() {
+        use std::cell::Cell;
+        let roster: Vec<_> = (0..30_000).map(|i| format!("chat-{i}")).collect();
+        let selected = vec![
+            roster[29_999].clone(),
+            roster[20_000].clone(),
+            roster[29_999].clone(),
+        ];
+        let visits = Cell::new(0);
+        assert!(contains_all(
+            roster.iter().map(|id| {
+                visits.set(visits.get() + 1);
+                id.as_str()
+            }),
+            &selected
+        ));
+        assert_eq!(visits.get(), 30_000);
+        assert!(!contains_all(
+            roster.iter().map(String::as_str),
+            &["missing".into()]
+        ));
+    }
+    #[test]
+    fn delayed_and_cancelling_owners_do_not_block_unrelated_config() {
+        let data = tempfile::tempdir().unwrap();
+        let current = owner();
+        let mut other = current.clone();
+        other.user_id = 99;
+        let mut v = AppSettings::default();
+        for (owner, n) in [
+            (current.clone(), 1),
+            (current.clone(), 2),
+            (other.clone(), 3),
+        ] {
+            v.runtime.pending.push(Mutation {
+                body: envelope(
+                    &owner.device_id,
+                    &owner.account_id,
+                    &format!("{n:032x}"),
+                    n,
+                    serde_json::json!({"enabled":false}),
+                ),
+                owner,
+            });
+        }
+        let id = v.runtime.pending[0].id().to_owned();
+        v.runtime.config_retry_until.insert(id.clone(), 200);
+        crate::settings::save(data.path(), &v).unwrap();
+        let mut reopened = crate::settings::load(data.path()).unwrap();
+        assert_eq!(
+            reopened.runtime.next_pending(199, |_| true).unwrap().owner,
+            other
+        );
+        assert!(reopened
+            .runtime
+            .next_pending(199, |o| same_principal(o, &current))
+            .is_none());
+        assert_eq!(
+            reopened.runtime.next_pending(200, |_| true).unwrap().id(),
+            id
+        );
+        reopened
+            .runtime
+            .cancelled_staging
+            .insert("tombstone".into(), current.clone());
+        assert_eq!(
+            reopened.runtime.next_pending(300, |_| true).unwrap().owner,
+            other
+        );
+        assert!(reopened
+            .runtime
+            .next_pending(300, |o| same_principal(o, &current))
+            .is_none());
+    }
+
+    #[test]
+    fn restrictive_edits_fit_full_outbox_and_coalesce_without_touching_other_owners() {
+        let data = tempfile::tempdir().unwrap();
+        let mut v = AppSettings::default();
+        let current = owner();
+        v.chat
+            .allowed_usernames
+            .insert("a".into(), vec!["one".into(), "two".into(), "three".into()]);
+        let active = payload(&v, "a", false);
+        v.runtime.sources.insert(
+            "a".into(),
+            Source {
+                owner: Some(current.clone()),
+                completed: true,
+                acknowledged: Some(active.clone()),
+                active: Some(active),
+                ..Default::default()
+            },
+        );
+        let mut other = current.clone();
+        other.user_id = 99;
+        for n in 0..128 {
+            v.runtime.pending.push(Mutation {
+                owner: other.clone(),
+                body: envelope(
+                    &other.device_id,
+                    &other.account_id,
+                    &format!("{n:032x}"),
+                    n,
+                    serde_json::json!({"enabled":true}),
+                ),
+            });
+        }
+        let before = serde_json::to_value(&v.runtime.pending).unwrap();
+        v.chat.allowed_usernames.get_mut("a").unwrap().pop();
+        enqueue_with_restriction_reserve(&mut v, current.clone(), true).unwrap();
+        assert_eq!(v.runtime.pending.len(), 129);
+        let first = v.runtime.pending.last().unwrap().id().to_owned();
+        v.chat.allowed_usernames.get_mut("a").unwrap().pop();
+        enqueue_with_restriction_reserve(&mut v, current.clone(), true).unwrap();
+        assert_eq!(v.runtime.pending.len(), 129);
+        assert_ne!(v.runtime.pending.last().unwrap().id(), first);
+        assert_eq!(
+            serde_json::to_value(&v.runtime.pending[..128]).unwrap(),
+            before
+        );
+        assert_eq!(
+            upload_names(&v, &current).cloned().collect::<Vec<_>>(),
+            ["one"]
+        );
+        crate::settings::save(data.path(), &v).unwrap();
+        let reopened = crate::settings::load(data.path()).unwrap();
+        assert_eq!(
+            upload_names(&reopened, &current)
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["one"]
+        );
+        assert_eq!(reopened.runtime.pending.len(), 129);
+    }
+
     #[test]
     fn draft_completion_has_new_key_and_frozen_body() {
         let mut v = AppSettings::default();
@@ -381,6 +738,10 @@ pub struct Profile {
     paused: bool,
 }
 impl Profile {
+    pub(crate) fn exceeds_legacy_limit(&self) -> bool {
+        exceeds_legacy_selection(&self.chat, &self.sources)
+            || self.sync.exceeds_legacy_progress_limit()
+    }
     fn capture(s: &AppSettings) -> Self {
         Self {
             active_account_id: s.active_account_id.clone(),
@@ -404,6 +765,26 @@ impl Profile {
         s.runtime.paused = self.paused;
     }
 }
+pub(crate) fn exceeds_legacy_selection(
+    chat: &crate::settings::ChatPolicy,
+    sources: &BTreeMap<String, Source>,
+) -> bool {
+    chat.allowed_usernames
+        .values()
+        .any(|rows| rows.len() > 1000)
+        || chat.initial_ranges.values().any(|rows| rows.len() > 1000)
+        || sources.values().any(|source| {
+            [&source.active, &source.acknowledged]
+                .into_iter()
+                .flatten()
+                .any(|payload| {
+                    payload["usernames"]
+                        .as_array()
+                        .is_some_and(|rows| rows.len() > 1000)
+                })
+        })
+}
+
 fn profile_identity(data: &Path, s: &AppSettings) -> Result<(String, Option<i64>), String> {
     use sha2::Digest;
     let base = s.devify.resolved_base_url()?;

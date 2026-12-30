@@ -8,11 +8,12 @@ import { registerDevifyDevice } from '../../shared/api/devifyDevice';
 import { sameServiceUrl, storedBaseUrl } from '../../shared/api/serviceUrl.ts';
 import { withPageSnapshotScopeChange } from '../../shared/state/pageSnapshots';
 import type { UploadOwner } from '../tasks/taskCloud';
-import { defaultSettings, mergeSettings, mergeSavedSettings, requireSettingsRevision, settingsSaveError, type AppSettings } from './settingsModel';
+import { defaultSettings, isSettingsConflict, mergeSettings, mergeSavedSettings, requireSettingsRevision, settingsSaveError, type AppSettings } from './settingsModel';
 import { AccountPicker } from '../connectors/AccountPicker';
 import { ConnectorIcon } from '../connectors/Connectors';
 import { WizardSessionPicker } from '../connectors/wizard/WizardSessionPicker';
 import { WizardImportScope } from '../connectors/wizard/WizardImportScope';
+import { useDebouncedValue } from '../../shared/ui/useListWindow';
 import { Icons } from '../../shared/ui/icons';
 import { ImportHistoryRange, presetHistoryRange, type HistoryRange, type HistoryChoice, type HistoryScope } from '../connectors/wizard/ImportHistoryRange';
 
@@ -110,12 +111,12 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [kind, setKind] = useState<'all' | 'group' | 'direct'>('all');
   const [search, setSearch] = useState('');
+  const appliedSearch = useDebouncedValue(search);
   const currentCursors = importCursors(settings, accountId, syncIdentity);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [saveError, setSaveError] = useState('');
-  const [selectionIssue, setSelectionIssue] = useState<{ attempted: number } | null>(null);
   const [importsExpanded, setImportsExpanded] = useState(true);
   const [dateDetails, setDateDetails] = useState<Record<string, Record<string, Array<[string, number]>>>>({});
   const [dateLoading, setDateLoading] = useState('');
@@ -143,26 +144,15 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
     [settings.chat.allowed_usernames, accountId],
   );
 
-  // Activity order: newest message first. Sessions without a timestamp sink to the
-  // bottom instead of interleaving with real activity.
+  const catalogIndex = useMemo(() => new Map(catalog.map(row => [row.username, row])), [catalog]);
   const matchedCatalog = useMemo(() => {
-    const keyword = search.trim().toLowerCase();
-    return catalog.filter(session => !keyword || session.display.toLowerCase().includes(keyword) || session.username.toLowerCase().includes(keyword))
-      .sort((a, b) => (b.last_time ?? 0) - (a.last_time ?? 0) || a.display.localeCompare(b.display, sortLocale()));
-  }, [catalog, search]);
+    const keyword = appliedSearch.trim().toLowerCase();
+    return catalog.filter(session => !keyword || session.display.toLowerCase().includes(keyword) || session.username.toLowerCase().includes(keyword));
+  }, [catalog, appliedSearch]);
   const groupCount = useMemo(() => matchedCatalog.filter(session => session.is_group).length, [matchedCatalog]);
-  // Official accounts / service sessions are filtered out of the catalog, so a whitelist
-  // saved before that filter existed can still hold them. Count only what the user can see,
-  // and drop the rest when saving so the stored list cannot go stale.
-  const catalogUsernames = useMemo(() => new Set(catalog.map(session => session.username)), [catalog]);
-  const allowedCount = useMemo(() => {
-    if (!catalog.length) return allowed.size;
-    let count = 0;
-    allowed.forEach(username => {
-      if (catalogUsernames.has(username)) count += 1;
-    });
-    return count;
-  }, [allowed, catalog.length, catalogUsernames]);
+  const allowedCount = allowed.size;
+  const selectedCatalog = useMemo(() => catalog.filter(item => allowed.has(item.username)), [catalog, allowed]);
+  const synced = useMemo(() => new Set(Object.keys(currentCursors ?? {})), [currentCursors]);
   const visibleCatalog = useMemo(
     () => (kind === 'all'
       ? matchedCatalog
@@ -209,7 +199,8 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
     void invoke<SessionItem[]>('wechat_session_catalog', { accountId })
       .then(async items => {
         if (!active || accountIdRef.current !== accountId) return;
-        setCatalog(items);
+        setCatalog([...new Map(items.map(item => [item.username, item])).values()].sort((a, b) =>
+          (b.last_time ?? 0) - (a.last_time ?? 0) || a.display.localeCompare(b.display, sortLocale()) || a.username.localeCompare(b.username)));
         setCatalogLoading(false);
         // Only history settings depend on verifying ownership of stored backup progress.
         const hasProgress = Boolean(settings.sync.owners?.[accountId]
@@ -217,14 +208,13 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
         const identity = hasProgress ? await identityRequest.current : null;
         if (!active || accountIdRef.current !== accountId) return;
         setSyncIdentity(identity);
-        // Offer the complete current catalog only for an unconfigured account. Nothing
-        // is persisted until Next; existing saved choices and the backend cap stay intact.
         setSettings(current => {
-          const selected = current.chat.allowed_usernames[accountId]
-            ?? (wizard && wizardSource === 'wechat' && items.length > 0 && items.length <= 1000 ? items.map(item => item.username) : []);
-          const ranges = { ...current.chat.initial_ranges[accountId] };
+          const selected = current.chat.allowed_usernames[accountId] ?? [];
+          const oldRanges = current.chat.initial_ranges[accountId] ?? {};
           const cursors = importCursors(current, accountId, identity);
-          for (const username of selected) if (!ranges[username] && !cursors?.[username]) ranges[username] = presetHistoryRange('7');
+          const defaultRange = presetHistoryRange('7');
+          const ranges = { ...oldRanges, ...Object.fromEntries(selected.filter(username =>
+            !Object.prototype.hasOwnProperty.call(oldRanges, username) && !cursors?.[username]).map(username => [username, defaultRange])) };
           return { ...current, chat: { ...current.chat,
             allowed_usernames: { ...current.chat.allowed_usernames, [accountId]: selected },
             initial_ranges: { ...current.chat.initial_ranges, [accountId]: ranges },
@@ -245,50 +235,29 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
   }, [accountId]);
 
   const visibleUsernames = useMemo(() => visibleCatalog.map(session => session.username), [visibleCatalog]);
-  // Bulk actions only touch what the current search/type filter shows, so "全选"
-  // after filtering never silently changes sessions the user cannot see.
   const setVisibleSelection = (mode: 'select' | 'clear' | 'invert', usernames = visibleUsernames) => {
     setNotice('');
-    const next = new Set(settings.chat.allowed_usernames[accountId] ?? []);
-    if (mode === 'select') {
-      usernames.forEach(username => next.add(username));
-    } else if (mode === 'clear') {
-      usernames.forEach(username => next.delete(username));
-    } else {
-      usernames.forEach(username => (next.has(username) ? next.delete(username) : next.add(username)));
-    }
-    if (next.size > 1000) {
-      setSelectionIssue({ attempted: next.size });
-      setSaveError('');
-      return;
-    }
-    setSelectionIssue(null);
     setSaveError('');
     setSettings(current => {
-      const ranges = { ...current.chat.initial_ranges[accountId] };
-      for (const username of next) if (!ranges[username] && !currentCursors?.[username]) ranges[username] = presetHistoryRange('7');
-      return { ...current, chat: { ...current.chat, allowed_usernames: { ...current.chat.allowed_usernames, [accountId]: [...next] }, initial_ranges: { ...current.chat.initial_ranges, [accountId]: ranges } } };
+      const next = new Set(current.chat.allowed_usernames[accountId] ?? []);
+      const oldRanges = current.chat.initial_ranges[accountId] ?? {};
+      const defaultRange = presetHistoryRange('7');
+      const defaults: Array<[string, HistoryRange]> = [];
+      for (const username of usernames) {
+        if (mode === 'clear' || (mode === 'invert' && next.has(username))) next.delete(username);
+        else {
+          next.add(username);
+          if (!Object.prototype.hasOwnProperty.call(oldRanges, username) && !currentCursors?.[username]) defaults.push([username, defaultRange]);
+        }
+      }
+      return { ...current, chat: { ...current.chat, allowed_usernames: { ...current.chat.allowed_usernames, [accountId]: [...next] },
+        initial_ranges: defaults.length ? { ...current.chat.initial_ranges, [accountId]: { ...oldRanges, ...Object.fromEntries(defaults) } } : current.chat.initial_ranges } };
     });
   };
 
   const toggleUsername = (username: string) => {
-    setNotice('');
-    if (!allowed.has(username) && allowedCount >= 1000) {
-      setSelectionIssue({ attempted: allowedCount + 1 });
-      setSaveError('');
-      return;
-    }
-    setSelectionIssue(null);
-    setSaveError('');
     if (!allowed.has(username)) setFocusedSession(username);
-    setSettings(current => {
-      const next = new Set(current.chat.allowed_usernames[accountId] ?? []);
-      if (next.has(username)) next.delete(username);
-      else next.add(username);
-      const ranges = { ...current.chat.initial_ranges[accountId] };
-      if (next.has(username) && !ranges[username] && !currentCursors?.[username]) ranges[username] = presetHistoryRange('7');
-      return { ...current, chat: { ...current.chat, allowed_usernames: { ...current.chat.allowed_usernames, [accountId]: [...next] }, initial_ranges: { ...current.chat.initial_ranges, [accountId]: ranges } } };
-    });
+    setVisibleSelection('invert', [username]);
   };
 
   const setScopeSelection = (group: boolean, select: boolean) => {
@@ -300,10 +269,10 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
     if (!loaded || !accountId || catalogLoading || historyLoading || confirmedRevision.current === null || saveLock.current) return;
     saveLock.current = true;
     setSaving(true);
-    setSelectionIssue(null);
     setSaveError('');
     setError('');
     setNotice('');
+    let submitted: AppSettings | undefined;
     try {
       // Saving submits every account draft, so validate all selected drafts too.
       const missingRange = Object.entries(historyChoices).some(([id, choices]) =>
@@ -317,37 +286,54 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
         return range?.since != null && range.until != null && range.since >= range.until;
       }));
       if (invalidRange) throw new Error('历史记录结束日期不能早于开始日期。');
-      const keep = catalog.length
-        ? (settings.chat.allowed_usernames[accountId] ?? []).filter(username => catalogUsernames.has(username))
-        : settings.chat.allowed_usernames[accountId];
-      const invalidId = (keep ?? []).find(username => !username || new TextEncoder().encode(username).length > 512);
-      if (invalidId !== undefined) throw new Error(tf("会话 ID 无效或超过 512 字节：{0}", invalidId.slice(0, 60) || '空 ID'));
-      const submitted: AppSettings = {
+      // A missing local session is not evidence of consent to delete its saved range.
+      const keep = settings.chat.allowed_usernames[accountId] ?? [];
+      const encoder = new TextEncoder();
+      if (keep.some(username => !username || encoder.encode(username).length > 512)) throw new Error(t("存在空的会话 ID 或超过 512 字节的会话 ID，请检查会话数据。"));
+      submitted = {
         ...settings,
         user_settings_revision: confirmedRevision.current,
         active_account_id: accountId,
         chat: {
           ...settings.chat,
-          allowed_usernames: { ...settings.chat.allowed_usernames, [accountId]: keep ?? [] },
+          allowed_usernames: { ...settings.chat.allowed_usernames, [accountId]: keep },
         },
       };
       const saved = mergeSettings(requireSettingsRevision(await invoke<AppSettings>('app_settings_save', { value: submitted })));
       confirmedRevision.current = saved.user_settings_revision;
       setSettings(current => mergeSavedSettings(saved, settings, current));
-      setNotice(tf("已保存 {0} 个会话，重新打开聊天记录页面后生效。", (keep ?? []).length));
-      onSaved?.((keep ?? []).length);
+      setNotice(tf("已保存 {0} 个会话，重新打开聊天记录页面后生效。", keep.length));
+      onSaved?.(keep.length);
     } catch (e) {
-      setSaveError(settingsSaveError(e));
+      const pendingPrefix = '设置已在本地保存，等待同步：';
+      const message = e instanceof Error ? e.message : String(e);
+      if (submitted && message.startsWith(pendingPrefix)) {
+        const expected = submitted;
+        const local = await invoke<AppSettings>('app_settings_get').then(requireSettingsRevision).catch(() => null);
+        if (local && local.user_settings_revision >= expected.user_settings_revision && local.user_settings_revision <= expected.user_settings_revision + 1
+          && sameServiceUrl(local.devify.base_url, expected.devify.base_url) && local.devify.active_space_id === expected.devify.active_space_id
+          && local.devify.device_id === expected.devify.device_id && local.active_account_id === expected.active_account_id
+          && Object.entries(expected.chat.allowed_usernames).every(([id, names]) => JSON.stringify(names) === JSON.stringify(local.chat.allowed_usernames[id]))
+          && Object.entries(expected.chat.initial_ranges).every(([id, ranges]) => Object.entries(ranges).every(([name, range]) => {
+            const saved = local.chat.initial_ranges[id]?.[name];
+            return saved?.since === range.since && saved?.until === range.until;
+          }))) {
+          confirmedRevision.current = local.user_settings_revision;
+        }
+        setSaveError(tf("设置已在本地保存，等待同步：{0}", errorText(message.slice(pendingPrefix.length))));
+      } else {
+        setSaveError(isSettingsConflict(e) ? settingsSaveError(e) : errorText(e));
+      }
     } finally {
       saveLock.current = false;
       setSaving(false);
     }
   };
 
-  const focused = catalog.find(session => session.username === focusedSession) ?? catalog.find(session => allowed.has(session.username));
+  const focused = catalogIndex.get(focusedSession) ?? selectedCatalog[0];
   const applyHistoryRange = (usernames: string[], range: HistoryRange, choice: HistoryChoice) => {
     if (saveLock.current || accountIdRef.current !== accountId) return;
-    const targets = usernames.filter(username => allowed.has(username) && catalogUsernames.has(username) && !currentCursors?.[username]);
+    const targets = usernames.filter(username => allowed.has(username) && catalogIndex.has(username) && !currentCursors?.[username]);
     if (!targets.length) return;
     setNotice('');
     setSaveError('');
@@ -367,7 +353,6 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
     setFocusedSession('');
     setHistoryScope('selected');
     setDateLoading('');
-    setSelectionIssue(null);
     setSaveError('');
     setNotice('');
     setSearch('');
@@ -377,8 +362,8 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
   };
 
   const wizardWechat = wizard && wizardSource === 'wechat';
-  const historyEditor = <ImportHistoryRange selected={catalog.filter(item => allowed.has(item.username))} focused={focused}
-    synced={new Set(Object.keys(currentCursors ?? {}).filter(username => !!currentCursors?.[username]))}
+  const historyEditor = <ImportHistoryRange selected={selectedCatalog} focused={focused}
+    synced={synced}
     scope={historyScope} ranges={settings.chat.initial_ranges[accountId] ?? {}} choices={historyChoices[accountId] ?? {}} disabled={saving}
     onScope={setHistoryScope} onFocus={id => { setFocusedSession(id); setHistoryScope('single'); }} onChange={applyHistoryRange}
     dateDetails={dateDetails[accountId] ?? {}} dateLoading={dateLoading} onLoadDates={id => void loadDates(id)} />;
@@ -389,17 +374,17 @@ export function WhitelistSettings({ onSaved, wizard = false, wizardSource = 'wec
   const editor = <>
     {(!wizardWechat || accounts.length > 1 || !accountId) && <section className="imports-account-card">{accountId ? <WechatIdentity account={{ id: accountId }} profile={profiles[accountId]} source={source} /> : <><span className="wechat-account-avatar"><ConnectorIcon name={sourceName} /></span><span className="wechat-account-details"><strong>{t("聊天账号")}</strong><small>{t("未检测到可用的聊天账号")}</small></span></>}{sourceAccounts.length > 1 && <AccountPicker accounts={sourceAccounts} value={accountId} disabled={saving} nameFor={account => profiles[account.id]?.nickname || accountLabel(account)} onChange={changeAccount} />}</section>}
     {source === 'whatsapp' && <p className="imports-hint">{t("选择的账号和范围同步成功后，将按备份周期自动执行。")}</p>}
-    <WizardImportScope catalog={catalog} selected={allowed} loading={catalogLoading} disabled={saving || historyLoading} accountId={accountId} onScope={setScopeSelection} selectionIssue={selectionIssue} onClearIssue={() => setSelectionIssue(null)} sourceName={sourceName}>
+    <WizardImportScope catalog={catalog} selected={allowed} loading={catalogLoading} disabled={saving || historyLoading} accountId={accountId} onScope={setScopeSelection} onAll={select => setVisibleSelection(select ? 'select' : 'clear', select ? catalog.map(item => item.username) : [...allowed])} sourceName={sourceName}>
       <WizardSessionPicker items={visibleCatalog} total={matchedCatalog.length} groupCount={groupCount}
-        selected={allowed} selectedCount={allowedCount} kind={kind} onKind={setKind} search={search} onSearch={setSearch}
+        selected={allowed} selectedCount={allowedCount} kind={kind} onKind={setKind} search={search} filtering={search !== appliedSearch} onSearch={setSearch}
         loading={catalogLoading} disabled={saving || historyLoading} accountId={accountId} onToggle={toggleUsername} onBulk={setVisibleSelection}
         focused={focused?.username ?? ''} onFocus={id => { setFocusedSession(id); setHistoryScope('single'); }} activity={activityText} sourceName={sourceName} />
     </WizardImportScope>
     {!catalogLoading && accountId && (historyLoading
       ? <p className="help" role="status">{t("正在核对备份进度…")}</p>
       : historyEditor)}
-    {error && <div className="error">{errorText(error)}</div>}{saveError && <div className="error" role="alert">{errorText(saveError)}</div>}{allowedCount > 1000 && <div className="error" role="alert">{tf("超出上限 {0} 个会话，请取消选择后保存。", allowedCount - 1000)}</div>}
-    <div className="page-actions">{notice && <span className="imports-save-status" role="status">{Icons.check}<span>{notice}</span></span>}{wizard && onBack && <button type="button" className="wxv-btn" disabled={saving} onClick={onBack}>{t("上一步")}</button>}<button className="primary" aria-busy={saving} disabled={saving || !accountId || catalogLoading || historyLoading || allowedCount > 1000 || (wizard && allowedCount === 0)} onClick={() => void save()}>{saving ? t("正在保存…") : wizardWechat ? t("下一步") : wizard ? t("保存并继续") : t("保存所选会话")}</button></div>
+    {error && <div className="error">{errorText(error)}</div>}{saveError && <div className="error" role="alert">{errorText(saveError)}</div>}
+    <div className="page-actions">{notice && <span className="imports-save-status" role="status">{Icons.check}<span>{notice}</span></span>}{wizard && onBack && <button type="button" className="wxv-btn" disabled={saving} onClick={onBack}>{t("上一步")}</button>}<button className="primary" aria-busy={saving} disabled={saving || !accountId || catalogLoading || historyLoading || (wizard && allowedCount === 0)} onClick={() => void save()}>{saving ? t("正在保存…") : wizardWechat ? t("下一步") : wizard ? t("保存并继续") : t("保存所选会话")}</button></div>
   </>;
   return <div className={`settings-page imports-page imports-v7${wizard ? ' wizard-imports' : ' imports-management'}`}>
     <header className="page-head"><h2>{wizard ? t("选择要备份的会话") : t("导入管理")}</h2><p className="help">{wizard ? t("只导入你确认的会话。会话较多时，可以通过「自定义」筛选和批量选择。") : t("每个平台单独选择要备份的私聊和群聊。连接向导里也可以设置，修改后保存即可生效。")}</p></header>
