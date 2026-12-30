@@ -265,6 +265,18 @@ pub(super) fn setup(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+// A share extension may open a URL without sending the normal Dock reopen event.
+// Only the exact inbox wake URL for this build may bring its main window forward.
+fn is_wechat_share_open(urls: &[url::Url], development: bool) -> bool {
+    let (link, trailing_slash) = if development {
+        ("devify-dev://wechat-share", "devify-dev://wechat-share/")
+    } else {
+        ("devify://wechat-share", "devify://wechat-share/")
+    };
+    urls.iter()
+        .any(|url| url.as_str() == link || url.as_str() == trailing_slash)
+}
+
 pub(super) fn on_event(app: &AppHandle, event: RunEvent) {
     match event {
         RunEvent::WindowEvent {
@@ -282,6 +294,12 @@ pub(super) fn on_event(app: &AppHandle, event: RunEvent) {
         } if label == "main" => {
             // Do not infer that a window was hidden merely because it lost focus.
             sync_presentation(app);
+        }
+        RunEvent::Opened { urls, .. } if is_wechat_share_open(&urls, build_flavor::DEVELOPMENT) => {
+            // Preserve the existing fullscreen Space; a cold launch already shows its main window.
+            if app.try_state::<Desktop>().is_some() {
+                show_main(app);
+            }
         }
         RunEvent::Reopen { .. } => show_main(app),
         RunEvent::ExitRequested { .. } | RunEvent::Exit => crate::stop_app_runtime(app),
@@ -881,6 +899,36 @@ fn change_pause(app: &AppHandle, paused: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_current_variants_exact_wechat_share_link_restores_the_window() {
+        let url = |value: &str| url::Url::parse(value).unwrap();
+        for development in [false, true] {
+            let expected = if development { "devify-dev" } else { "devify" };
+            let other = if development { "devify" } else { "devify-dev" };
+            for suffix in ["", "/"] {
+                assert!(is_wechat_share_open(
+                    &[url(&format!("{expected}://wechat-share{suffix}"))],
+                    development
+                ));
+            }
+            for value in [
+                format!("{other}://wechat-share"),
+                format!("{expected}://auth/callback?code=fixture"),
+                format!("{expected}://wechat-share?extra=1"),
+                format!("{expected}://wechat-share#extra"),
+                format!("{expected}://wechat-share/other"),
+                format!("{expected}://user@wechat-share"),
+                "https://wechat-share".into(),
+            ] {
+                assert!(
+                    !is_wechat_share_open(&[url(&value)], development),
+                    "{value}"
+                );
+            }
+            assert!(!is_wechat_share_open(&[], development));
+        }
+    }
 
     #[test]
     fn close_timeout_rechecks_native_state_and_retries_only_once() {

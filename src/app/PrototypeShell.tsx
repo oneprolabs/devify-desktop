@@ -28,6 +28,7 @@ import { AskPage } from '../features/analysis/Ask';
 import { Tasks } from '../features/tasks/Tasks';
 import { ChatEntry } from '../features/chat/ChatLanding';
 import { ChatWorkbench } from '../features/chat/ChatWorkbench';
+import { WeChatShareImport } from '../features/chat/share-import/WeChatShareImport';
 import { LoginGate } from '../features/auth/LoginGate';
 import { Feedback, FeedbackSettings } from '../features/feedback/Feedback';
 import { requestFeedback } from '../shared/api/desktopInvoke';
@@ -568,6 +569,7 @@ function Shell() {
       {section === 'ask' && <AskPage presented={presented} onOpenEvent={openEvent} />}
       </>}
     </section>
+    <WeChatShareImport signedIn={authState === 'authed'} authVersion={authVersion} accountName={currentUser} />
     {feedbackRequest && <Feedback category={feedbackRequest.category} page={feedbackRequest.page} relatedBatchIds={feedbackRequest.relatedBatchIds} onClose={() => setFeedbackRequest(null)} />}
   </main>;
 }

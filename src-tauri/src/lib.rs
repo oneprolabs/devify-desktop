@@ -783,7 +783,11 @@ fn upload_list_pagination(page: Option<u32>, page_size: Option<u32>) -> Result<(
 }
 
 fn upload_list_base_url(settings: &settings::AppSettings, space_id: &str) -> Result<String, String> {
-    validate_devify_space(settings, &space_id)?;
+    validate_devify_space(settings, space_id)?;
+    checked_upload_base_url(settings)
+}
+
+fn checked_upload_base_url(settings: &settings::AppSettings) -> Result<String, String> {
     let base_url = settings.devify.resolved_base_url()?;
     let parsed = Url::parse(&base_url).map_err(|_| "服务端地址无效。")?;
     if !matches!(parsed.scheme(), "http" | "https")
@@ -7622,6 +7626,11 @@ pub fn run() {
             devify_upload_retry_preview,
             devify_upload_retry,
             devify_upload_status,
+            commands::wechat_share::wechat_share_review,
+            commands::wechat_share::wechat_share_image,
+            commands::wechat_share::wechat_share_discard,
+            commands::wechat_share::wechat_share_targets,
+            commands::wechat_share::wechat_share_submit,
             devify_daily_schedule_sync,
             devify_upload_list,
             runtime_commands::connector_setup_state,

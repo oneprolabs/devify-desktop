@@ -39,7 +39,13 @@ const catalog = (account: string) => {
 };
 const capture = {pending:false,needs_cleanup:false,stage:'idle',transaction_id:null,wechat_official:true,wechat_ad_hoc:false,platform_supported:!intel,lldb_available:true,user_can_write:true,sip_disabled:true,os_version:intel?'12.7.6':'15.7',arch:intel?'x86_64':'aarch64',recovery_error_code:null,resume_available:false};
 const feedbackDraft = () => ({client_id:'00000000-0000-4000-8000-000000000001',environment:{app_version:'0.1.17',platform:'macos',arch:'aarch64',os_version:'macOS 15.7',wechat_version:'4.1.2'},related_batch_ids:[],receiver:'https://example.invalid',owner_id:1,category:'other',description:'',page:'settings',screenshots:[] as {data:string}[],diagnostics:null as any,attempted:false});
+const shareFixture = {
+ id:'0123456789abcdef0123456789abcdef',fingerprint:'fixture-digest',problem:null,
+ text:'脱敏测试：请周五前确认交付时间。\n这一行属于同一份原文。',images:1,skipped:0,
+};
 const state = {
+ share:query.has('wechat-share') ? {...shareFixture, images:query.has('share-two-images') ? 2 : query.has('share-image') ? 1 : 0} : null as typeof shareFixture | null,
+ shareFails:query.has('share-retry'),
  summaryConfig:{schema_version:1,version:'fixture-v7',default_scenario:'three_part',max_instructions_chars:4000,scenarios:[['summary','总结','只概括主要内容、结论与当前结果。'],['action_items','待办','只列行动、负责人、期限及待确认项。'],['timeline','时间线','只按时间顺序整理事情经过。'],['three_part','综合分析','总结、时间线和待办三项都有。'],['custom','自定义','描述希望从聊天记录中得到什么，自定关注点和输出结构。']].map(([id,name,description])=>({id,name,description,requires_instructions:id==='custom',sha256:'fixture-'+id,budgets:{cloud:{unit:'utf8_bytes',max_request_bytes:12000,prompt_bytes:2000,reserved_overhead_bytes:64,max_content_bytes:9936},local_cli:{unit:'utf8_bytes',max_request_bytes:12000,prompt_bytes:1800,reserved_overhead_bytes:2048,max_content_bytes:8152}}}))},summaryConfigError:'',
  runtime:{context:'e2e',revision:1,paused:query.has('backup-disabled'),running:false,pending_config:0,jobs:[] as any[],sources:accounts.map<RuntimeSource>(a=>({account_id:a.id,platform:a.source,setup_complete:true,backup_enabled:true,backup_needs_keys:false,wizard_step:null}))},
  settings:{...defaultSettings(),sync:{...defaultSettings().sync,enabled:!query.has('backup-disabled')},user_settings_revision:1,active_account_id:wx,devify:{...defaultSettings().devify,...(query.has('auth-refresh')?{base_url:'https://fixture.invalid',active_space_id:'e2e-space'}:query.has('anonymous')?{base_url:query.has('no-server')?'':'https://example.invalid'}:{})},language:{...defaultSettings().language,ui:query.has('unset-language')?undefined:query.has('english')?'English':'中文'}},
@@ -93,6 +99,14 @@ function emitFixtureEvent<T>(event: string, payload: T) {
   for (const id of eventHandlers.get(event) ?? []) callbacks.get(id)?.({ event, id, payload: structuredClone(payload) });
 }
 Object.assign(window, {
+  __SHARE_EMIT__: () => {
+    state.share = shareFixture;
+    emitFixtureEvent('deep-link://new-url', [`${DEVELOPMENT_APP ? 'devify-dev' : 'devify'}://wechat-share`]);
+  },
+  __SHARE_SIGN_IN__: () => {
+    state.authStatus.authenticated = true;
+    window.dispatchEvent(new CustomEvent('aimychats:auth-changed', { detail: { authenticated: true } }));
+  },
   __TASK_EMIT__: () => emitFixtureEvent('task-runtime', state.runtime),
   __AUTH_CALLBACK_EMIT__: () => emitFixtureEvent('devify-auth-loopback', 'http://127.0.0.1:47832/auth/callback?state=e2e&code=test'),
   __AUTH_RECHECK_EMIT__: () => emitFixtureEvent('devify-auth-expired', null),
@@ -121,6 +135,17 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
     backup:{mode:state.settings.backup.mode},
     has_active_uploads:false,
    });
+   case 'wechat_share_review':return clone(state.share);
+   case 'wechat_share_targets':return {service:'http://test.invalid',generation:'13'};
+   case 'wechat_share_image':
+    if (args.index === 1) return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAeCAIAAADRv8uKAAAAK0lEQVR4nO3NMQ0AAAgDsIlDHFpQiQw4mvRvpvpExGKxWCwWi8VisVj8N17n3tl7alXR8gAAAABJRU5ErkJggg==';
+    return query.has('share-broken-image') ? 'data:image/png;base64,AAAA' : 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAPAAAACgCAIAAAC9uXYyAAACwklEQVR4nO3dQQ3AMAwEQaMJzUIot0DorywKI9J2JBMYa/83736O3L2uI8fb9s7fwLxtr6B5U15B86a8guZNeQXNm/IKmjflFTRvyito3pRX0Lwpr6B5U15B86a8guZNeQXNm/IKmjflFTRvyito3pRX0Lwpr6B5U15B86a8guZNeQXNm/IKmjflFTRvyito3pRX0Lwpr6B5U15B86a8guZNeQXNm/IKmjflFTRvyito3pRX0Lwpr6B5U15B86a8guZNeQXNm/IKmjflFTRvyjsezVvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkNb/KmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNew5u8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6UV9C8Ka+geVNeQfOmvILmTXkFzZvyCpo35RU0b8oraN6U9wOXF0vDz8nn0AAAAABJRU5ErkJggg==';
+   case 'wechat_share_discard':state.share=null;return null;
+   case 'wechat_share_submit':
+    if (query.has('share-slow-submit')) await new Promise(resolve => setTimeout(resolve, 600));
+    if (query.has('share-legacy')) throw Error('当前服务端不支持图片分享，请联系管理员升级。内容仍保存在本机。');
+    if (state.shareFails) { state.shareFails=false;throw Error('测试网络故障'); }
+    state.share=null;return {detail_url:'http://test.invalid/chats/fixture',status:query.has('share-failed')?'failed':query.has('share-complete')?'success':'processing'};
    case 'app_settings_get':{
     if(query.has('startup-language')&&!state.resumeStartupSettings){
      await new Promise<void>(resolve=>{state.resumeStartupSettings=resolve;});

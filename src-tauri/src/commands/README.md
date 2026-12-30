@@ -13,6 +13,8 @@ This directory groups Tauri command adapters by product responsibility:
 - `chat/`: local conversations/messages and search, collection date ranges, media,
   voice and explicit cloud reads. Its README describes the five capability owners.
   Existing `wechat_` IPC names also serve the original WhatsApp branches.
+- `wechat_share.rs`: macOS share inbox, review and explicitly confirmed uploads.
+  Its package parser does not depend on a configured WeChat account or local reader.
 
 `mod.rs` only declares owners. `lib.rs` registers commands through their full owner
 paths in `tauri::generate_handler!`; it does not keep forwarding functions or broad

@@ -97,8 +97,15 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
 for binary in "$APP"/Contents/MacOS/*; do
   codesign --force "${SIGN_ARGS[@]}" --timestamp=none "$binary"
 done
+SHARE_SIGNING="$(mktemp -d "${TMPDIR:-/tmp}/aimychats-share-signing.XXXXXX")"
+trap 'rm -rf "$SHARE_SIGNING"' EXIT
+bash scripts/build-wechat-share-extension.sh "$APP" "$SHARE_SIGNING/share.entitlements"
+codesign --force "${SIGN_ARGS[@]}" --timestamp=none --entitlements "$SHARE_SIGNING/share.entitlements" \
+  "$APP/Contents/PlugIns/WeChatShare.appex"
 codesign --force "${SIGN_ARGS[@]}" --timestamp=none "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
+rm -rf "$SHARE_SIGNING"
+trap - EXIT
 
 # The bundler wrote the DMG from the ad-hoc app; rebuild it from the signed one.
 # Stage the app next to an /Applications symlink so the DMG supports drag-to-install.
