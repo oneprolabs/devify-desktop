@@ -381,7 +381,7 @@ let entryChecks = 0, unlocks = 0;
 let entryAccounts = deferred();
 invoke = (command) => {
   if (command === 'chat_accounts') { entryChecks += 1; return entryAccounts.promise; }
-  if (command === 'app_settings_get') return Promise.resolve(defaultSettings());
+  if (command === 'chat_display_settings') return Promise.resolve(defaultSettings());
   if (command === 'wechat_key_status') return Promise.resolve({ keys: [] });
   if (command === 'chat_sessions') return Promise.reject('未找到解密后的数据库');
   throw Error(command);
@@ -407,7 +407,7 @@ let unfinishedReads = 0, unfinishedReady = 0;
 backupRuntime = { paused: false, sources: [{ account_id: 'draft@s.whatsapp.net', platform: 'whatsapp', setup_complete: false }] };
 invoke = (command) => {
   if (command === 'chat_accounts') return Promise.resolve([{ id: 'draft@s.whatsapp.net', source: 'whatsapp' }]);
-  if (command === 'app_settings_get') return Promise.resolve(defaultSettings());
+  if (command === 'chat_display_settings') return Promise.resolve(defaultSettings());
   if (command === 'wechat_key_status') return Promise.resolve({ keys: [] });
   if (command === 'chat_sessions') { unfinishedReads += 1; return Promise.resolve([{ username: 'chat' }]); }
   throw Error(command);

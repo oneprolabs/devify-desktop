@@ -4,16 +4,16 @@ import { t, tf, dateLocale } from '../../shared/i18n/locale';
 import { errorText, loginRefreshErrorCode, nativeErrorCode } from '../../shared/i18n/errorText';
 import { requestFeedback } from '../../shared/api/desktopInvoke';
 import { LoadingSkeleton } from '../../shared/ui/LoadingSkeleton';
-import { eventViewState } from './chatPresentation';
+import { formatChatDate, eventViewState } from './chatPresentation';
 
 export type EventItem = ViewerEventRelevance & { id: number; title: string; content?: string; status?: string | null; last_activity_at?: string | null; updated_at?: string | null };
 
-const dateLabel = (value?: string | number | null) => value ? new Date(typeof value === 'number' ? value * 1000 : value).toLocaleString(dateLocale(), { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : t("时间未知");
+const dateLabel = (value?: string | number | null) => value ? formatChatDate(new Date(typeof value === 'number' ? value * 1000 : value), dateLocale(), 'timestamp') : t("时间未知");
 const dayLabel = (value?: string | null) => {
   if (!value) return t("时间未知");
   const date = new Date(value);
   const now = new Date();
-  const day = date.toLocaleDateString(dateLocale(), { month: '2-digit', day: '2-digit' });
+  const day = formatChatDate(date, dateLocale(), 'day');
   if (date.toDateString() === now.toDateString()) return tf("{0} · 今天", day);
   const yesterday = new Date(now.getTime() - 86400000);
   if (date.toDateString() === yesterday.toDateString()) return tf("{0} · 昨天", day);

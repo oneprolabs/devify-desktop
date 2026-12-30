@@ -1191,6 +1191,7 @@ export const en: Record<string, string> = {
   "微信聊天数据库缺少有效密钥。请到「连接器」导入当前账号的密钥。": "WeChat’s chat database needs a valid key. Import the key for this account in Connectors.",
   "未找到微信聊天数据库。请确认微信已登录，再刷新重试。": "No WeChat chat database was found. Make sure you’re signed in to WeChat, then refresh again.",
   "部分微信会话或消息未能刷新：{0}": "Some WeChat chats or messages couldn’t be refreshed: {0}",
+  "无法读取会话。": "Couldn’t read the conversation.",
   "微信聊天数据库读取失败，请刷新重试。": "The WeChat chat database couldn’t be read. Refresh to try again.",
   "打开微信连接器": "Open the WeChat connector",
   "返回聊天": "Back to chats",

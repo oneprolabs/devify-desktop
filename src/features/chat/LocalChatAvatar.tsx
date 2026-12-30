@@ -7,12 +7,14 @@ function readAvatar(run: () => Promise<void>) {
   if (activeReads < 2) start(); else waiting.push(start);
 }
 /** Real image data is requested only for visible rows and one screen around them. */
-export function LocalChatAvatar({ accountId, username, label, avatarRevision }: { accountId: string; username: string; label: string; avatarRevision: number }) {
+export function LocalChatAvatar({ accountId, username, label, avatarRevision, presented = true }: { presented?: boolean; accountId: string; username: string; label: string; avatarRevision: number }) {
   const root = useRef<HTMLSpanElement>(null);
   const [src, setSrc] = useState('');
+  const loadedKey = useRef('');
+  const key = JSON.stringify([accountId, username, avatarRevision]);
   useLayoutEffect(() => {
     const node = root.current;
-    if (!node) return;
+    if (!node || !presented || loadedKey.current === key) return;
     let mounted = true; let near = false; let queued = false; let loaded = false;
     const viewport = node.closest('.chat-workbench-sessions');
     const observer = new IntersectionObserver(entries => {
@@ -24,13 +26,17 @@ export function LocalChatAvatar({ accountId, username, label, avatarRevision }: 
           if (!mounted || !near) return;
           const items = await invoke<Array<{ username: string; data_url: string }>>('wechat_avatars', { accountId, usernames: [username] });
           loaded = true;
-          if (mounted && items[0]?.data_url) setSrc(items[0].data_url);
+          if (mounted) {
+            observer.disconnect();
+            loadedKey.current = key;
+            setSrc(items[0]?.data_url ?? '');
+          }
         } catch { /* Initials remain readable when an image is unavailable. */ }
         finally { queued = false; }
       });
     }, { root: viewport, rootMargin: `${(viewport as HTMLElement | null)?.clientHeight ?? 0}px 0px` });
     observer.observe(node);
     return () => { mounted = false; observer.disconnect(); };
-  }, [accountId, username, avatarRevision]);
+  }, [accountId, username, presented, key]);
   return <span ref={root}>{src ? <img src={src} alt="" /> : label.slice(0, 1)}</span>;
 }

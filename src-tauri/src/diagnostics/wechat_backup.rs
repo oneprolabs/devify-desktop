@@ -9,10 +9,52 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+#[derive(Serialize)]
+pub(crate) struct PhaseCost {
+    elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_cpu_ms: Option<u64>,
+}
+
+pub(crate) struct PhaseTimer {
+    started: std::time::Instant,
+    cpu_ms: Option<u64>,
+}
+
+impl PhaseTimer {
+    pub(crate) fn start() -> Self {
+        Self { started: std::time::Instant::now(), cpu_ms: process_cpu_ms() }
+    }
+
+    pub(crate) fn finish(self) -> PhaseCost {
+        PhaseCost {
+            elapsed_ms: self.started.elapsed().as_millis() as u64,
+            process_cpu_ms: process_cpu_ms().zip(self.cpu_ms).map(|(end, start)| end.saturating_sub(start)),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_cpu_ms() -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // getrusage initializes the output on success. Include the backup worker threads.
+    let usage = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return None;
+        }
+        usage.assume_init()
+    };
+    let millis = |time: libc::timeval| time.tv_sec as u64 * 1000 + time.tv_usec as u64 / 1000;
+    Some(millis(usage.ru_utime) + millis(usage.ru_stime))
+}
+
+#[cfg(not(unix))]
+fn process_cpu_ms() -> Option<u64> { None }
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -262,6 +304,10 @@ pub(crate) struct Read {
     session_readable: bool,
     message_shards: usize,
     readable_message_shards: usize,
+    cached_message_shards: usize,
+    refreshed_message_shards: usize,
+    cached_files: usize,
+    refreshed_files: usize,
     blocker: Option<Blocker>,
 }
 
@@ -276,15 +322,25 @@ impl Read {
             session_readable: false,
             message_shards: 0,
             readable_message_shards: 0,
+            cached_message_shards: 0,
+            refreshed_message_shards: 0,
+            cached_files: 0,
+            refreshed_files: 0,
             blocker,
         };
         for outcome in outcomes.iter().filter(|o| o.account == account) {
+            let cached = usize::from(outcome.status == "cached");
+            let refreshed = usize::from(outcome.status == "ok");
+            read.cached_files += cached;
+            read.refreshed_files += refreshed;
             if outcome.rel == "session/session.db" {
                 read.session_found = true;
                 read.session_readable |= outcome.readable();
             } else if discover::is_message_shard(&outcome.rel) {
                 read.message_shards += 1;
                 read.readable_message_shards += usize::from(outcome.readable());
+                read.cached_message_shards += cached;
+                read.refreshed_message_shards += refreshed;
             }
         }
         read
@@ -294,6 +350,8 @@ impl Read {
 #[derive(Default, Serialize)]
 pub(crate) struct Check {
     check_id: u64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) phase_costs: BTreeMap<&'static str, PhaseCost>,
     #[serde(skip_serializing_if = "Option::is_none")]
     flow_id: Option<String>,
     trigger: Option<Trigger>,

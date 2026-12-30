@@ -100,6 +100,7 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
   const clone=<T,>(x:T):T=>structuredClone(x);
   switch(command){
    case 'plugin:resources|close':return null;
+   case 'main_window_presented':return true;
    case 'app_settings_get':{
     if(query.has('startup-language')&&!state.resumeStartupSettings){
      await new Promise<void>(resolve=>{state.resumeStartupSettings=resolve;});

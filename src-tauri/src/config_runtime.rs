@@ -29,6 +29,8 @@ pub struct Source {
     pub acknowledged: Option<serde_json::Value>,
     pub active: Option<serde_json::Value>,
     pub last_run_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_backup_confirmed_at: Option<String>,
     pub key_recovery_pending: bool,
     pub wechat_key_failure: Option<WechatKeyFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -469,19 +471,18 @@ pub fn activate_settings_profile(data: &Path, s: &mut AppSettings) -> Result<(),
     Ok(())
 }
 
-pub fn activate_profile(data: &Path) -> Result<(), String> {
+pub fn activate_profile(data: &Path) -> Result<AppSettings, String> {
     let current = crate::settings::load(data)?;
     let (key, user) = profile_identity(data, &current)?;
     // Only a verified JWT identity can adopt a login profile. Explicit settings
     // context switches handle the signed-out profile separately.
     if user.is_none() || current.devify.active_space_id.is_none() {
-        return Ok(());
+        return Ok(current);
     }
     if current.runtime.active_profile.as_ref() == Some(&key) {
-        return Ok(());
+        return Ok(current);
     }
-    crate::settings::update(data, |s| activate_settings_profile(data, s))?;
-    Ok(())
+    crate::settings::update(data, |s| activate_settings_profile(data, s))
 }
 
 /// Browsing keeps using the last completed configuration while a new draft or

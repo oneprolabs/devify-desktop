@@ -27,6 +27,23 @@ pub(crate) fn open(data: &Path) -> Result<Connection, String> {
 }
 
 pub fn load(data: &Path) -> Result<Option<AppSettings>, String> {
+    load_state(data, true)
+}
+
+// A partial state must never escape to a settings writer.
+pub fn chat_switches(data: &Path) -> Result<(bool, bool, u64), String> {
+    let state = match load_state(data, false)? {
+        Some(state) => state,
+        None => crate::settings::load(data)?,
+    };
+    Ok((
+        state.connectors.wechat_enabled,
+        state.connectors.whatsapp_enabled,
+        state.chat.sync_interval_seconds,
+    ))
+}
+
+fn load_state(data: &Path, include_uploads: bool) -> Result<Option<AppSettings>, String> {
     if !data.join(FILE).exists() {
         return Ok(None);
     }
@@ -53,6 +70,9 @@ pub fn load(data: &Path) -> Result<Option<AppSettings>, String> {
     };
     let mut state: AppSettings =
         serde_json::from_str(&raw).map_err(|e| format!("任务状态格式无效：{e}"))?;
+    if !include_uploads {
+        return Ok(Some(state));
+    }
     let mut statement = transaction
         .prepare("SELECT body FROM uploads ORDER BY ordinal")
         .map_err(|e| e.to_string())?;
@@ -125,6 +145,21 @@ mod tests {
     use crate::settings::UploadJob;
 
     #[test]
+    fn chat_switches_skip_upload_history_without_changing_full_load() {
+        let data = tempfile::tempdir().unwrap();
+        let mut state = AppSettings::default();
+        state.settings_revision = 1;
+        state.connectors.wechat_enabled = false;
+        state.connectors.whatsapp_enabled = true;
+        state.chat.sync_interval_seconds = 300;
+        state.upload_queue.push(UploadJob { id: "old".into(), ..Default::default() });
+        save(data.path(), &state).unwrap();
+        open(data.path()).unwrap().execute("UPDATE uploads SET body='invalid'", []).unwrap();
+        assert_eq!(chat_switches(data.path()).unwrap(), (false, true, 300));
+        assert!(load(data.path()).is_err());
+    }
+
+    #[test]
     fn tasks_and_progress_commit_together_and_survive_reopen() {
         let data = tempfile::tempdir().unwrap();
         let mut state = AppSettings::default();
@@ -162,6 +197,16 @@ mod tests {
         let restored = load(data.path()).unwrap().unwrap();
         assert_eq!(restored.settings_revision, 1);
         assert_eq!(restored.sync.last_message_count, 0);
+    }
+
+    #[test]
+    fn idle_cleanup_without_prunable_jobs_does_not_rewrite_settings() {
+        let data = tempfile::tempdir().unwrap();
+        let state = AppSettings { settings_revision: 1, ..Default::default() };
+        save(data.path(), &state).unwrap();
+        idle_maintenance(data.path()).unwrap();
+        assert_eq!(load(data.path()).unwrap().unwrap().settings_revision, 1);
+        assert!(!crate::settings::path(data.path()).exists());
     }
 }
 
@@ -205,19 +250,27 @@ pub fn idle_maintenance(data: &Path) -> Result<(), String> {
         })
         .map(|(_, j)| j.id.clone())
         .collect();
-    let saved = crate::settings::update(data, |s| {
-        s.upload_queue.retain(|j| {
-            !remove.contains(&j.id)
-                || j.status != "completed"
-                || !crate::upload_completion_is_verified(j)
-                || crate::upload_job_has_pending_sync(j)
-                || j.wechat_attachment_gap.is_some()
-                || !j.wechat_missing.is_empty()
-                || crate::task_runtime::wechat_repair::needs_receipt(&s.sync, &j.id)
-        });
-        s.runtime.last_cleanup = Some(chrono::Utc::now().to_rfc3339());
-        Ok(())
-    })?;
+    // The coordinator already rate-limits maintenance. Don't rewrite the
+    // authoritative state and JSON mirror when there is no history to prune.
+    let saved = if remove.is_empty() {
+        // Re-read before deciding which archive files are safe to remove. The
+        // earlier snapshot may predate a concurrent retry, without needing a write.
+        crate::settings::load(data)?
+    } else {
+        crate::settings::update(data, |s| {
+            s.upload_queue.retain(|j| {
+                !remove.contains(&j.id)
+                    || j.status != "completed"
+                    || !crate::upload_completion_is_verified(j)
+                    || crate::upload_job_has_pending_sync(j)
+                    || j.wechat_attachment_gap.is_some()
+                    || !j.wechat_missing.is_empty()
+                    || crate::task_runtime::wechat_repair::needs_receipt(&s.sync, &j.id)
+            });
+            s.runtime.last_cleanup = Some(chrono::Utc::now().to_rfc3339());
+            Ok(())
+        })?
+    };
     let referenced: HashSet<_> = saved
         .upload_queue
         .iter()

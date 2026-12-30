@@ -27,10 +27,10 @@ function enqueuePreview(task: () => Promise<void>) {
 
 type Props = ({ accountId: string; item: MediaItem; whatsapp?: never; thumbnailOnly?: never }
   | { accountId?: never; item?: never; whatsapp: WhatsAppMediaRef; thumbnailOnly: boolean }) & {
-    onOpen: () => void; video?: boolean; opensVideo?: boolean;
+    presented?: boolean; onOpen: () => void; video?: boolean; opensVideo?: boolean;
   };
 
-export function MediaThumb({ accountId, item, whatsapp, thumbnailOnly, onOpen, video, opensVideo }: Props) {
+export function MediaThumb({ presented = true, accountId, item, whatsapp, thumbnailOnly, onOpen, video, opensVideo }: Props) {
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState('');
   const [loaded, setLoaded] = useState(false);
@@ -38,15 +38,15 @@ export function MediaThumb({ accountId, item, whatsapp, thumbnailOnly, onOpen, v
   const [near, setNear] = useState(false);
   useEffect(() => {
     const node = holder.current;
-    if (!node) return;
+    if (!node || !presented || src || near) return;
     const root = node.closest('.wxv-messages');
     const margin = Math.max(0, (root as HTMLElement | null)?.clientHeight ?? 0);
     const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) { setNear(true); observer.disconnect(); } }, { root, rootMargin: `${margin}px 0px` });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [accountId, item?.local_id, whatsapp?.accountId, whatsapp?.localId]);
+  }, [presented, src, near, accountId, item?.local_id, whatsapp?.accountId, whatsapp?.localId]);
   useEffect(() => {
-    if (!near || src || failed) return;
+    if (!presented || !near || src || failed) return;
     if (item?.preview) { setSrc(convertFileSrc(item.preview)); return; }
     let cancelled = false;
     enqueuePreview(async () => {
@@ -66,7 +66,7 @@ export function MediaThumb({ accountId, item, whatsapp, thumbnailOnly, onOpen, v
     return () => {
       cancelled = true;
     };
-  }, [accountId, item?.local_id, src, failed, near, item?.preview, whatsapp?.accountId, whatsapp?.username, whatsapp?.localId, whatsapp?.time]);
+  }, [presented, accountId, item?.local_id, src, failed, near, item?.preview, whatsapp?.accountId, whatsapp?.username, whatsapp?.localId, whatsapp?.time]);
 
   const loadingLabel = video ? t("加载中…") : t("正在加载图片…");
   if (!src) {

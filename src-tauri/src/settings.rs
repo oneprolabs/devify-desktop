@@ -48,6 +48,7 @@ pub struct AppSettings {
     pub settings_revision: u64,
     /// Version of user-editable fields, unaffected by background queue/status writes.
     pub user_settings_revision: u64,
+    pub background_hint_seen: bool,
     pub active_account_id: String,
     pub chat: ChatPolicy,
     pub connectors: ConnectorSettings,
@@ -722,6 +723,7 @@ impl Default for AppSettings {
         Self {
             settings_revision: 0,
             user_settings_revision: 0,
+            background_hint_seen: false,
             active_account_id: String::new(),
             chat: ChatPolicy::default(),
             connectors: ConnectorSettings::default(),
@@ -906,17 +908,28 @@ pub fn save(app_data: &Path, settings: &AppSettings) -> Result<(), String> {
 
 /// Mutate only the caller's fields while holding the shared settings transaction lock.
 pub fn update(app_data: &Path, mutate: impl FnOnce(&mut AppSettings) -> Result<(), String>) -> Result<AppSettings, String> {
+    Ok(update_if(app_data, |settings| {
+        mutate(settings)?;
+        Ok(true)
+    })?.expect("unconditional settings update"))
+}
+
+/// A caller that observes the desired state under the transaction lock need not write.
+pub(crate) fn update_if(
+    app_data: &Path,
+    mutate: impl FnOnce(&mut AppSettings) -> Result<bool, String>,
+) -> Result<Option<AppSettings>, String> {
     let _guard = SETTINGS_LOCK.lock().map_err(|_| "无法锁定应用策略。")?;
     let current = load(app_data)?;
     let mut updated = current.clone();
-    mutate(&mut updated)?;
+    if !mutate(&mut updated)? { return Ok(None); }
     store_base_url(&mut updated);
     validate(&updated)?;
     let _identity = identity_write_guard(&current, &updated)?;
     assign_revisions(&current, &mut updated)?;
     save_unlocked(app_data, &updated)?;
     if _identity.is_some() { crate::desktop_credentials::advance_generation_locked()?; }
-    Ok(updated)
+    Ok(Some(updated))
 }
 
 /// Identity transactions use the settings, identity, credentials lock order.
@@ -961,7 +974,7 @@ fn identity_write_guard<'a>(current: &AppSettings, next: &AppSettings) -> Result
 fn user_settings_view(settings: &AppSettings) -> Result<serde_json::Value, String> {
     let mut value = serde_json::to_value(settings).map_err(|e| format!("序列化应用策略失败：{e}"))?;
     if let Some(root) = value.as_object_mut() {
-        root.remove("settings_revision"); root.remove("user_settings_revision"); root.remove("upload_queue"); root.remove("runtime");
+        root.remove("settings_revision"); root.remove("user_settings_revision"); root.remove("background_hint_seen"); root.remove("upload_queue"); root.remove("runtime");
         if let Some(sync) = root.get_mut("sync").and_then(serde_json::Value::as_object_mut) {
             for name in ["saved_progress", "owners", "cursors", "initial_progress", "wechat_repairs", "whatsapp_history_repair", "continuation", "pending_voice", "last_run_at", "last_status", "last_error", "last_message_count"] { sync.remove(name); }
         }
