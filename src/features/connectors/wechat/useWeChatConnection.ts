@@ -15,6 +15,7 @@ type ConnectionOptions = ConnectionFeedback & {
   wizard: boolean;
   wizardStep: string;
   wizardManual: boolean;
+  presented: boolean;
   recoveringKeys?: boolean;
   onWizardStep?: (step: string) => void;
   loadSessions: (id: string) => Promise<unknown>;

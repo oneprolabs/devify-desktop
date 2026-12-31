@@ -1,8 +1,10 @@
+import { WINDOW_REFRESH_DELAY } from '../../../app/windowPresentation';
 import { formatSize } from '../../../shared/content/localDataFormat';
 import type { Account, ScanResult } from '../../connectors/wechat/nativeTypes';
 import { useWeChatConnection } from '../../connectors/wechat/useWeChatConnection';
 import { WeChatConnectionPanel } from '../../connectors/wechat/WeChatConnectionPanel';
 import { WeChatConnectionWizard } from '../../connectors/wechat/WeChatConnectionWizard';
+import { formatChatDate } from '../chatPresentation';
 import { MediaThumb } from './MediaThumb';
 import { WhatsAppAttachment } from './WhatsAppAttachment';
 import { MessageSelectionActions } from './MessageSelectionActions';
@@ -92,6 +94,17 @@ function currentAccount(accounts: Account[], remembered: string): Account | null
   const known = remembered ? accounts.find(item => item.id === remembered) : undefined;
   if (known) return known;
   return [...accounts].sort((a, b) => (b.modified_at ?? 0) - (a.modified_at ?? 0))[0];
+}
+
+type MessageScrollAnchor = { key: string; offset: number };
+
+function restoreMessageAnchor(root: HTMLElement, anchor: MessageScrollAnchor): boolean {
+  const row = Array.from(root.querySelectorAll<HTMLElement>('[data-scroll-key]'))
+    .find(item => item.dataset.scrollKey === anchor.key);
+  if (!row) return false;
+  const adjustment = row.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
+  if (Math.abs(adjustment) >= 0.5) root.scrollTop += adjustment;
+  return true;
 }
 
 function messageKey(username: string, message: MessageItem): string {
@@ -184,6 +197,7 @@ export default function WeChatLocal({
   onClearSearch,
   messageRevision = 0,
   avatarRevision = 0,
+  presented = true,
   refreshOnWake = false,
   accountId: pinnedAccountId,
   accountDisplay,
@@ -212,6 +226,7 @@ export default function WeChatLocal({
   onClearSearch?: () => void;
   messageRevision?: number;
   avatarRevision?: number;
+  presented?: boolean;
   refreshOnWake?: boolean;
   /** The account the embedding page already resolved (WeChat or WhatsApp). */
   accountId?: string | null;
@@ -250,6 +265,8 @@ export default function WeChatLocal({
   /** Keyword from the embedding page's header, used for in-conversation search. */
   const messagesRef = useRef<MessageItem[]>([]);
   const latestPages = useRef(new Map<string, MessageItem[]>());
+  const cacheActive = useRef(presented);
+  cacheActive.current = presented;
   const sessionRequest = useRef(0);
   const messageRefreshRequest = useRef<number | null>(null);
   const [refreshingMessages, setRefreshingMessages] = useState(false);
@@ -259,6 +276,8 @@ export default function WeChatLocal({
   /** Real avatars by WeChat username; a missing entry keeps the letter avatar. */
   const [avatars, setAvatars] = useState<Record<string, string>>({});
   const avatarAsked = useRef<Set<string>>(new Set());
+  const loadedAvatars = useRef(avatars);
+  loadedAvatars.current = avatars;
   useLayoutEffect(() => {
     setAvatars({});
   }, [accountId]);
@@ -311,6 +330,19 @@ export default function WeChatLocal({
   const messageRef = useRef<HTMLDivElement | null>(null);
   const messageContentRef = useRef<HTMLDivElement | null>(null);
   const followNewest = useRef(true);
+  const parkedScroll = useRef<{
+    top: number;
+    following: boolean;
+    username?: string;
+    anchor?: MessageScrollAnchor;
+  } | null>(null);
+  const resumeScroll = useRef<{ anchor: MessageScrollAnchor; expiresAt: number } | null>(null);
+  const cancelResumeScroll = () => { resumeScroll.current = null; };
+  const correctResumeScroll = (root: HTMLElement) => {
+    const saved = resumeScroll.current;
+    if (!saved || performance.now() > saved.expiresAt) return false;
+    return restoreMessageAnchor(root, saved.anchor);
+  };
   const activeRef = useRef<string | null>(null);
   const scrollIntent = useRef<'bottom' | 'preserve'>('bottom');
   const scrollSnapshot = useRef<{
@@ -350,7 +382,7 @@ export default function WeChatLocal({
   }, [accountId, active?.username]);
 
   useEffect(() => {
-    void invoke<{ chat?: { sync_interval_seconds?: number }; connectors?: { wechat_enabled?: boolean; whatsapp_enabled?: boolean } }>('app_settings_get')
+    void invoke<{ chat?: { sync_interval_seconds?: number }; connectors?: { wechat_enabled?: boolean; whatsapp_enabled?: boolean } }>('chat_display_switches')
       // The chat view refreshes far more often than the backup job: the backup interval is
       // 30 minutes by default, which would make a live conversation look frozen. Keep the
       // on-screen cadence between 10 and 30 seconds.
@@ -362,7 +394,7 @@ export default function WeChatLocal({
     // Disconnecting happens on the settings page while this page can stay mounted, so a
     // return to the window re-reads the switch and stops the live poll.
     const loadConnection = () => {
-      void invoke<{ connectors?: { wechat_enabled?: boolean; whatsapp_enabled?: boolean } }>('app_settings_get')
+      void invoke<{ connectors?: { wechat_enabled?: boolean; whatsapp_enabled?: boolean } }>('chat_display_switches')
         .then(value => setWechatEnabled(pinnedAccountId?.endsWith('@s.whatsapp.net') ? (value.connectors?.whatsapp_enabled ?? true) : (value.connectors?.wechat_enabled ?? true)))
         .catch(() => undefined);
     };
@@ -377,13 +409,27 @@ export default function WeChatLocal({
         .catch(() => { if (agentActive && request === agentRequest) setAgentCurrent(null); });
     };
     loadAgent();
-    window.addEventListener('focus', loadConnection);
-    window.addEventListener('focus', loadAgent);
+    let focusTimer: number | undefined;
+    const cancelFocusRead = () => {
+      if (focusTimer !== undefined) window.clearTimeout(focusTimer);
+      focusTimer = undefined;
+    };
+    const onFocus = () => {
+      cancelFocusRead();
+      focusTimer = window.setTimeout(() => {
+        focusTimer = undefined;
+        loadConnection();
+        loadAgent();
+      }, WINDOW_REFRESH_DELAY);
+    };
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', cancelFocusRead);
     window.addEventListener('agent-settings-changed', loadAgent);
     return () => {
       agentActive = false;
-      window.removeEventListener('focus', loadConnection);
-      window.removeEventListener('focus', loadAgent);
+      cancelFocusRead();
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', cancelFocusRead);
       window.removeEventListener('agent-settings-changed', loadAgent);
     };
   }, [pinnedAccountId]);
@@ -409,7 +455,7 @@ export default function WeChatLocal({
         return;
       }
       try {
-        const stored = await invoke<{ chat?: { allowed_usernames?: Record<string, string[]> } }>('app_settings_get');
+        const stored = await invoke<{ chat?: { allowed_usernames?: Record<string, string[]> } }>('chat_display_settings');
         const allowed = stored.chat?.allowed_usernames?.[id] ?? [];
         setWhitelistConfigured(allowed.length > 0);
         const list = await invoke<SessionItem[]>('chat_sessions', { accountId: id });
@@ -463,7 +509,7 @@ export default function WeChatLocal({
   }, [resetMessageRefresh]);
 
   const connection = useWeChatConnection({
-    account, accountId, accountSwitching, mode, wizard, wizardStep, wizardManual, onWizardStep,
+    account, accountId, accountSwitching, mode, wizard, wizardStep, wizardManual, onWizardStep, presented,
     recoveringKeys: Boolean(recoveryAccountId),
     setNotice, setError, setBusy, loadSessions, resetReader: resetDecryptedView,
     clearMessageCache: () => latestPages.current.clear(), clearing: clearingRef,
@@ -472,6 +518,7 @@ export default function WeChatLocal({
   const { encryptedDbs, keyedCount, refreshKeys } = connection.keys;
 
   const rememberLatestPage = useCallback((key: string, page: MessageItem[]) => {
+    if (!cacheActive.current) return;
     const cache = latestPages.current;
     cache.delete(key);
     cache.set(key, page);
@@ -577,14 +624,14 @@ export default function WeChatLocal({
   }, [account, wechatEnabled, refreshMessageWindow]);
 
   useEffect(() => {
-    if (!liveSync || !account || !ready || !wechatEnabled) return;
+    if (!presented || !liveSync || !account || !ready || !wechatEnabled) return;
     void syncLatest();
     const timer = window.setInterval(() => {
       if (clearingRef.current) return;
       void syncLatest();
     }, syncIntervalSeconds * 1000);
     return () => window.clearInterval(timer);
-  }, [account, liveSync, ready, wechatEnabled, syncLatest, syncIntervalSeconds]);
+  }, [presented, account, liveSync, ready, wechatEnabled, syncLatest, syncIntervalSeconds]);
 
   /** Do not present a different account until the backend has accepted the selection. */
   const rememberAccount = useCallback(async (id: string) => {
@@ -680,11 +727,11 @@ export default function WeChatLocal({
           accounts: [{ id: pinnedAccountId, dir: '', db_count: 0, encrypted_count: 0, total_bytes: 0, modified_at: null, dbs: [] }],
         });
         setAccountId(pinnedAccountId);
-        try {
-          settingsRef.current = requireSettingsRevision(await invoke<AppSettings>('app_settings_get'));
-          setWechatEnabled(settingsRef.current.connectors?.whatsapp_enabled !== false);
-        } catch { /* the session read below reports the real problem */ }
         await loadSessions(pinnedAccountId);
+        return;
+      }
+      if (pinnedAccountId) {
+        await doScan(pinnedAccountId);
         return;
       }
       // Read the remembered account before scanning: with more than one WeChat account on
@@ -703,8 +750,27 @@ export default function WeChatLocal({
   /** Sessions and message senders are the only things that own an avatar on screen. */
   useEffect(() => {
     if (!accountId) return;
-    ensureAvatars(accountId, [...sessions.map(session => session.username), ...messages.map(message => message.sender)]);
-  }, [accountId, sessions, messages, avatarRevision, ensureAvatars]);
+    const names = [...sessions.map(session => session.username), ...messages.map(message => message.sender)];
+    if (presented) {
+      ensureAvatars(accountId, names);
+      return;
+    }
+    // Avoid rebuilding base64 images on every short hide. After a minute
+    // discard other conversations and retain at most 64 recent avatars.
+    const timer = window.setTimeout(() => {
+      latestPages.current.clear();
+      const kept = new Set<string>();
+      for (const name of names) {
+        if (name && avatarAsked.current.has(name) && loadedAvatars.current[name]) kept.add(name);
+        if (kept.size === 64) break;
+      }
+      // A fresh set also invalidates any batch still in flight.
+      avatarAsked.current = kept;
+      setAvatars(previous => Object.keys(previous).length === kept.size ? previous
+        : Object.fromEntries(Object.entries(previous).filter(([name]) => kept.has(name))));
+    }, 60_000);
+    return () => window.clearTimeout(timer);
+  }, [presented, accountId, sessions, messages, avatarRevision, ensureAvatars]);
 
   const switchAccount = useCallback(
     async (nextId: string) => {
@@ -748,6 +814,7 @@ export default function WeChatLocal({
       const cacheKey = `${account.id}\u0000${session.username}`;
       const cached = latestPages.current.get(cacheKey);
       activeRef.current = session.username;
+      resumeScroll.current = null;
       scrollIntent.current = 'bottom';
       scrollSnapshot.current = null;
       followNewest.current = true;
@@ -1008,7 +1075,7 @@ export default function WeChatLocal({
   // Scroll to the newest message, or to the first keyword hit when a search result opened.
   useLayoutEffect(() => {
     const root = messageRef.current;
-    if (!root) return;
+    if (!root || parkedScroll.current) return;
     const keyword = pendingHighlight.current;
     pendingHighlight.current = '';
     if (keyword) {
@@ -1018,6 +1085,10 @@ export default function WeChatLocal({
         hit.scrollIntoView({ block: 'center' });
         return;
       }
+    }
+    if (correctResumeScroll(root)) {
+      scrollSnapshot.current = null;
+      return;
     }
     if (scrollIntent.current === 'preserve' && scrollSnapshot.current) {
       const { top, height, anchor } = scrollSnapshot.current;
@@ -1033,7 +1104,8 @@ export default function WeChatLocal({
     const content = messageContentRef.current;
     if (!root || !content || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
-      if (followNewest.current && root.clientHeight > 0) root.scrollTop = root.scrollHeight;
+      if (parkedScroll.current || !root.clientHeight || correctResumeScroll(root)) return;
+      if (followNewest.current) root.scrollTop = root.scrollHeight;
     });
     observer.observe(content);
     return () => observer.disconnect();
@@ -1629,6 +1701,8 @@ export default function WeChatLocal({
   }, [sessions, tab, needle]);
 
   const ordered = useMemo(() => [...messages].reverse(), [messages]);
+  const messageLocale = dateLocale();
+  const embedded = Boolean(onChatState);
   const orderedWithDates = useMemo(() => {
     let lastDay = '';
     let lastTime = 0;
@@ -1641,9 +1715,10 @@ export default function WeChatLocal({
       const stamp = !divider && lastTime && message.time - lastTime >= 300 ? timeOnly(message.time) : '';
       lastDay = key;
       lastTime = message.time;
-      return { message, divider, stamp };
+      const messageTime = embedded && date && message.time > 0 ? formatChatDate(date, messageLocale, 'time') : '—';
+      return { message, divider, stamp, messageTime };
     });
-  }, [ordered]);
+  }, [ordered, messageLocale, embedded]);
 
   // Only the conversation that actually matched should be dimmed/highlighted; otherwise
   // a previous search keeps a stale banner on an unrelated chat. The keyword typed in the
@@ -1806,12 +1881,75 @@ export default function WeChatLocal({
 
   /* ── chat pane ───────────────────────────────────────────────────────────── */
 
+  // The list owns no drafts. Keep the reader, selection and data mounted,
+  // but drop row DOM and decoded thumbnails after a long native window hide.
+  const [parkedRows, setParkedRows] = useState<{ height: number; username: string | null } | null>(null);
+  useEffect(() => {
+    const update = () => {
+      if (!document.documentElement.hasAttribute('data-window-parked')) {
+        setParkedRows(null);
+        return;
+      }
+      resumeScroll.current = null;
+      const content = messageContentRef.current;
+      const root = messageRef.current;
+      if (!root || !content || !content.offsetHeight || !messagesRef.current.length ||
+          content.contains(document.activeElement) || content.querySelector('details[open], audio, video') ||
+          window.getSelection()?.containsNode(content, true)) return;
+      const viewport = root.getBoundingClientRect();
+      const middle = (viewport.top + viewport.bottom) / 2;
+      let anchor: MessageScrollAnchor | undefined;
+      let closest = Infinity;
+      for (const row of content.querySelectorAll<HTMLElement>('[data-scroll-key]')) {
+        const bounds = row.getBoundingClientRect();
+        if (bounds.bottom <= viewport.top || bounds.top >= viewport.bottom) continue;
+        const distance = Math.abs(bounds.top - middle);
+        const key = row.dataset.scrollKey;
+        if (key && distance < closest) {
+          closest = distance;
+          anchor = { key, offset: bounds.top - viewport.top };
+        }
+      }
+      parkedScroll.current = {
+        anchor,
+        top: root.scrollTop,
+        following: root.scrollHeight - root.scrollTop - root.clientHeight <= 24,
+        username: activeRef.current ?? undefined,
+      };
+      setParkedRows({ height: content.offsetHeight, username: activeRef.current });
+    };
+    window.addEventListener('window-parking-changed', update);
+    return () => window.removeEventListener('window-parking-changed', update);
+  }, []);
+  const parkedHeight = parkedRows?.username === active?.username ? parkedRows?.height ?? 0 : 0;
+  useLayoutEffect(() => {
+    const snapshot = parkedScroll.current;
+    const root = messageRef.current;
+    if (parkedRows || !root || !snapshot) return;
+    parkedScroll.current = null;
+    scrollSnapshot.current = null;
+    if (snapshot.username !== (activeRef.current ?? undefined)) return;
+    followNewest.current = snapshot.following;
+    if (snapshot.following) {
+      root.scrollTop = root.scrollHeight;
+      return;
+    }
+    if (snapshot.anchor && restoreMessageAnchor(root, snapshot.anchor)) {
+      // Remounted previews and the wake refresh may change row heights after the first paint.
+      resumeScroll.current = { anchor: snapshot.anchor, expiresAt: performance.now() + 6000 };
+    } else {
+      root.scrollTop = snapshot.top;
+    }
+  }, [parkedRows]);
+
   const renderMessages = () => (
-    <div className="wxv-messages" ref={messageRef} onScroll={event => {
+    <div className="wxv-messages" ref={messageRef}
+      onWheel={cancelResumeScroll} onPointerDown={cancelResumeScroll} onKeyDown={cancelResumeScroll} onScroll={event => {
       const root = event.currentTarget;
-      if (root.clientHeight > 0) followNewest.current = root.scrollHeight - root.scrollTop - root.clientHeight <= 24;
+      if (!parkedScroll.current && root.clientHeight > 0) followNewest.current = root.scrollHeight - root.scrollTop - root.clientHeight <= 24;
     }}>
-      <div ref={messageContentRef}>
+      <div ref={messageContentRef} style={parkedHeight ? { height: parkedHeight } : undefined}>
+      {!parkedHeight && <>
       {readingMessages && !messages.length && <LoadingSkeleton label={t("正在加载聊天记录")} kind="messages" />}
       {localMissing && account && <RemoteChatFallback key={`${account.id}:${localMissing}`} accountId={account.id} username={localMissing} />}
       {!localMissing && hasMore && (
@@ -1819,7 +1957,7 @@ export default function WeChatLocal({
           {readingMessages ? t("加载中…") : t("加载更早的消息")}
         </button>
       )}
-      {orderedWithDates.map(({ message, divider, stamp }) => {
+      {orderedWithDates.map(({ message, divider, stamp, messageTime }) => {
         const base = kindBase(message.kind);
         const isWhatsApp = message.source_shard === 'whatsapp';
         const whatsappMedia = isWhatsApp && account && active && (message.kind === 1 || message.kind === 2 || message.kind === 8)
@@ -1844,6 +1982,7 @@ export default function WeChatLocal({
           return (
             <div
               key={messageKey(active?.username ?? '', message)}
+              data-scroll-key={messageKey(active?.username ?? '', message)}
               className={`wxv-system ${selected ? 'selected' : ''}`}
               data-hit={hit ? 'true' : 'false'}
               onClick={event => {
@@ -1876,7 +2015,7 @@ export default function WeChatLocal({
         const avatar = messageAvatar(message, active, accountId, accountDisplay);
         const sender = isWhatsApp && active?.is_group ? avatar.username : message.sender;
         return (
-          <div key={messageKey(active?.username ?? '', message)}>
+          <div key={messageKey(active?.username ?? '', message)} data-scroll-key={messageKey(active?.username ?? '', message)}>
             {divider && <div className="wxv-divider">{divider}</div>}
             {stamp && <div className="wxv-divider wxv-stamp">{stamp}</div>}
             <div
@@ -1910,7 +2049,6 @@ export default function WeChatLocal({
                 if (event.key === 'Enter' || event.key === ' ') selectMessage(event.shiftKey);
               }}
             >
-              {onChatState && <time className="wxv-timeline-time">{message.time > 0 ? new Date(message.time * 1000).toLocaleTimeString(dateLocale(), { hour: '2-digit', minute: '2-digit' }) : '—'}</time>}
               {(!message.is_self || onChatState) && (
                 <span className="wxv-avatar sm" style={{ background: avatar.color }}>
                   {avatar.username && avatars[avatar.username] ? (
@@ -1925,13 +2063,13 @@ export default function WeChatLocal({
               )}
               <div className="wxv-msg-body">
                 {(onChatState || (active?.is_group && !message.is_self)) && (
-                  <span className="wxv-sender">{message.is_self ? t("我") : (message.sender_name || sender || t("未知成员"))}{onChatState && <time className="wxv-message-time">{message.time > 0 ? new Date(message.time * 1000).toLocaleTimeString(dateLocale(), { hour: '2-digit', minute: '2-digit' }) : '—'}</time>}</span>
+                  <span className="wxv-sender">{message.is_self ? t("我") : (message.sender_name || sender || t("未知成员"))}{onChatState && <time className="wxv-message-time">{messageTime}</time>}</span>
                 )}
                 <div className={`wxv-bubble ${imageMessage || videoMessage || whatsappMedia ? 'image-only' : ''} ${voiceMessage ? 'voice-only' : ''} ${placeholder ? 'media' : ''} ${media ? 'media' : ''} ${hit ? 'hit' : ''}`}>
                   {imageMessage || voiceMessage || videoMessage || whatsappMedia || !body ? null : (
                     <Highlight text={body} keyword={highlightKeyword} />
                   )}
-                  {whatsappMedia && <WhatsAppAttachment
+                  {whatsappMedia && <WhatsAppAttachment presented={presented}
                     key={`${whatsappMedia.accountId}:${whatsappMedia.username}:${message.local_id}:${message.time}`}
                     message={whatsappMedia}
                     attachment={message.attachment}
@@ -1972,7 +2110,7 @@ export default function WeChatLocal({
                       return (
                         <div className="wxv-attach image" key={`${item.local_id}-${item.server_id_exact}`} onClick={event => event.stopPropagation()}>
                           {item.sources.length ? (
-                            <MediaThumb accountId={account?.id ?? ''} item={item} onOpen={() => openImage(item)} />
+                            <MediaThumb presented={presented} accountId={account?.id ?? ''} item={item} onOpen={() => openImage(item)} />
                           ) : (
                             <span className="wxv-attach-chip">{t("图片 · 本地缺失")}</span>
                           )}
@@ -2018,6 +2156,7 @@ export default function WeChatLocal({
         );
       })}
       {!localMissing && !messages.length && !readingMessages && !currentReadError && <p className="wxv-empty-line">{t("这个会话没有可读取的文字消息。")}</p>}
+      </>}
       </div>
     </div>
   );

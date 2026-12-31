@@ -28,7 +28,6 @@
 .chat-workbench-embedded .wxv-messages { padding: 8px max(20px, calc((100% - 744px) / 2)) 32px; scrollbar-color: #d1d1cd #fff; }
 .chat-workbench-embedded .wxv-msg,
 .chat-workbench-embedded .wxv-msg.self { grid-template-columns: 30px minmax(0, 1fr); gap: 10px; padding: 5px 8px; margin: 0 -8px; border-radius: 6px; }
-.chat-workbench-embedded .wxv-timeline-time { display: none; }
 .chat-workbench-embedded .wxv-avatar.sm { width: 30px; height: 30px; border-radius: 5px; font-size: 12px; }
 .chat-workbench-embedded .wxv-msg-body { width: fit-content; max-width: min(68ch, 76%); gap: 4px; }
 .chat-workbench-embedded .wxv-msg.self { grid-template-columns: minmax(0, 1fr) 30px; }
@@ -72,3 +71,23 @@
 .chat-workbench-windowed-row { box-sizing: border-box; overflow: hidden; }
 .chat-workbench-windowed-row .chat-workbench-community-label { height: 18px; box-sizing: border-box; padding: 1px 10px; }
 .chat-workbench-windowed-row:has(.chat-workbench-community-label) .chat-workbench-session { padding-top: 4px; padding-bottom: 4px; }
+
+/* Keep scroll geometry and drafts intact while the native window is hidden. */
+.prototype-shell[data-display-paused] .chat-workbench :is(.wxv-icon.spin svg, .wxv-image-spinner, .wxv-voice-icon) {
+  animation-play-state: paused;
+}
+.prototype-shell[data-display-paused] .chat-workbench :is(.wxv-toast, .wxv-work-footer, .wxv-work-next, .wxv-modal-layer) {
+  backdrop-filter: none;
+}
+
+/* Skip the hidden chat's paint tree. The shell and chat state stay mounted. */
+:root[data-chat-paint-paused] .chat-workbench {
+  content-visibility: hidden;
+}
+
+/* Drop scrolling layers while hidden without resetting the scroll offset. */
+:root[data-window-parked] .chat-workbench-embedded .wxv-messages,
+:root[data-window-parked] .chat-workbench-sessions {
+  overflow: hidden !important;
+  visibility: hidden;
+}

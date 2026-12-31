@@ -6,7 +6,8 @@ import { t, tf } from '../../../shared/i18n/locale';
 import { MediaThumb } from './MediaThumb';
 import type { WhatsAppAttachmentInfo, WhatsAppMediaRef } from './nativeTypes';
 
-export function WhatsAppAttachment({ attachment, message, onImageOpen }: {
+export function WhatsAppAttachment({ attachment, message, onImageOpen, presented = true }: {
+  presented?: boolean;
   attachment?: WhatsAppAttachmentInfo;
   message: WhatsAppMediaRef;
   onImageOpen: () => void;
@@ -39,7 +40,7 @@ export function WhatsAppAttachment({ attachment, message, onImageOpen }: {
   return (
     <div className={`wxv-attach ${kind}${kind === 'file' ? ' whatsapp-file' : ''}`} onClick={event => event.stopPropagation()}>
       {showThumb ? (
-        <MediaThumb key={status} whatsapp={message} thumbnailOnly={status === 'thumbnail_only'}
+        <MediaThumb presented={presented} key={status} whatsapp={message} thumbnailOnly={status === 'thumbnail_only'}
           video={video} opensVideo={openVideo} onOpen={openVideo ? () => { if (!busy) void act('open'); } : onImageOpen} />
       ) : kind === 'file' ? (
         available ? (

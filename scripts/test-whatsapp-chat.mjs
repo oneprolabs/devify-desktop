@@ -1,3 +1,4 @@
+import { formatChatDate } from '../src/features/chat/chatPresentation.ts';
 import * as nativeErrors from '../src/shared/i18n/errorText.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -97,7 +98,7 @@ const invoke = async (command, args) => {
       })),
     };
   }
-  if (command === 'app_settings_get') {
+  if (command === 'chat_display_settings') {
     return {
       active_account_id: account,
       connectors: { whatsapp_enabled: true },
@@ -223,7 +224,7 @@ const mockedRequire = id => {
   };
   if (id === '../connectors/connectorDetect') return { currentAccount: (items, remembered) => items.find(item => item.id === remembered) ?? items[0] };
   if (id === '../backup/syncFeedback') return { syncFeedback: () => 'completed' };
-  if (id === './chatPresentation') return { eventViewState: () => 'empty', syncErrorMessage: String };
+  if (id === './chatPresentation') return { formatChatDate, eventViewState: () => 'empty', syncErrorMessage: String };
   if (id === '../../shared/i18n/locale' || id === '../../../shared/i18n/locale') { const format = (value, ...args) => value.replace(/\{(\d+)\}/g, (_, n) => String(args[Number(n)] ?? '')); return { t: value => value, cf: value => value, tf: format, ctf: format, dateLocale: () => 'zh-CN', sortLocale: () => 'zh-Hans-CN' }; }
   if (id.endsWith('/i18n/errorText')) return nativeErrors;
   if (id === '../../toast') return { exportNotSupported() {} };
@@ -682,6 +683,38 @@ finishSessionRead();
 await flush(); tree = render();
 assert.equal(openMessagePane().props.accountId, account, 'the late list read cannot replace the current platform');
 assert.equal(openMessagePane().props.messageRevision, beforeWhatsAppListRead + 1);
+
+// Native hide/minimize is independent of page visibility and keeps the reader mounted.
+document.hidden = false;
+const beforeNativeHide = openMessagePane().props;
+props.presented = false;
+tree = render();
+assert.equal(intervals.size, 0, 'native hide stops display timers even with document.hidden false');
+assert.equal(openMessagePane().props.accountId, beforeNativeHide.accountId);
+assert.equal(openMessagePane().props.presented, false);
+const beforeNativeRestore = sessionReads.length;
+props.presented = true;
+tree = render();
+await flush();
+tree = render();
+await flush();
+tree = render();
+assert.equal(sessionReads.length, beforeNativeRestore + 1, 'restore refreshes the selected account exactly once');
+assert.equal(openMessagePane().props.accountId, beforeNativeHide.accountId);
+assert.equal(openMessagePane().props.focusedSession.username, beforeNativeHide.focusedSession.username);
+assert.equal(intervals.size, 2, 'exactly one pending census and one upload badge timer restart');
+const beforeRestoredPending = pendingReads.length, beforeRestoredBadges = badgeReads.length;
+for (const { fn } of intervals.values()) fn();
+await flush(); tree = render(); await flush(); tree = render();
+assert.equal(pendingReads.length, beforeRestoredPending + 1, 'restored census runs once');
+assert.equal(badgeReads.length, beforeRestoredBadges + 1, 'restored badges run once');
+const beforeSwitch = sessionReads.length;
+selectPlatform('wechat');
+await flush(); tree = render(); await flush(); tree = render();
+assert.deepEqual(sessionReads.slice(beforeSwitch), [wechat], 'the other platform refreshes only when first shown');
+selectPlatform('whatsapp'); await flush(); tree = render();
+selectPlatform('wechat'); await flush(); tree = render();
+assert.equal(sessionReads.length, beforeSwitch + 1, 'switching back again does not trigger another read');
 console.log('Platform isolation, remembered selection/scroll/filter, stale badges, and session pagination/order/deduplication checks passed');
 
 selectPlatform('wechat');
@@ -885,3 +918,18 @@ assert.equal(textOf(pendingFilter()), '待传 2', 'a previous owner, space and a
 assert.ok(pendingReads.some(read => read.space === 'different-space' && read.owner === 'different-owner-space'));
 assert.deepEqual(unwantedCalls, [], 'opening, paging and searching Pending neither uploads, activates a source nor opens external authentication');
 console.log('Native pending overview: partial totals, 5,000 selected, scope/search/paging isolation, completion updates and bounded token recovery passed');
+// Native hide invalidates outstanding reads but not the last confirmed snapshot.
+await manualRefresh();
+const readsBeforeReopen = sessionReads.length;
+const syncBeforeReopen = syncReads.length;
+async function hideAndRestoreWechat() {
+  props.presented = false; tree = render();
+  props.presented = true; tree = render();
+  await flush(); tree = render(); await flush(); tree = render();
+}
+await hideAndRestoreWechat();
+assert.equal(syncReads.length, syncBeforeReopen + 1, 'always check WeChat for changes after restore');
+assert.equal(sessionReads.length, readsBeforeReopen, 'unchanged snapshot needs no second session read');
+syncRevision = 'changed-while-hidden';
+await hideAndRestoreWechat();
+assert.deepEqual(sessionReads.slice(readsBeforeReopen), [wechat], 'an updated snapshot reloads on restore');

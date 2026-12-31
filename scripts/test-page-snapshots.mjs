@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { clearPageSnapshots, pageSnapshotGeneration, readPageSnapshot, savePageSnapshot } from '../src/shared/state/pageSnapshots.ts';
+import { trimBackgroundSnapshots, clearPageSnapshots, pageSnapshotGeneration, readPageSnapshot, savePageSnapshot } from '../src/shared/state/pageSnapshots.ts';
 
 const previousLogin = pageSnapshotGeneration();
 savePageSnapshot('user-a', ['old'], previousLogin);
@@ -9,4 +9,12 @@ savePageSnapshot('user-a', ['late response'], previousLogin);
 assert.equal(readPageSnapshot('user-a'), undefined);
 savePageSnapshot('user-b', ['current'], pageSnapshotGeneration());
 assert.deepEqual(readPageSnapshot('user-b'), ['current']);
-console.log('page snapshot invalidation passed');
+const generation = pageSnapshotGeneration();
+savePageSnapshot('older', 'first', generation, 'detail');
+savePageSnapshot('latest', 'second', generation, 'detail');
+trimBackgroundSnapshots();
+assert.equal(pageSnapshotGeneration(), generation);
+assert.deepEqual(readPageSnapshot('user-b'), ['current']);
+assert.equal(readPageSnapshot('older', 'detail'), undefined);
+assert.equal(readPageSnapshot('latest', 'detail'), 'second');
+console.log('page snapshot invalidation and background trimming passed');

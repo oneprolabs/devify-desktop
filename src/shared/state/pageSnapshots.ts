@@ -26,6 +26,15 @@ export function savePageSnapshot<T>(key: string, value: T, expectedGeneration = 
   }
 }
 
+// Retain navigation/list state and the latest detail without changing login scope.
+export function trimBackgroundSnapshots() {
+  const details = snapshotsByKind.detail;
+  for (const key of details.keys()) {
+    if (details.size <= 1) break;
+    details.delete(key);
+  }
+}
+
 export function clearPageSnapshots() {
   generation += 1;
   for (const snapshots of Object.values(snapshotsByKind)) snapshots.clear();

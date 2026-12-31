@@ -58,7 +58,7 @@ function inRange(question: Question, range: string): boolean {
   return time >= Date.now() - 7 * 86400000;
 }
 
-export function AskPage({ onOpenEvent }: { onOpenEvent?: (eventId: number) => void }) {
+export function AskPage({ onOpenEvent, presented = true }: { onOpenEvent?: (eventId: number) => void; presented?: boolean }) {
   const [spaceId, setSpaceId] = useState<string | null>(null);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -103,42 +103,38 @@ export function AskPage({ onOpenEvent }: { onOpenEvent?: (eventId: number) => vo
   const visibleThreads = useMemo(() => threads.filter(item => inRange(item.latest, range)), [threads, range]);
   const threadBusy = asking || threadTurns.some(item => item.status === 'queued');
 
-  const polling = useRef(new Set<number>());
   const timedOut = useRef(new Set<number>());
   const queuedIds = threadTurns.filter(item => item.status === 'queued').map(item => item.id).join(',');
   useEffect(() => {
-    if (!spaceId || !queuedIds) return;
-    const ids = queuedIds.split(',').map(Number);
+    if (!presented || !spaceId || !queuedIds) return;
+    const timers = new Map<number, ReturnType<typeof setTimeout>>();
     let cancelled = false;
-    for (const questionId of ids) {
-      if (polling.current.has(questionId) || timedOut.current.has(questionId)) continue;
-      polling.current.add(questionId);
-      void (async () => {
-        try {
-          for (let attempt = 0; attempt < 90; attempt += 1) {
-            await new Promise(resolve => setTimeout(resolve, 2000));
-            if (cancelled) return;
-            const answer = await invoke<Question>('devify_question_detail', { spaceId, questionId });
-            if (cancelled) return;
-            setQuestions(current => current.map(item => item.id === answer.id ? answer : item));
-            if (answer.status !== 'queued') return;
-          }
-          if (!cancelled) {
-            timedOut.current.add(questionId);
-            setError(t("还没有返回回答，请稍后重试。"));
-            setQuestions(current => current.map(item => item.id === questionId && item.status === 'queued'
-              ? { ...item, status: 'failed', error: t("还没有返回回答，请稍后重试。") }
-              : item));
-          }
-        } catch (reason) {
-          if (!cancelled) setError(questionAnswerError(reason));
-        } finally {
-          polling.current.delete(questionId);
+    const poll = async (questionId: number, attempt: number) => {
+      if (cancelled) return;
+      try {
+        const answer = await invoke<Question>('devify_question_detail', { spaceId, questionId });
+        if (cancelled) return;
+        setQuestions(current => current.map(item => item.id === answer.id ? answer : item));
+        if (answer.status !== 'queued') return;
+        if (attempt < 90) {
+          timers.set(questionId, setTimeout(() => void poll(questionId, attempt + 1), 2000));
+        } else {
+          timedOut.current.add(questionId);
+          const message = t("还没有返回回答，请稍后重试。");
+          setError(message);
+          setQuestions(current => current.map(item => item.id === questionId && item.status === 'queued'
+            ? { ...item, status: 'failed', error: message }
+            : item));
         }
-      })();
+      } catch (reason) {
+        if (!cancelled) setError(questionAnswerError(reason));
+      }
+    };
+    for (const id of queuedIds.split(',').map(Number)) {
+      if (!timedOut.current.has(id)) void poll(id, 1);
     }
-    return () => { cancelled = true; ids.forEach(id => polling.current.delete(id)); };
-  }, [spaceId, queuedIds]);
+    return () => { cancelled = true; timers.forEach(timer => clearTimeout(timer)); };
+  }, [presented, spaceId, queuedIds]);
   useEffect(() => {
     const node = scrollRef.current;
     if (node) node.scrollTop = node.scrollHeight;

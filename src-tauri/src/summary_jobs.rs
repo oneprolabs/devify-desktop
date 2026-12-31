@@ -151,6 +151,9 @@ pub(crate) async fn summary_task_enqueue(
     engine: String,
     mut body: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if crate::app_exiting() {
+        return Err("应用正在退出。".into());
+    }
     if !body.is_object() { return Err("总结请求格式无效。".into()); }
     crate::cloud_summary::validate_source(&app, &space_id, &account_id, &username)?;
     if !matches!(engine.as_str(), "cloud" | "local") {
@@ -346,6 +349,9 @@ pub(crate) fn recover(data: &Path) -> Result<(), String> {
 }
 
 pub(crate) async fn tick(app: &AppHandle) {
+    if crate::app_exiting() {
+        return;
+    }
     let Ok(jobs) = current(app) else {
         return;
     };
@@ -368,6 +374,9 @@ pub(crate) async fn tick(app: &AppHandle) {
             }
             Err(_) => {} // Temporary network/auth failures preserve the remote job for reconciliation.
         }
+    }
+    if crate::app_exiting() {
+        return;
     }
     let Some(mut job) = jobs.into_iter().rev().find(|j| j.status == "queued") else {
         return;
