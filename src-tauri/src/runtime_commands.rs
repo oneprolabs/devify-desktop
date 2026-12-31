@@ -602,7 +602,6 @@ pub(super) fn emit_task_runtime(app: &AppHandle) {
 pub(super) fn publish_task_runtime(app: &AppHandle, data: &Path, value: &settings::AppSettings) {
     #[cfg(target_os = "macos")]
     {
-        crate::desktop_lifecycle::update_menu(app, data, value);
         if !crate::desktop_lifecycle::presented(app) {
             return;
         }
