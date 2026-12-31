@@ -382,6 +382,11 @@ impl DevifyRequest {
         self
     }
 
+    pub(crate) fn json_bytes(mut self, bytes: Vec<u8>) -> Self {
+        self.builder = self.builder.header(reqwest::header::CONTENT_TYPE, "application/json").body(bytes);
+        self
+    }
+
     pub fn query(mut self, query: &(impl serde::Serialize + ?Sized)) -> Self {
         self.builder = self.builder.query(query);
         self

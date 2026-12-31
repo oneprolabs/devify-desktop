@@ -74,6 +74,7 @@ let connectorInstall = installed;
 let backupRuntime = { paused: false };
 let failBackupRefresh = false;
 const mockedRequire = id => {
+  if (id.endsWith('/useListWindow')) return { useDebouncedValue: value => value, useListWindow: (_, count) => ({ start: 0, end: count, before: 0, after: 0 }) };
   if (id === 'react') return react;
   if (id === 'react/jsx-runtime') return jsx;
   if (id === '@tauri-apps/api/core') return { invoke: (...args) => invoke(...args), isTauri: () => true };
@@ -965,8 +966,8 @@ for (const hook of picker.hooks) hook?.cleanup?.();
 // The default V7 screen is the scope form. The table opens only on an explicit choice.
 const { WizardImportScope } = loadModule('../src/features/connectors/wizard/WizardImportScope.tsx');
 const scopeView = { hooks: [] }, scopeChanges = [];
-let clearedScopeIssue = 0;
-const scopeProps = { catalog: [{ username: 'd', is_group: false }, { username: 'g', is_group: true }], selected: new Set(['d', 'g']), loading: false, disabled: false, accountId: 'A', onScope: (...args) => scopeChanges.push(args), selectionIssue: null, onClearIssue: () => clearedScopeIssue++, children: jsx.jsx('table', { 'aria-label': 'custom table' }) };
+const allScopeChanges = [];
+const scopeProps = { catalog: [{ username: 'd', is_group: false }, { username: 'g', is_group: true }], selected: new Set(['d', 'g']), loading: false, disabled: false, accountId: 'A', onScope: (...args) => scopeChanges.push(args), onAll: select => allScopeChanges.push(select), children: jsx.jsx('table', { 'aria-label': 'custom table' }) };
 tree = render(scopeView, () => WizardImportScope(scopeProps));
 assert.ok(!elements(tree).some(node => node.type === 'table'), 'the default screen must not expand the custom table');
 assert.equal(find(tree, node => node.type === 'button' && node.props.children === '私聊').props['aria-pressed'], true);
@@ -980,16 +981,9 @@ find(tree, node => node.type === 'button' && node.props.children === '群聊').p
 tree = render(scopeView, () => WizardImportScope(scopeProps));
 assert.deepEqual(scopeChanges, [[true, false]]);
 assert.ok(!elements(tree).some(node => node.type === 'table'));
-scopeProps.selectionIssue = { attempted: 1001 };
-tree = render(scopeView, () => WizardImportScope(scopeProps));
-assert.equal(elements(tree).filter(node => node.props?.role === 'alert').length, 1, 'one contextual limit notice, without a second page-level error');
-const inlineIssue = find(tree, node => node.props?.role === 'alert');
-assert.ok(elements(inlineIssue).some(node => node.type === 'strong' && node.props.children === '本次选择未生效'));
-const clearBefore = clearedScopeIssue;
-find(inlineIssue, node => node.type === 'button' && node.props.children === '自定义选择').props.onClick();
-tree = render(scopeView, () => WizardImportScope(scopeProps));
-assert.ok(elements(tree).some(node => node.type === 'table'), 'the notice action opens the existing custom picker');
-assert.equal(clearedScopeIssue, clearBefore + 1);
+find(tree, node => node.type === 'button' && node.props.children === '全选全部会话').props.onClick();
+find(tree, node => node.type === 'button' && node.props.children === '取消全部选择').props.onClick();
+assert.deepEqual(allScopeChanges, [true, false]);
 for (const hook of scopeView.hooks) hook?.cleanup?.();
 
 // Scope controls change the real allowlist and preserve saved choices. Never write on entry.
@@ -1009,9 +1003,9 @@ const makeScopeView = async () => {
 };
 let scoped = await makeScopeView();
 let scopeControl = find(scoped.draw(), node => node.type?.name === 'WizardImportScope');
-assert.deepEqual([...scopeControl.props.selected], ['d', 'g']);
+assert.equal(scopeControl.props.selected.size, 0, 'first use requires explicit consent');
 assert.equal(scopeSaved.length, 0, 'default choices must not save until Next');
-scopeControl.props.onScope(true, false);
+scopeControl.props.onScope(false, true);
 tree = scoped.draw();
 assert.deepEqual([...find(tree, node => node.type?.name === 'WizardImportScope').props.selected], ['d']);
 find(tree, node => node.type === 'button' && node.props.children === '下一步').props.onClick(); await flush();
@@ -1022,20 +1016,41 @@ scoped = await makeScopeView();
 assert.deepEqual([...find(scoped.draw(), node => node.type?.name === 'WizardImportScope').props.selected], ['g'], 'revisiting must preserve the saved subset');
 for (const hook of scoped.view.hooks) hook?.cleanup?.();
 initialAllowlist = undefined;
-scopeCatalog = Array.from({ length: 1001 }, (_, i) => session(`s${i}`));
-scoped = await makeScopeView();
-scopeControl = find(scoped.draw(), node => node.type?.name === 'WizardImportScope');
-assert.equal(scopeControl.props.selected.size, 0, 'never silently truncate a larger catalog to the cap');
-scopeControl.props.onScope(false, true);
-tree = scoped.draw();
-assert.equal(find(tree, node => node.type?.name === 'WizardImportScope').props.selected.size, 0);
-assert.deepEqual(find(tree, node => node.type?.name === 'WizardImportScope').props.selectionIssue, { attempted: 1001 });
-assert.ok(!elements(tree).some(node => node.props?.className === 'error'), 'selection limits must not use the page-level save-failure banner');
-find(tree, node => node.type?.name === 'WizardImportScope').props.onClearIssue();
-tree = scoped.draw();
-assert.equal(find(tree, node => node.type?.name === 'WizardImportScope').props.selectionIssue, null);
-assert.equal(find(tree, node => node.type?.name === 'WizardImportScope').props.selected.size, 0, 'opening the picker must preserve the prior selection');
-for (const hook of scoped.view.hooks) hook?.cleanup?.();
+for (const count of [999, 1000, 1001, 3000, 5000, 10000, 30000]) {
+  for (const platform of ['wechat', 'whatsapp']) {
+    const account = platform === 'wechat' ? 'A' : '12345678@s.whatsapp.net';
+    scopeCatalog = Array.from({ length: count }, (_, i) => session(i === count - 1 ? 'needle' : `s${i}`));
+    const view = { hooks: [] }, draw = () => render(view, () => WhitelistSettings({ wizard: true, wizardSource: platform }));
+    const originalInvoke = invoke;
+    invoke = async (command, args) => {
+      if (command === 'chat_accounts') return [{ id: account, source: platform }];
+      return originalInvoke(command, args);
+    };
+    for (let i = 0; i < 4; i++) { draw(); await flush(); }
+    const scope = () => find(draw(), node => node.type?.name === 'WizardImportScope');
+    const picker = () => scope().props.children;
+    assert.equal(scope().props.selected.size, 0);
+    picker().props.onSearch('needle');
+    assert.equal(picker().props.items.length, 1);
+    picker().props.onBulk('select');
+    assert.deepEqual([...scope().props.selected], ['needle']);
+    scope().props.onAll(true);
+    assert.equal(scope().props.selected.size, count, 'all means the whole account, not the search');
+    picker().props.onBulk('invert');
+    assert.equal(scope().props.selected.has('needle'), false);
+    assert.equal(scope().props.selected.size, count - 1);
+    picker().props.onToggle('needle');
+    assert.equal(scope().props.selected.size, count);
+    find(draw(), node => node.type === 'button' && ['下一步', '保存并继续'].includes(node.props.children)).props.onClick();
+    await flush();
+    assert.equal(scopeSaved.at(-1).chat.allowed_usernames[account].length, count);
+    assert.equal(Object.keys(scopeSaved.at(-1).chat.initial_ranges[account]).length, count);
+    scope().props.onAll(false);
+    assert.equal(scope().props.selected.size, 0);
+    invoke = originalInvoke;
+    for (const hook of view.hooks) hook?.cleanup?.();
+  }
+}
 
 // Import management shares both editors, scopes accounts by platform, and keeps drafts
 // when changing platforms. Opening a page or changing platforms must never auto-save.

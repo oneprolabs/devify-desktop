@@ -89,7 +89,10 @@ export function ImportHistoryRange(p: Props) {
       {p.selected.length > 0 ? <details><summary><strong>{t("统一设置已选的")} {p.selected.length} {t("个会话")}</strong><span className="history-target-action">{t("查看会话名单")}<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m7 4 6 6-6 6"/></svg></span></summary>
         <HistoryTargetList sessions={p.selected} disabled={p.disabled} onChoose={id => { p.onFocus(id); p.onScope('single'); }}/>
       </details> : <strong>{t("统一设置已选的")} 0 {t("个会话")}</strong>}
-    </div> : <label className="history-session-select">{t("当前会话")}<select aria-label={t("选择要单独设置的会话")} value={p.selected.some(item => item.username === p.focused?.username) ? p.focused?.username : ''} disabled={p.disabled} onChange={event => p.onFocus(event.target.value)}>
+    </div> : p.selected.length > 100 ? <details className="history-targets">
+      <summary>{t("当前会话")} · {sessions[0]?.display ?? t("请选择已勾选的会话")}</summary>
+      <HistoryTargetList sessions={p.selected} disabled={p.disabled} onChoose={p.onFocus}/>
+    </details> : <label className="history-session-select">{t("当前会话")}<select aria-label={t("选择要单独设置的会话")} value={p.selected.some(item => item.username === p.focused?.username) ? p.focused?.username : ''} disabled={p.disabled} onChange={event => p.onFocus(event.target.value)}>
       <option value="" disabled>{t("请选择已勾选的会话")}</option>{p.selected.map(item => <option key={item.username} value={item.username}>{item.display}</option>)}
     </select></label>}
     {sessions.length > targets.length && <p className="help history-progress-note"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.25"/><path d="M10 9v5m0-8v.5"/></svg><span>{sessions.length - targets.length} {t("个会话已有备份进度，将继续同步新增消息，不重新上传历史记录。")}</span></p>}

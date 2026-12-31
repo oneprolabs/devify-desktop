@@ -6,7 +6,7 @@ type Session = { username: string; is_group: boolean };
 type Props = {
   catalog: Session[]; selected: Set<string>; loading: boolean; disabled: boolean; accountId: string;
   onScope: (group: boolean, select: boolean) => void; children: ReactNode;
-  selectionIssue: { attempted: number } | null; onClearIssue: () => void;
+  onAll: (select: boolean) => void;
   sourceName?: string;
 };
 
@@ -21,21 +21,23 @@ export function WizardImportScope(p: Props) {
   const source = p.sourceName ?? t("微信");
   const privateOn = direct.length > 0 && privateCount === direct.length;
   const groupOn = groups.length > 0 && groupCount === groups.length;
-  const openCustom = () => { setCustom(true); p.onClearIssue(); };
   return <div className="wizard-import-scope">
     <div className="wizard-scope-row">
-      <div className="wizard-scope-label"><span>{t("导入范围")}</span><small>{!p.loading && p.catalog.length > 1000 && !p.selectionIssue ? t("每个账号最多导入 1000 个会话，请通过「自定义」筛选和选择。") : t("私聊和群聊可同时选择。选「自定义」可批量设置或逐个设置。")}</small></div>
+      <div className="wizard-scope-label"><span>{t("导入范围")}</span><small>{t("私聊和群聊可同时选择。选「自定义」可批量设置或逐个设置。")}</small></div>
       <div className="wizard-scope-pills" role="group" aria-label={t("导入范围")}>
         <button type="button" aria-pressed={privateOn} disabled={p.disabled || p.loading || !direct.length} onClick={() => { p.onScope(false, !privateOn); setCustom(false); }}>{t("私聊")}</button>
         <button type="button" aria-pressed={groupOn} disabled={p.disabled || p.loading || !groups.length} onClick={() => { p.onScope(true, !groupOn); setCustom(false); }}>{t("群聊")}</button>
-        <button type="button" aria-pressed={custom} aria-expanded={custom} disabled={p.disabled || p.loading} onClick={() => { if (custom) setCustom(false); else openCustom(); }}>{t("自定义")}</button>
+        <button type="button" aria-pressed={custom} aria-expanded={custom} disabled={p.disabled || p.loading} onClick={() => setCustom(!custom)}>{t("自定义")}</button>
       </div>
     </div>
-    {p.selectionIssue && <div className="wizard-scope-warning" role="alert">
-      <div><strong>{t("本次选择未生效")}</strong><p>{tf("最多可导入 1000 个会话，本次选择了 {0} 个。已保留原来的 {1} 个会话。", p.selectionIssue.attempted, privateCount + groupCount)}</p></div>
-      <button type="button" disabled={p.disabled || p.loading} onClick={openCustom}>{t("自定义选择")}</button>
-    </div>}
-      <div className="wizard-scope-row"><span>{t("预计导入")}</span><span className="wizard-scope-value" role="status">{p.loading ? t("正在读取会话…") : tf("{0} 个会话（私聊 {1} · 群聊 {2}）", privateCount + groupCount, privateCount, groupCount)}</span></div>
+      <div className="wizard-scope-row"><span>{t("预计导入")}</span><span className="wizard-scope-value" role="status">{p.loading ? t("正在读取会话…") : tf("{0} 个会话（私聊 {1} · 群聊 {2}）", p.selected.size, privateCount, groupCount)}</span></div>
+      <div className="wizard-scope-row">
+        <div className="wizard-scope-label"><span>{t("当前账号的全部会话")}</span><small>{t("不受搜索和类型筛选影响。历史记录会在后台分批备份。")}</small></div>
+        <div className="wizard-scope-pills">
+          <button type="button" disabled={p.disabled || p.loading || !p.catalog.length} onClick={() => p.onAll(true)}>{t("全选全部会话")}</button>
+          <button type="button" disabled={p.disabled || p.loading || !p.selected.size} onClick={() => p.onAll(false)}>{t("取消全部选择")}</button>
+        </div>
+      </div>
       <div className="wizard-scope-row">
         <div className="wizard-scope-label"><span>{t("新增的私聊和群聊")}</span><small>{t("新会话需在「导入管理」中手动选择。")}</small></div>
         <div className="wizard-scope-pills" role="group" aria-label={t("新增会话的导入方式")}>

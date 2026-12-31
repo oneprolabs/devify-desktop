@@ -8,13 +8,14 @@ import { errorText, nativeErrorCode } from '../../shared/i18n/errorText';
 import { syncWechatForRefresh, type WechatRefreshIssue } from '../connectors/wechat/refresh';
 import { ChatEventsPane, type EventItem } from './ChatEventsPane';
 import { SidebarResizeHandle } from '../../shared/ui/SidebarResizeHandle';
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useDebouncedValue, useListWindow } from '../../shared/ui/useListWindow';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { desktopInvoke as invoke } from '../../shared/api/desktopInvoke';
 import { EvidenceDrawer, type EvidenceTarget } from '../../shared/ui/EvidenceDrawer';
 import WeChatLocal from './local-reader/WeChatLocal';
-import type { MessageItem, SessionItem } from './local-reader/nativeTypes';
+import type { MessageItem } from './local-reader/nativeTypes';
 import { ConversationSummary } from './summary/ConversationSummary';
 import type { SummaryMessage } from './summary/summaryInput';
 import { WhitelistSettings } from '../settings/Settings';
@@ -24,29 +25,25 @@ import { syncFeedback, type SyncBatchStatus } from '../backup/syncFeedback';
 import { requestFeedback } from '../../shared/api/desktopInvoke';
 import { currentAccount as pickAccount, type ChatAccount } from '../connectors/connectorDetect';
 import { useTaskRuntime } from '../tasks/taskRuntime';
+import { usePendingSessions, type Session, type UploadState } from './usePendingSessions';
+import { useSessionSearch } from './useSessionSearch';
 
-type Session = SessionItem & { community?: { id: string; name: string; is_parent: boolean } | null };
-type OwnedSession = Session & { accountId: string; source: string; previewFromMessages?: boolean };
-type Settings = { sync?: { enabled?: boolean }; backup?: { mode?: string }; active_account_id?: string; connectors?: { wechat_enabled?: boolean; whatsapp_enabled?: boolean }; chat?: { sync_interval_seconds?: number; allowed_usernames?: Record<string, string[]> }; devify?: { active_space_id?: string | null; base_url?: string }; upload_queue?: Array<{ status?: string }> };
+type OwnedSession = Session & { accountId: string; source: string; previewFromMessages?: boolean; pendingBadge?: UploadState };
+type Settings = { sync?: { enabled?: boolean }; backup?: { mode?: string }; active_account_id?: string; user_settings_revision?: number; connectors?: { wechat_enabled?: boolean; whatsapp_enabled?: boolean }; chat?: { sync_interval_seconds?: number; allowed_usernames?: Record<string, string[]> }; devify?: { active_space_id?: string | null; base_url?: string }; upload_queue?: Array<{ status?: string }> };
 type SyncResult = { uploaded: number; message_count: number; batch_ids?: number[]; error?: string | null };
 type Page<T> = { list?: T[]; pagination?: { total?: number; next?: unknown } };
 type CloudConversation = { id: number; platform: string; source_namespace: string; source_conversation_id: string };
 type Avatar = { username: string; data_url: string };
-// Rust decides this from the newest local message and the newest uploaded position, so a
-// failed upload or new local records cannot be hidden behind a queue status.
-type UploadState = { username: string; state: 'pending' | 'local' | 'synced' | 'processing' | 'failed' | 'history_failed' | 'unknown'; new_messages: number };
 
 type View = 'events' | 'raw' | 'summary';
 type Filter = 'all' | 'pending';
-type SessionPage = { account: ChatAccount; offset: number; exhausted: boolean };
+type SessionPage = { account: ChatAccount; offset: number; exhausted: boolean; pageToken: string };
 type PlatformMemory = { session: OwnedSession | null; scrollTop: number; query: string; filter: Filter };
-const needsBackup = (item: UploadState) => ['pending', 'local', 'failed', 'history_failed'].includes(item.state);
 const sessionKey = (accountId: string, username: string) => JSON.stringify([accountId, username]);
 const SESSION_PAGE_SIZE = 50;
 const SESSION_REFRESH_BATCH_SIZE = 100;
 const WECHAT_BUSY_RETRY_DELAYS = [1_000, 2_000, 4_000];
-// shortcut: chat_sessions clamps larger offsets, revisit when the native API supports deeper paging.
-const MAX_SESSION_OFFSET = 1000;
+const SESSION_ROW_HEIGHT = 86;
 const UPLOAD_STATE_BATCH_SIZE = 200;
 
 function orderedSessions(rows: OwnedSession[]) {
@@ -59,7 +56,8 @@ function orderedSessions(rows: OwnedSession[]) {
       unique.set(key, row);
     }
   }
-  return [...unique.values()].sort((a, b) => (b.last_time ?? 0) - (a.last_time ?? 0));
+  return [...unique.values()].sort((a, b) => (b.last_time ?? 0) - (a.last_time ?? 0)
+    || a.accountId.localeCompare(b.accountId) || a.username.localeCompare(b.username));
 }
 
 function keepReadablePreview(row: OwnedSession, previous: OwnedSession) {
@@ -78,9 +76,14 @@ const timeLabel = (value?: number | null) => {
 export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupStarted, onOpenData, onRecoverWechatKeys, wechatRecovery, onOpenWhitelist, onNewUpload, onOpenTasks, onSchedule, onOpenAccount, onOpenEvent, onAddPlatform, onSignInAgain, authRecheckError }: { visible?: boolean; startFirstBackup?: boolean; onFirstBackupStarted?: () => void; onOpenData: () => void; onRecoverWechatKeys: (accountId: string) => void; wechatRecovery?: { accountId: string } | null; onOpenWhitelist: () => void; onNewUpload: () => void; onOpenTasks: () => void; onSchedule: () => void; onOpenAccount: () => void; onOpenEvent?: (eventId: number) => void; onAddPlatform?: () => void; onSignInAgain?: () => void; authRecheckError?: string }) {
   const runtime = useTaskRuntime();
   const configuredKey = JSON.stringify(runtime.sources?.filter(source => source.setup_complete).map(source => source.account_id).sort() ?? null);
+  const confirmedKey = JSON.stringify(runtime.sources?.map(source => [source.account_id, source.config_revision]).sort());
+  const connectionScope = useMemo(() => ({}), [runtime.context, visible, configuredKey, confirmedKey]);
+  const [loadedConnectionScope, setLoadedConnectionScope] = useState<object>();
   const [view, setView] = useState<View>('raw');
   const [addingSession, setAddingSession] = useState(false);
   const [filter, setFilter] = useState<Filter>('all');
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
   const [connectedAccounts, setConnectedAccounts] = useState<ChatAccount[]>([]);
   const [activeSource, setActiveSource] = useState('');
   const activeSourceRef = useRef(activeSource);
@@ -90,6 +93,8 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   const pageAnchor = useRef<{ source: string; key: string; top: number } | null>(null);
   const [seenActivity, setSeenActivity] = useState<Record<string, number>>({});
   const [query, setQuery] = useState('');
+  const [searchRefresh, setSearchRefresh] = useState(0);
+  const appliedQuery = useDebouncedValue(query);
   const [detailQueries, setDetailQueries] = useState<Partial<Record<View, string>>>({});
   const [searchAdvance, setSearchAdvance] = useState(0);
   const detailQuery = detailQueries[view] ?? '';
@@ -122,7 +127,8 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   const [settings, setSettings] = useState<Settings | null>(null);
   const accountId = selectedSession?.accountId ?? null;
   const sourceLabel = selectedSession?.source === 'whatsapp' ? 'WhatsApp' : t("微信");
-  const [uploadStates, setUploadStates] = useState<Record<string, UploadState>>({});
+  const backupScope = useMemo(() => ({}), [runtime.context, confirmedKey, settings?.devify?.base_url, settings?.devify?.active_space_id, settings?.user_settings_revision]);
+  const [uploadStates, setUploadStates] = useState<{ owner: object; badges: Record<string, UploadState> }>();
   const [syncing, setSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState('');
   const [syncNoticeError, setSyncNoticeError] = useState(false);
@@ -159,20 +165,20 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
   const [loadingSource, setLoadingSource] = useState<string | null>(null);
   const sessionOffsets = useRef(new Map<string, SessionPage>());
   const activeOffsets = [...sessionOffsets.current.values()].filter(entry => (entry.account.source ?? 'wechat') === activeSource);
-  const hasMoreSessions = activeOffsets.some(entry => !entry.exhausted && entry.offset <= MAX_SESSION_OFFSET);
-  const sessionLimitReached = activeOffsets.some(entry => !entry.exhausted && entry.offset > MAX_SESSION_OFFSET);
+  const hasMoreSessions = activeOffsets.some(entry => !entry.exhausted);
   const moreLock = useRef(false);
+  const pauseAutoPage = useRef(new Set<string>());
 
   const rememberPageAnchor = useCallback((source: string) => {
     const list = sessionList.current;
-    if (activeSourceRef.current !== source || !list?.scrollTop) return;
+    if (filterRef.current !== 'all' || activeSourceRef.current !== source || !list?.scrollTop) return;
     const top = list.getBoundingClientRect().top;
     const anchor = [...list.querySelectorAll<HTMLElement>('[data-session-key]')].find(node => node.getBoundingClientRect().bottom > top);
     if (anchor) pageAnchor.current = { source, key: anchor.dataset.sessionKey!, top: anchor.getBoundingClientRect().top };
   }, []);
 
   const load = useCallback(async (refresh?: { scope: object; isCurrent: () => boolean; wechatAccountId?: string; preservePages: boolean }) => {
-    if (!isTauri()) return;
+    if (!isTauri() || !visible) return;
     const configured: string[] | null = JSON.parse(configuredKey);
     if (!configured) return;
     const generation = ++loadGeneration.current;
@@ -193,23 +199,24 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
         const account = accounts.find(item => item.id === refresh.wechatAccountId);
         if (!account) { reportError(t("微信聊天记录未能刷新")); return; }
         const previous = sessionOffsets.current.get(account.id);
-        const lastLoadedOffset = previous ? previous.offset - (previous.exhausted ? 0 : SESSION_PAGE_SIZE) : 0;
         const source = account.source ?? 'wechat';
+        const refreshHeadOnly = (previous?.offset ?? 0) > SESSION_REFRESH_BATCH_SIZE;
         const rows: OwnedSession[] = [];
+        const pageToken = crypto.randomUUID();
         let offset = 0;
         let exhausted = false;
-        // Re-read the loaded window so rows moving between offset pages do not leave a gap.
-        const windowSize = Math.min(lastLoadedOffset, MAX_SESSION_OFFSET) + SESSION_PAGE_SIZE;
+        // A large list keeps its frozen continuation. Refresh the head without
+        // walking the older loaded pages or restarting their activity order.
+        const windowSize = Math.min(SESSION_REFRESH_BATCH_SIZE, Math.max(previous?.offset ?? 0, SESSION_PAGE_SIZE));
         do {
           const limit = Math.min(SESSION_REFRESH_BATCH_SIZE, windowSize - offset);
-          const page = await invoke<Session[]>('chat_sessions', { accountId: account.id, limit, offset });
+          const page = await invoke<Session[]>('chat_sessions', { accountId: account.id, limit, offset, ...(!refreshHeadOnly && { pageToken }) });
           if (!isCurrent()) return;
           rows.push(...page.map(row => ({ ...row, accountId: account.id, source })));
           exhausted = page.length < limit;
-          // Keep the cursor in normal page increments, including a partially filled final page.
-          offset += Math.floor(page.length / SESSION_PAGE_SIZE) * SESSION_PAGE_SIZE;
+          offset += page.length;
         } while (!exhausted && offset < windowSize);
-        sessionOffsets.current.set(account.id, { account, offset, exhausted });
+        if (!refreshHeadOnly) sessionOffsets.current.set(account.id, { account, offset, exhausted, pageToken });
         rememberPageAnchor(source);
         const selected = selectedSessionRef.current;
         setSessions(current => {
@@ -217,7 +224,8 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
             ? current.find(row => row.accountId === account.id && row.username === selected.username && row.previewFromMessages)
             : undefined;
           const refreshed = previous ? rows.map(row => row.username === previous.username ? keepReadablePreview(row, previous) : row) : rows;
-          return orderedSessions([...current.filter(row => row.accountId !== account.id), ...refreshed]);
+          const retained = refreshHeadOnly ? current : current.filter(row => row.accountId !== account.id);
+          return orderedSessions([...retained, ...refreshed]);
         });
         setSelectedSession(current => current?.accountId === account.id
           ? rows.find(row => row.username === current.username) ?? current : current);
@@ -226,7 +234,10 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
         return true;
       }
 
-      const results = await Promise.allSettled(accounts.map(async item => ({ account: item, sessions: await invoke<Session[]>('chat_sessions', { accountId: item.id, limit: SESSION_PAGE_SIZE }) })));
+      const results = await Promise.allSettled(accounts.map(async account => {
+        const pageToken = crypto.randomUUID();
+        return { account, pageToken, sessions: await invoke<Session[]>('chat_sessions', { accountId: account.id, limit: SESSION_PAGE_SIZE, pageToken }) };
+      }));
       if (!isCurrent()) return;
       // A source can disappear between sync and the session read. Keep the loaded history.
       if (refresh?.wechatAccountId && !results.some(result => result.status === 'fulfilled' && result.value.account.id === refresh.wechatAccountId)) {
@@ -238,6 +249,8 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
       const failed = results.flatMap((result, index) => result.status === 'rejected' ? [accounts[index].source === 'whatsapp' ? 'WhatsApp' : t("微信")] : []);
       setSettings(stored);
       setConnectedAccounts(accounts);
+      setLoadedConnectionScope(connectionScope);
+      pauseAutoPage.current.clear();
       const selected = selectedSessionRef.current;
       const canKeepSelected = selected && accounts.some(account => account.id === selected.accountId)
         && stored.chat?.allowed_usernames?.[selected.accountId]?.includes(selected.username);
@@ -259,9 +272,9 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
       setActiveSource(source);
       sessionOffsets.current = new Map(results.flatMap(result => {
         if (result.status === 'rejected') return [];
-        const { account, sessions } = result.value;
+        const { account, sessions, pageToken } = result.value;
         const exhausted = sessions.length < SESSION_PAGE_SIZE;
-        return [[account.id, { account, offset: exhausted ? 0 : SESSION_PAGE_SIZE, exhausted }] as const];
+        return [[account.id, { account, offset: sessions.length, exhausted, pageToken }] as const];
       }));
       setSelectedSession(current => {
         const remembered = current?.source === source ? current : platformMemory.current.get(source)?.session;
@@ -277,7 +290,8 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
       return true;
     } catch (reason) { if (isCurrent()) reportError(String(reason)); }
     finally { if (generation === loadGeneration.current) setLoadingScope(null); }
-  }, [configuredKey, rememberPageAnchor]);
+  }, [visible, connectionScope, configuredKey, rememberPageAnchor]);
+  useLayoutEffect(() => () => { loadGeneration.current += 1; }, [connectionScope]);
   useEffect(() => {
     const configured: string[] = JSON.parse(configuredKey) ?? [];
     setConnectedAccounts(current => current.filter(account => configured.includes(account.id)));
@@ -285,8 +299,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
     setSelectedSession(current => current && configured.includes(current.accountId) ? current : null);
     for (const id of sessionOffsets.current.keys()) if (!configured.includes(id)) sessionOffsets.current.delete(id);
     if (visible) void load();
-    return () => { loadGeneration.current += 1; };
-  }, [load, visible]);
+  }, [configuredKey, load, visible]);
 
   const refreshAccount = connectedAccounts.find(account => account.id === accountId)
     ?? pickAccount(connectedAccounts.filter(account => (account.source ?? 'wechat') === activeSource), settings?.active_account_id);
@@ -391,26 +404,47 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
     if (!visible || loading || moreLock.current || (refreshAccountId && refreshLocks.current.has(refreshAccountId))) return;
     moreLock.current = true; setLoadingScope('global'); setMoreSessionsErrors(current => ({ ...current, [source]: '' })); setLoadingSource(source);
     const generation = ++loadGeneration.current;
+    const isCurrent = () => generation === loadGeneration.current && activeSourceRef.current === source;
     try {
-      // Page only this platform, reading at most 50 rows per account in sequence.
       const added: OwnedSession[] = [];
-      const pages: Array<{ entry: SessionPage; count: number }> = [];
+      const pages = new Map<string, SessionPage>();
+      const restarted = new Set<string>();
       for (const [id, entry] of sessionOffsets.current) {
-        if ((entry.account.source ?? 'wechat') !== source || entry.exhausted || entry.offset > MAX_SESSION_OFFSET) continue;
-        const rows = await invoke<Session[]>('chat_sessions', { accountId: id, limit: SESSION_PAGE_SIZE, offset: entry.offset });
-        if (generation !== loadGeneration.current) return;
-        added.push(...rows.map(row => ({ ...row, accountId: id, source: entry.account.source ?? 'wechat' })));
-        pages.push({ entry, count: rows.length });
+        if ((entry.account.source ?? 'wechat') !== source || entry.exhausted) continue;
+        let { offset, pageToken } = entry;
+        let limit = SESSION_PAGE_SIZE;
+        let rows: Session[];
+        try {
+          rows = await invoke<Session[]>('chat_sessions', { accountId: id, limit, offset, pageToken });
+        } catch (reason) {
+          if (!isCurrent()) return;
+          if (nativeErrorCode(reason) !== 'SESSION_PAGE_EXPIRED') throw reason;
+          // Rebuild a bounded prefix, not every loaded page, and leave the reader open.
+          offset = 0;
+          limit = SESSION_REFRESH_BATCH_SIZE;
+          pageToken = crypto.randomUUID();
+          rows = await invoke<Session[]>('chat_sessions', { accountId: id, limit, offset, pageToken });
+          restarted.add(id);
+        }
+        if (!isCurrent()) return;
+        added.push(...rows.map(row => ({ ...row, accountId: id, source })));
+        pages.set(id, { account: entry.account, offset: offset + rows.length, exhausted: rows.length < limit, pageToken });
       }
       // Commit offsets only after the whole page succeeds, so a retry cannot skip rows.
-      for (const { entry, count } of pages) {
-        // A short page proves exhaustion; a full page at the cap does not.
-        if (count < SESSION_PAGE_SIZE) entry.exhausted = true;
-        else entry.offset += SESSION_PAGE_SIZE;
-      }
+      for (const [id, page] of pages) sessionOffsets.current.set(id, page);
+      // Clamping scroll to the rebuilt prefix must not trigger another automatic recovery.
+      if (restarted.size) pauseAutoPage.current.add(source);
+      else pauseAutoPage.current.delete(source);
       rememberPageAnchor(source);
-      setSessions(current => orderedSessions([...current, ...added]));
-    } catch (reason) { if (generation === loadGeneration.current) setMoreSessionsErrors(current => ({ ...current, [source]: String(reason) })); }
+      setSessions(current => {
+        if (!restarted.size) return orderedSessions([...current, ...added]);
+        const selected = selectedSessionRef.current;
+        const preview = current.find(row => row.accountId === selected?.accountId && row.username === selected?.username && row.previewFromMessages);
+        return orderedSessions([...current.filter(row => !restarted.has(row.accountId)), ...added.map(row =>
+          preview && restarted.has(row.accountId) && row.accountId === preview.accountId && row.username === preview.username
+            ? keepReadablePreview(row, preview) : row)]);
+      });
+    } catch (reason) { if (isCurrent()) setMoreSessionsErrors(current => ({ ...current, [source]: String(reason) })); }
     finally { moreLock.current = false; if (generation === loadGeneration.current) { setLoadingScope(null); setLoadingSource(null); } }
   };
 
@@ -469,30 +503,61 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
     const node = [...sessionList.current.querySelectorAll<HTMLElement>('[data-session-key]')].find(item => item.dataset.sessionKey === anchor.key);
     if (node) sessionList.current.scrollTop += node.getBoundingClientRect().top - anchor.top;
   }, [sessions, activeSource]);
-  const pendingSessions = useMemo(() => new Set(platformSessions.filter(session => {
-    const state = uploadStates[sessionKey(session.accountId, session.username)];
-    return state && needsBackup(state);
-  }).map(session => sessionKey(session.accountId, session.username))), [platformSessions, uploadStates]);
-  const pendingCount = pendingSessions.size;
   const activeUploads = useMemo(() => (settings?.upload_queue ?? []).filter(job => job.status != null && ['queued', 'running', 'processing', 'uploading'].includes(job.status)), [settings]);
-
-  useEffect(() => { setUploadStates({}); }, [settings?.devify?.base_url, settings?.devify?.active_space_id]);
+  const pendingFilter = filter === 'pending';
+  const pendingAccounts = JSON.stringify([...new Set(connectedAccounts.filter(account => (account.source ?? 'wechat') === activeSource).map(account => account.id))].sort());
+  const pendingScope = useMemo(() => {
+    const accounts: string[] = JSON.parse(pendingAccounts);
+    return { accounts, enabled: isTauri() && visible && !!runtime.context && loadedConnectionScope === connectionScope && accounts.length > 0 };
+  }, [pendingAccounts, activeSource, visible, runtime.context, connectionScope, loadedConnectionScope, settings?.active_account_id, backupScope]);
+  const pending = usePendingSessions(pendingScope, pendingFilter ? appliedQuery.trim() : null,
+    pendingFilter && query.trim() !== appliedQuery.trim(), runtime.revision, eventRefresh,
+    Boolean(runtime.running || activeUploads.length || syncing || syncNoticePending));
+  const searchAccounts = useMemo(() => connectedAccounts.filter(account => (account.source ?? 'wechat') === activeSource), [connectedAccounts, activeSource]);
+  const keyword = appliedQuery.trim();
+  const searching = !pendingFilter && !!query.trim();
+  const waitingSearch = searching && query.trim() !== keyword;
+  const search = useSessionSearch(searchAccounts, keyword, searching && !waitingSearch && visible
+    && loadedConnectionScope === connectionScope, connectionScope, searchRefresh);
+  const visibleSessions = useMemo(() => {
+    if (pendingFilter) return orderedSessions(pending.rows.map(({ accountId, session, badge }) => ({ ...session, accountId, source: activeSource, pendingBadge: badge })));
+    if (searching) return waitingSearch ? [] : orderedSessions(search.rows);
+    return platformSessions;
+  }, [platformSessions, searching, waitingSearch, search.rows, pendingFilter, pending.rows, activeSource]);
+  const rows = useListWindow(sessionList, visibleSessions.length, SESSION_ROW_HEIGHT);
+  const badgeSessions = useMemo(() => {
+    if (pendingFilter || loadedConnectionScope !== connectionScope) return [];
+    if (searching) return visibleSessions.slice(rows.start, rows.end);
+    if (platformSessions.length <= UPLOAD_STATE_BATCH_SIZE) return platformSessions;
+    // Bound repeated deep reads to the current viewport and the newly loaded
+    // page, keeping earlier confirmed badges rather than rereading all pages.
+    const near = Math.min(rows.start, platformSessions.length - 1);
+    const seen = new Map<string, OwnedSession>();
+    for (const item of [...platformSessions.slice(near, near + SESSION_PAGE_SIZE), ...platformSessions.slice(-SESSION_PAGE_SIZE)]) {
+      seen.set(sessionKey(item.accountId, item.username), item);
+    }
+    return [...seen.values()];
+  }, [platformSessions, visibleSessions, rows.start, rows.end, searching, pendingFilter, loadedConnectionScope, connectionScope]);
 
   // Read badges only for the displayed platform. A slow scan cannot overlap another
   // scan or commit after a platform/account/space change.
   const uploadStateReading = useRef(false);
   const [badgeRetry, setBadgeRetry] = useState(0);
-  const uploadStateScope = JSON.stringify([visible, settings?.devify?.base_url, settings?.devify?.active_space_id, activeSource, platformSessions.map(item => sessionKey(item.accountId, item.username))]);
-  const currentUploadStateScope = useRef(uploadStateScope);
-  currentUploadStateScope.current = uploadStateScope;
+  const badgeKeys = JSON.stringify(badgeSessions.map(item => sessionKey(item.accountId, item.username)));
+  const uploadStateScope = useMemo(() => ({}), [visible, backupScope, connectionScope, activeSource, pendingFilter, badgeKeys]);
+  const currentUploadStateScope = useRef<object>();
+  useLayoutEffect(() => {
+    currentUploadStateScope.current = uploadStateScope;
+    return () => { currentUploadStateScope.current = undefined; };
+  }, [uploadStateScope]);
   const refreshUploadState = useCallback(async () => {
-    if (!visible || !isTauri() || !platformSessions.length || uploadStateReading.current) return;
+    if (!visible || !isTauri() || !badgeSessions.length || uploadStateReading.current || currentUploadStateScope.current !== uploadStateScope) return;
     uploadStateReading.current = true;
     const scope = uploadStateScope;
     try {
       const next: Record<string, UploadState> = {};
-      for (const id of new Set(platformSessions.map(item => item.accountId))) {
-        const usernames = platformSessions.filter(session => session.accountId === id).map(session => session.username);
+      for (const id of new Set(badgeSessions.map(item => item.accountId))) {
+        const usernames = badgeSessions.filter(session => session.accountId === id).map(session => session.username);
         for (let i = 0; i < usernames.length; i += UPLOAD_STATE_BATCH_SIZE) {
           const items = await invoke<UploadState[]>('wechat_upload_state', { accountId: id, usernames: usernames.slice(i, i + UPLOAD_STATE_BATCH_SIZE) });
           if (currentUploadStateScope.current !== scope) return;
@@ -500,24 +565,34 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
         }
       }
       if (currentUploadStateScope.current === scope) setUploadStates(current => {
-        const retained = new Set(sessions.map(session => sessionKey(session.accountId, session.username)));
-        const merged = Object.fromEntries(Object.entries(current).filter(([key]) => retained.has(key)));
-        for (const session of platformSessions) delete merged[sessionKey(session.accountId, session.username)];
-        return { ...merged, ...next };
+        const retained = new Set([...sessions, ...visibleSessions].map(session => sessionKey(session.accountId, session.username)));
+        const merged = Object.fromEntries(Object.entries(current?.owner === backupScope ? current.badges : {}).filter(([key]) => retained.has(key)));
+        for (const session of badgeSessions) delete merged[sessionKey(session.accountId, session.username)];
+        return { owner: backupScope, badges: { ...merged, ...next } };
       });
     } catch { /* retain last-confirmed badges on read failure */ }
     finally {
       uploadStateReading.current = false;
       // A new platform may have become visible while this scan was in flight.
-      if (currentUploadStateScope.current !== scope) setBadgeRetry(value => value + 1);
+      if (currentUploadStateScope.current && currentUploadStateScope.current !== scope) setBadgeRetry(value => value + 1);
     }
-  }, [visible, sessions, platformSessions, uploadStateScope]);
+  }, [visible, sessions, visibleSessions, badgeSessions, backupScope, uploadStateScope]);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || pendingFilter) return;
     void refreshUploadState();
     const timer = window.setInterval(() => void refreshUploadState(), activeUploads.length || syncNoticePending ? 5000 : 60000);
     return () => window.clearInterval(timer);
-  }, [visible, refreshUploadState, activeUploads.length, syncNoticePending, badgeRetry]);
+  }, [visible, pendingFilter, refreshUploadState, activeUploads.length, syncNoticePending, badgeRetry]);
+
+  const resetListScroll = () => {
+    if (sessionList.current) sessionList.current.scrollTop = 0;
+    rows.measure();
+  };
+  const selectFilter = (next: Filter) => {
+    if (next === filter) return;
+    resetListScroll();
+    setFilter(next);
+  };
 
   const selectPlatform = (source: string) => {
     if (source === activeSource) return;
@@ -533,7 +608,10 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
     setQuery(previous?.query ?? ''); setFilter(previous?.filter ?? 'all');
   };
   useEffect(() => {
-    if (sessionList.current) sessionList.current.scrollTop = platformMemory.current.get(activeSource)?.scrollTop ?? 0;
+    if (sessionList.current) {
+      sessionList.current.scrollTop = platformMemory.current.get(activeSource)?.scrollTop ?? 0;
+      rows.measure();
+    }
   }, [activeSource]);
   const latestActivity = Math.max(0, platformSessions[0]?.last_time ?? 0);
   useEffect(() => {
@@ -561,6 +639,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
         : result.message_count
           ? ids.length ? tf("已提交 {0} 条记录，等待服务端处理。", result.message_count) : tf("已提交 {0} 条记录，请在任务中查看状态。", result.message_count)
           : t("没有需要提交的新记录。"));
+      pending.refresh();
       await refreshUploadState();
     } catch (reason) {
       const confirmation = /^SYNC_SCOPE_CONFIRM:([a-f0-9]{64})$/.exec(String(reason));
@@ -604,6 +683,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
           const failed = batches.find(batch => ['failed', 'cancelled'].includes(batch.status));
           setSyncNotice(status === 'unknown' ? t("暂时无法确认服务端处理状态，请查看任务。") : failed?.error_message ? tf("服务端处理未完成：{0}", errorText(failed.error_message)) : t("服务端处理未完成，请查看任务。"));
         }
+        pending.refresh();
       } catch {
         if (!active) return;
         setSyncBatchIds([]); setSyncNoticePending(false); setSyncNoticeError(true);
@@ -612,7 +692,7 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
     };
     void poll();
     return () => { active = false; if (timer !== undefined) window.clearTimeout(timer); };
-  }, [syncBatchIds, refreshUploadState]);
+  }, [syncBatchIds, refreshUploadState, pending.refresh]);
 
   useEffect(() => {
     if (syncing || syncNoticePending || syncNoticeError || !syncNotice) return;
@@ -620,10 +700,6 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
     return () => window.clearTimeout(timer);
   }, [syncing, syncNoticePending, syncNoticeError, syncNotice]);
 
-  const visibleSessions = useMemo(() => {
-    const keyword = query.trim().toLowerCase();
-    return platformSessions.filter(session => (!keyword || `${session.display} ${session.username}`.toLowerCase().includes(keyword)) && (filter === 'all' || pendingSessions.has(sessionKey(session.accountId, session.username))));
-  }, [platformSessions, query, filter, pendingSessions]);
   const scopedEvents = eventsScope === eventScope ? events : [];
   const scopedEventCount = eventCount?.scope === eventScope ? eventCount.total : null;
 
@@ -636,7 +712,8 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
 
   const conversation = selectedSession?.display ?? platforms.find(platform => platform.id === activeSource)?.label ?? t("聊天");
   const sessionMeta = (session: OwnedSession) => {
-    const state = uploadStates[sessionKey(session.accountId, session.username)];
+    const state = pendingFilter ? session.pendingBadge : uploadStates?.owner === backupScope
+      ? uploadStates.badges[sessionKey(session.accountId, session.username)] : undefined;
     if (state?.state === 'pending') return { text: state.new_messages ? tf("本机新增待上传 · {0} 条", state.new_messages) : t("本机新增待上传"), tone: 'pending' };
     if (state?.state === 'local') return { text: t("待首次备份"), tone: 'pending' };
     if (state?.state === 'processing') return { text: t("已提交 · 等待服务端处理"), tone: 'pending' };
@@ -645,43 +722,67 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
     if (state?.state === 'synced') return { text: t("已同步 · 最近确认"), tone: 'synced' };
     return { text: t("同步状态待确认"), tone: 'local' };
   };
+  const { pendingCount, selectedCount } = pending;
+  const overviewLabel = !activeSource
+    ? tf("{0} 个会话", platformSessions.length)
+    : pending.complete
+      ? tf("{0} 个会话 · {1} 个待传", selectedCount, pendingCount)
+      : [selectedCount === undefined ? '' : tf("{0} 个会话", selectedCount),
+          pending.readFailed ? t("待传统计暂不可用")
+            : pendingCount === undefined ? t("正在检查待传会话…")
+            : tf("已发现 {0} 个待传 · 检查中", pendingCount),
+        ].filter(Boolean).join(' · ');
+  const listLoading = pendingFilter ? pending.loading || (!pendingScope.enabled && loading) : searching ? waitingSearch || search.loading : loading;
+  const listHasMore = pendingFilter ? pending.hasMore : searching ? search.hasMore : hasMoreSessions;
+  const moreError = pendingFilter
+    ? pending.moreFailed ? t("无法读取更多待传会话。") : ''
+    : searching ? search.error : moreSessionsErrors[activeSource];
+  const loadNextPage = pendingFilter ? pending.loadMore : searching ? search.loadMore : () => { void loadMoreSessions(activeSource); };
 
   return <div className="chat-workbench">
     <aside className="chat-workbench-sidebar">
       <header className="chat-workbench-sidebar-head">
         <h1>{t("聊天")}</h1>
         <div className="chat-workbench-header-actions"><button type="button" className="chat-workbench-add" onClick={() => setAddingSession(true)} aria-label={t("添加会话")} title={t("添加会话")}><span aria-hidden="true">＋</span></button></div>
-        <p>{loading && !sessions.length ? t("正在读取会话…") : tf("{0} 个会话 · {1} 个待传", platformSessions.length, pendingCount)}</p>
+        <p role="status">{loading && !activeSource ? t("正在读取会话…") : overviewLabel}</p>
       </header>
       <ChatPlatformBar platforms={platforms} selected={activeSource} onSelect={selectPlatform} onAddPlatform={onAddPlatform} visible={visible}/>
-      <input className="chat-workbench-search" value={query} onChange={event => setQuery(event.target.value)} placeholder={t("搜索会话")}/>
+      <input className="chat-workbench-search" value={query} onChange={event => {
+        if (event.target.value.trim() !== query.trim()) resetListScroll();
+        setQuery(event.target.value);
+      }} placeholder={t("搜索会话")}/>
       <div className="chat-workbench-filters">
-        <button type="button" className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>{t("全部")} <small>{platformSessions.length}</small></button>
-        <button type="button" className={filter === 'pending' ? 'active' : ''} onClick={() => setFilter('pending')}>{t("待传")} <small>{pendingCount}</small></button>
+        <button type="button" className={!pendingFilter ? 'active' : ''} aria-pressed={!pendingFilter} onClick={() => selectFilter('all')}>{t("全部")} <small>{selectedCount ?? platformSessions.length}</small></button>
+        <button type="button" className={pendingFilter ? 'active' : ''} aria-pressed={pendingFilter} onClick={() => selectFilter('pending')}>{t("待传")} <small>{pendingCount === undefined || pending.readFailed ? '—' : `${pendingCount}${pending.complete ? '' : '+'}`}</small></button>
       </div>
-      <div className="chat-workbench-session-label"><span>{t("会话 ·")} {visibleSessions.length}</span><span className="chat-workbench-list-tools">{refreshing || busyAttempts > 0 ? <span role="status">{t("正在刷新…")}</span> : t("按最后更新")} <button type="button" className="chat-workbench-refresh" onClick={() => void refreshSessions()} disabled={loading || refreshing} aria-label={t("刷新会话")} title={t("刷新会话")}>↻</button></span></div>
-      <div className="chat-workbench-sessions" ref={sessionList} aria-busy={loading} onScroll={event => {
+      <div className="chat-workbench-session-label"><span>{t("会话 ·")} {visibleSessions.length}</span><span className="chat-workbench-list-tools">{refreshing || busyAttempts > 0 ? <span role="status">{t("正在刷新…")}</span> : t("按最后更新")} <button type="button" className="chat-workbench-refresh" onClick={() => { setSearchRefresh(value => value + 1); void refreshSessions(); }} disabled={loading || refreshing} aria-label={t("刷新会话")} title={t("刷新会话")}>↻</button></span></div>
+      <div className="chat-workbench-sessions" ref={sessionList} aria-busy={listLoading} onScroll={event => {
+        rows.measure();
         const list = event.currentTarget;
-        if (!visible || !hasMoreSessions || loading || refreshing) return;
+        if (!visible || !listHasMore || listLoading || moreError || (!pendingFilter && (refreshing || pauseAutoPage.current.has(activeSource)))) return;
         const viewport = list.getBoundingClientRect();
-        for (const marker of list.querySelectorAll<HTMLElement>('[data-more-source]')) {
-          const source = marker.dataset.moreSource!;
+        const marker = list.querySelectorAll<HTMLElement>('[data-more-source]')[0];
+        if (marker?.dataset.moreSource === activeSource) {
           const bounds = marker.getBoundingClientRect();
-          if (source === activeSource && !moreSessionsErrors[source] && bounds.top <= viewport.bottom + 160 && bounds.bottom >= viewport.top) { void loadMoreSessions(source); break; }
+          if (bounds.top <= viewport.bottom + 160 && bounds.bottom >= viewport.top) loadNextPage();
         }
       }}>
-        {loading && !sessions.length && <LoadingSkeleton label={t("正在加载会话")} />}
-        {currentLoadError && <p className="chat-workbench-load-error" role="alert">
+        {listLoading && !(pendingFilter ? visibleSessions.length : sessions.length) && <LoadingSkeleton label={t("正在加载会话")} />}
+        {currentLoadError && (!pendingFilter || !pendingScope.enabled) && <p className="chat-workbench-load-error" role="alert">
           {errorText(currentLoadError.message)} <button type="button" disabled={loading || refreshing} onClick={retryLoad}>{t("重试")}</button>
         </p>}
+        {pending.readFailed && <p className="chat-workbench-load-error" role="alert">
+          {t("无法读取待传概览。")} <button type="button" disabled={pending.loading} onClick={pending.refresh}>{t("重试")}</button>
+        </p>}
         <div className="chat-workbench-source-section" key={activeSource}>
-            {visibleSessions.map((session, index) => {
+            <div aria-hidden="true" style={{ height: rows.before }} />
+            {visibleSessions.slice(rows.start, rows.end).map((session, index) => {
               const key = sessionKey(session.accountId, session.username);
-              const previous = visibleSessions[index - 1];
+              const previous = visibleSessions[rows.start + index - 1];
               const community = session.community;
               const showCommunity = community && (previous?.accountId !== session.accountId || previous?.community?.id !== community.id);
               const meta = sessionMeta(session);
-              return <Fragment key={key}>
+              return <div key={key} className="chat-workbench-windowed-row" style={{ height: SESSION_ROW_HEIGHT }}>
                 {showCommunity && <div className="chat-workbench-community-label">{community.name} {t("· 社区")}</div>}
                 <button type="button" data-session-key={key} className={`chat-workbench-session${selectedSession?.accountId === session.accountId && selectedSession?.username === session.username ? ' selected' : ''}`} onClick={() => setSelectedSession(session)}>
                   <span className="chat-workbench-avatar">
@@ -694,17 +795,23 @@ export function ChatWorkbench({ visible = true, startFirstBackup, onFirstBackupS
                     <em className={meta.tone}>{meta.text}</em>
                   </span>
                 </button>
-              </Fragment>;
+              </div>;
             })}
-            {hasMoreSessions && <div className="chat-workbench-source-more" data-more-source={activeSource}>
-              {loadingSource === activeSource && <p className="chat-workbench-empty" role="status">{t('正在读取会话…')}</p>}
-              {moreSessionsErrors[activeSource] && <p className="chat-workbench-load-error" role="alert">{errorText(moreSessionsErrors[activeSource])} <button type="button" disabled={loading || refreshing} onClick={() => void loadMoreSessions(activeSource)}>{t('重试')}</button></p>}
-              {!loading && !moreSessionsErrors[activeSource] && <button type="button" className="connector-quiet" disabled={refreshing} onClick={() => void loadMoreSessions(activeSource)}>{t('加载更多会话')}</button>}
+            <div aria-hidden="true" style={{ height: rows.after }} />
+            {listHasMore && <div className="chat-workbench-source-more" data-more-source={activeSource}>
+              {(pendingFilter ? pending.loading : loadingSource === activeSource) && <p className="chat-workbench-empty" role="status">{t('正在读取会话…')}</p>}
+              {moreError && <p className="chat-workbench-load-error" role="alert">{errorText(moreError)} <button type="button" disabled={listLoading || (!pendingFilter && refreshing)} onClick={loadNextPage}>{t('重试')}</button></p>}
+              {!listLoading && !moreError && <button type="button" className="connector-quiet" disabled={!pendingFilter && refreshing} onClick={loadNextPage}>{t('加载更多会话')}</button>}
             </div>}
           </div>
-        {!loading && !refreshing && !currentLoadError && !hasMoreSessions && (sessionLimitReached || visibleSessions.length
-          ? <p className="chat-workbench-empty" role="status">{sessionLimitReached ? t("已达到会话读取上限，可能还有更早的会话。") : t("已到列表末尾。")}</p>
-          : <p className="chat-workbench-empty">{t("没有符合条件的会话。")}</p>)}
+        {!listLoading && !listHasMore && (pendingFilter ? !pending.readFailed && (pendingScope.enabled || !currentLoadError) : !refreshing && !currentLoadError) && (
+          pendingFilter && pendingScope.enabled && !pending.complete
+            ? <p className="chat-workbench-empty" role="status">{visibleSessions.length
+              ? t("仍在检查其他会话。") : t("暂未找到符合条件的待传会话，仍在检查。")}</p>
+            : visibleSessions.length
+              ? <p className="chat-workbench-empty" role="status">{t("已到列表末尾。")}</p>
+              : <p className="chat-workbench-empty">{t("没有符合条件的会话。")}</p>
+        )}
       </div>
       <SidebarResizeHandle/>
     </aside>

@@ -5,7 +5,7 @@
 //! caller gets an explicit error instead of fabricated data.
 
 use md5::{Digest, Md5};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -16,6 +16,7 @@ use chrono::{Local, TimeZone};
 use super::app_message::AppMessage;
 
 pub(crate) mod audit;
+pub(crate) mod pending;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionItem {
@@ -797,6 +798,42 @@ pub fn sessions_filtered(
 }
 
 pub fn sessions_page(cache:&Path,allowed_usernames:Option<&HashSet<String>>,limit:Option<usize>,offset:usize)->Result<Vec<SessionItem>,String>{
+    read_sessions(cache, allowed_usernames, limit, offset, false)
+}
+
+pub fn session_catalog(cache: &Path) -> Result<Vec<SessionItem>, String> {
+    read_sessions(cache, None, None, 0, true)
+}
+
+pub(crate) fn backup_heads(cache: &Path, selected: &[String]) -> Result<HashMap<String, crate::chat::backup_heads::BackupHead>, String> {
+    use crate::chat::backup_heads::BackupHead;
+    let db = open_readonly(&cache.join("session/session.db"))?;
+    let table = table_like(&tables(&db), "session").ok_or("没有会话摘要表。")?;
+    let cols = columns(&db, &table);
+    let name = pick(&cols, &["username", "user_name"]).ok_or("会话摘要缺少会话标识。")?;
+    let time = pick(&cols, &["last_timestamp", "sort_timestamp", "last_time", "timestamp"]).ok_or("会话摘要缺少活动时间。")?;
+    let expr = |names: &[&str]| pick(&cols, names).map(quote).unwrap_or_else(|| "NULL".into());
+    let local_id = expr(&["last_msg_local_id", "last_local_id"]);
+    let unread = expr(&["unread_count"]);
+    let preview = expr(&["summary", "digest", "last_msg_content"]);
+    let sql = format!("SELECT {},{}, {local_id}, {unread}, substr(CAST({preview} AS BLOB),1,128) FROM {}", quote(name), quote(time), quote(&table));
+    let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let selected: HashSet<_> = selected.iter().map(String::as_str).collect();
+    let mut heads = HashMap::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let name: String = row.get(0).map_err(|e| e.to_string())?;
+        if !selected.contains(name.as_str()) { continue; }
+        let time: i64 = row.get(1).unwrap_or(0);
+        let time = if time > 1_000_000_000_000 { time / 1000 } else { time };
+        let head = BackupHead::new(time, row.get(2).ok(), row.get(3).ok(), row.get_ref(4).ok().and_then(|v| v.as_blob().ok()).unwrap_or_default());
+        let entry = heads.entry(name).or_insert(head);
+        if (head.time, head.local_id) > (entry.time, entry.local_id) { *entry = head; }
+    }
+    Ok(heads)
+}
+
+fn read_sessions(cache:&Path,allowed_usernames:Option<&HashSet<String>>,limit:Option<usize>,offset:usize,catalog:bool)->Result<Vec<SessionItem>,String>{
     let path = cache.join("session").join("session.db");
     if !path.exists() {
         return Err("WECHAT_SESSION_DB_MISSING: 未找到解密后的 session.db，请先完成解密。".into());
@@ -813,8 +850,8 @@ pub fn sessions_page(cache:&Path,allowed_usernames:Option<&HashSet<String>>,limi
         &["last_timestamp", "sort_timestamp", "last_time", "timestamp"],
     );
     let name_col = pick(&cols, &["nick_name", "nickname", "display_name", "remark"]);
-    let summary_col = pick(&cols, &["summary", "digest", "last_msg_content"]);
-    let unread_col = pick(&cols, &["unread_count"]);
+    let summary_col = (!catalog).then(|| pick(&cols, &["summary", "digest", "last_msg_content"])).flatten();
+    let unread_col = (!catalog).then(|| pick(&cols, &["unread_count"])).flatten();
 
     let expr = |column: Option<&str>| column.map(quote).unwrap_or_else(|| "NULL".to_string());
     let select = format!(
@@ -851,7 +888,7 @@ pub fn sessions_page(cache:&Path,allowed_usernames:Option<&HashSet<String>>,limi
     let rows=rows.collect::<Result<Vec<_>,_>>().map_err(|e|format!("读取会话失败：{e}"))?;
     let wanted:HashSet<_>=rows.iter().map(|r|r.0.clone()).collect();
     let names = contacts_for(cache,Some(&wanted));
-    let member_counts = group_member_counts_for(cache,Some(&wanted));
+    let member_counts = if catalog { HashMap::new() } else { group_member_counts_for(cache,Some(&wanted)) };
     let mut items: Vec<SessionItem> = rows
         .into_iter()
         .filter(|(username, ..)| {
@@ -1464,17 +1501,19 @@ pub fn latest_position(cache: &Path, username: &str) -> Result<Option<(i64, i64)
     let table = format!("Msg_{}", md5_hex(username));
     let mut newest: Option<(i64, i64)> = None;
     let mut found_table = false;
-    for shard in message_shards(cache) {
-        let Ok(conn) = open_readonly(&shard) else {
-            continue;
-        };
-        if !tables(&conn).iter().any(|t| t == &table) {
+    for shard in upload_message_shards(cache)? {
+        let conn = open_readonly(&shard)?;
+        let present = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [&table], |row| row.get::<_, bool>(0),
+        ).map_err(|e| format!("读取备份分片失败：{e}"))?;
+        if !present {
             continue;
         }
         found_table = true;
         let cols = columns(&conn, &table);
         let Some(create_time) = pick(&cols, &["create_time", "createTime", "timestamp"]) else {
-            continue;
+            return Err("备份消息库缺少时间字段，请检查本机记录后重试。".into());
         };
         let local = pick(&cols, &["local_id", "localId", "id"]).unwrap_or("rowid");
         let sql = format!(
@@ -1486,14 +1525,10 @@ pub fn latest_position(cache: &Path, username: &str) -> Result<Option<(i64, i64)
             quote(create_time),
             quote(local)
         );
-        let Ok(row) = conn.query_row(&sql, [], |row| {
+        let row = conn.query_row(&sql, [], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        }) else {
-            continue;
-        };
-        if newest.map_or(true, |current| (row.0, row.1) > current) {
-            newest = Some(row);
-        }
+        }).optional().map_err(|e| format!("读取备份消息位置失败：{e}"))?;
+        newest = newest.max(row);
     }
     if !found_table {
         return Err(format!(

@@ -161,3 +161,26 @@ fn removed_whatsapp_chat_does_not_block_other_backups() {
     assert!(page.0.is_empty());
     assert!(page.1.is_none());
 }
+
+#[test]
+fn whatsapp_tail_can_plan_incremental_messages_after_restart() {
+    let fixture = WhatsappBackupFixture::new();
+    let at = november(23);
+    let names: Vec<_> = (0..30000).map(|i| format!("{i:05}@g.us")).collect();
+    let wanted = [names[1000].clone(), names[29999].clone()];
+    let state = crate::large_scope_tests::large_scope(&fixture.owner, names, at);
+    let revision = settings::load(&fixture.data).unwrap().settings_revision;
+    settings::save(&fixture.data, &settings::AppSettings { settings_revision: revision, ..state }).unwrap();
+    for (i, name) in wanted.iter().enumerate() {
+        let pk = i as i64 + 3;
+        fixture.db.execute("INSERT INTO ZWACHATSESSION VALUES(?1,?2,'Synthetic',0,NULL,0)", rusqlite::params![pk, name]).unwrap();
+        fixture.db.execute("INSERT INTO ZWAMESSAGE VALUES(?1,?2,0,0,?3,'synthetic','new',NULL,?4)", rusqlite::params![pk, pk, at - 978307200, format!("test-{pk}")]).unwrap();
+    }
+    let reopened = settings::load(&fixture.data).unwrap();
+    assert_eq!(config_runtime::upload_names(&reopened, &fixture.owner).count(), 30000);
+    let job = plan_automatic_batch(&fixture.data, &reopened, &fixture.owner, &wanted).unwrap().unwrap();
+    let selected = &job.scope.as_ref().unwrap().message_selection;
+    assert_eq!(selected[&wanted[0]][0].local_id, 3);
+    assert_eq!(selected[&wanted[1]][0].local_id, 4);
+    assert_eq!(reopened.sync.cursors[&fixture.owner.account_id][&wanted[1]].local_id, 1);
+}

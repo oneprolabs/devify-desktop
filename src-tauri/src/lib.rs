@@ -47,6 +47,7 @@ pub mod perm;
 pub mod settings;
 mod task_store;
 mod config_runtime;
+mod config_transport;
 mod local_scope;
 mod upload_archive;
 mod instance_lock;
@@ -72,6 +73,9 @@ mod update_gate;
 #[cfg(test)]
 #[path = "tests/runtime.rs"]
 mod runtime_tests;
+#[cfg(test)]
+#[path = "tests/large_scope.rs"]
+mod large_scope_tests;
 #[cfg(test)]
 #[path = "tests/reconcile_owner.rs"]
 mod reconcile_owner_tests;
@@ -355,9 +359,9 @@ static AUTH_START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 const UPLOAD_ABORTED_MESSAGE: &str = "已退出登录，上传已取消。";
 
 fn shared_backup_changed(before: &settings::AppSettings, after: &settings::AppSettings) -> bool {
-    before.sync.enabled != after.sync.enabled
+    config_runtime::backup_enabled(before) != config_runtime::backup_enabled(after)
         || before.chat.sync_interval_seconds != after.chat.sync_interval_seconds
-        || serde_json::to_value(&before.backup).ok() != serde_json::to_value(&after.backup).ok()
+        || before.backup != after.backup
 }
 
 fn account_backup_changed(
@@ -371,8 +375,11 @@ fn account_backup_changed(
         before.connectors.wechat_enabled != after.connectors.wechat_enabled
     };
     connector_changed
-        || config_runtime::payload(before, account, false)
-            != config_runtime::payload(after, account, false)
+        || shared_backup_changed(before, after)
+        || before.chat.allowed_usernames.get(account) != after.chat.allowed_usernames.get(account)
+        || before.chat.initial_ranges.get(account) != after.chat.initial_ranges.get(account)
+        || before.runtime.sources.get(account).and_then(|s| s.backup_enabled)
+            != after.runtime.sources.get(account).and_then(|s| s.backup_enabled)
 }
 
 fn invalidate_unsent_backups(before: &settings::AppSettings, value: &mut settings::AppSettings) {
@@ -2289,9 +2296,9 @@ fn validate_upload_scope(
     }
     let allowed = settings.chat.allowed_usernames.get(account_id);
     if usernames.is_empty()
-        || usernames
-            .iter()
-            .any(|name| !allowed.is_some_and(|list| list.contains(name)))
+        || !allowed.is_some_and(|list| {
+            config_runtime::contains_all(list.iter().map(String::as_str), usernames)
+        })
     {
         return Err("上传范围包含不在当前白名单中的会话。".into());
     }
@@ -2639,6 +2646,7 @@ async fn devify_upload_selected(
         covered: BTreeMap::new(),
         initial_baselines,
         initial_chunks: BTreeMap::new(),
+        initial_policies: BTreeMap::new(),
         sync_advance: false,
         continue_sync: false,
         continuation_manual: None,
@@ -2802,7 +2810,7 @@ async fn verified_upload_identity(data: &Path, account_id: &str, space_id: &str)
     static VERIFY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static CACHE: std::sync::Mutex<Option<(PathBuf,String,String,i64,String,std::time::Instant)>> = std::sync::Mutex::new(None);
     let _single=VERIFY.lock().await;
-    let value=settings::load(data)?;
+    let value=settings::load_shared(data)?;
     let base_url=upload_list_base_url(&value,space_id)?;
     let token=devify_access_token_async(data,&base_url).await?;
     let device_id=cloud_retry_device_id(&value.devify.device_id,&token)?;
@@ -2817,7 +2825,7 @@ async fn verified_upload_identity(data: &Path, account_id: &str, space_id: &str)
         user_id
     };
     let owner=settings::UploadOwner {base_url,space_id:space_id.into(),account_id:account_id.into(),user_id,device_id};
-    validate_owner_state(&settings::load(data)?,&owner,&token)?;
+    validate_owner_state(settings::load_shared(data)?.as_ref(),&owner,&token)?;
     if desktop_credentials::load(data,&owner.base_url)?.access!=token {return Err("登录状态已改变。".into());}
     Ok((owner,token))
 }
@@ -2853,12 +2861,16 @@ fn validate_owned_job(settings: &settings::AppSettings, job: &settings::UploadJo
     if !task_runtime::wechat_repair::allowed(settings, owner, job) {
         return Err("补传范围、备份时段或授权已改变。".into());
     }
-    validate_upload_scope(settings, &owner.account_id, &owner.space_id, &scope.usernames)
+    validate_upload_scope(settings, &owner.account_id, &owner.space_id, &scope.usernames)?;
+    if job.initial_policy_changed(settings) || !config_runtime::upload_scope_confirmed(settings, owner, &scope.usernames) {
+        return Err("服务端尚未确认此会话的备份范围。".into());
+    }
+    Ok(())
 }
 
 fn validate_live_owned_job(data: &Path, job_id: &str, owner: &settings::UploadOwner,
     token: &str, scope: &settings::UploadScope) -> Result<(), String> {
-    let settings = settings::load(data)?;
+    let settings = settings::load_shared(data)?;
     let job = settings.upload_queue.iter().find(|job| job.id == job_id)
         .ok_or("找不到原始上传任务。")?;
     if desktop_credentials::load(data, &owner.base_url)?.access != token {
@@ -2886,6 +2898,13 @@ fn validate_cloud_retry_context(
     }
     validate_upload_scope(settings, &auth.account_id, &auth.space_id, &auth.scope.usernames)
         .map_err(|_| invalid())?;
+    let owner = settings::UploadOwner {
+        account_id: auth.account_id.clone(), space_id: auth.space_id.clone(), base_url: auth.base_url.clone(),
+        device_id: auth.device_id.clone(), user_id: auth.user_id,
+    };
+    if job.initial_policy_changed(settings) || !config_runtime::upload_scope_confirmed(settings, &owner, &auth.scope.usernames) {
+        return Err(invalid());
+    }
     let scope = job.retry_scope(settings).map_err(|_| invalid())?;
     if scope.usernames != auth.scope.usernames || scope.since != auth.scope.since
         || scope.until != auth.scope.until || scope.base_url != auth.scope.base_url
@@ -3187,7 +3206,7 @@ async fn devify_upload_wechat(
         return Err("请至少选择一个会话。".into());
     }
     let upload_epoch_at_start = upload_epoch();
-    if settings::load(&app_data(&app))?.runtime.paused {return Err("后台任务已暂停。".into());}
+    if settings::load_shared(&app_data(&app))?.runtime.paused {return Err("后台任务已暂停。".into());}
     let whatsapp_source = whatsapp::is_account(&account_id);
     let allowed = if whatsapp_source {
         whatsapp_allowed_usernames(&app, &account_id)?
@@ -3199,7 +3218,7 @@ async fn devify_upload_wechat(
     }
     trace.advance("upload_identity");
     let (owner, token) = verified_upload_identity(&data, &account_id, &space_id).await?;
-    let current_settings = settings::load(&data)?;
+    let current_settings = settings::load_shared(&data)?;
     let job_snapshot = current_settings.upload_queue.iter().find(|job| job.id == job_id)
         .ok_or("找不到原始上传任务。")?;
     let scope = job_snapshot.scope.clone().ok_or("找不到原始上传范围。")?;
@@ -3356,7 +3375,7 @@ async fn devify_upload_wechat(
             )
         },
     )?;
-    let settings = settings::load(&data)?;
+    let settings = settings::load_shared(&data)?;
     if expected_base_url.as_deref().is_some_and(|url| {
         !settings::same_service_url(url, &settings.devify.base_url)
     }) {
@@ -3398,7 +3417,7 @@ async fn devify_upload_wechat(
     {
     let _archive_guard=upload_archive::lock()?;
     upload_archive::save(&data,&digest,&body)?;
-    if matches!(trigger,UploadTrigger::Scheduled) && !config_runtime::ready(&settings::load(&data)?,&owner) {return Err("备份配置正在更新，稍后会自动继续。".into());}
+    if matches!(trigger,UploadTrigger::Scheduled) && !config_runtime::ready(settings::load_shared(&data)?.as_ref(),&owner) {return Err("备份配置正在更新，稍后会自动继续。".into());}
     // Record the exact ZIP and the possibility of a sent request *before* POST. If the
     // response is lost, the unknown batch cannot be blindly created a second time.
     if upload_aborted(upload_epoch_at_start) { return Err(UPLOAD_ABORTED_MESSAGE.into()); }
@@ -3454,6 +3473,9 @@ async fn devify_upload_wechat(
     }
     let retry_request = request.try_clone().ok_or("无法准备创建批次请求。")?;
     trace.advance("upload_create_batch");
+    if matches!(trigger, UploadTrigger::Scheduled) {
+        config_transport::ensure_upload_backoff(&data, &owner)?;
+    }
     let first = request.send_traced(&data, diagnostics::Module::Upload).await;
     let retry_create = match &first {
         Err(error) => error.is_timeout() || error.is_connect(),
@@ -3471,6 +3493,9 @@ async fn devify_upload_wechat(
         first
     }.map_err(|error| devify_network_message("创建上传批次失败", &error))?;
     if !created.status().is_success() {
+        if created.status().as_u16() == 429 && matches!(trigger, UploadTrigger::Scheduled) {
+            config_transport::record_upload_backpressure(&data, &owner, &token, created.headers())?;
+        }
         return Err(devify_status_message("创建上传批次失败", created.status()));
     }
     let payload: serde_json::Value = created
@@ -3487,10 +3512,17 @@ async fn devify_upload_wechat(
         return Err("服务端返回了不同的上传批次，已取消上传。".into());
     }
     // Save the server ID and package coverage before any subsequent network request.
-    // A failed save leaves the original digest and key available for recovery.
+    // Retain this receipt even if selection was revoked during POST; the bound
+    // batch can then be reconciled/canceled without ever sending its archive.
     settings::update(&data, |current| {
         let job = current.upload_queue.iter().find(|item| item.id == job_id).ok_or("找不到上传任务。")?;
-        validate_owned_job(current, job, &owner, &token, &scope)?;
+        validate_owner_state(current, &owner, &token)?;
+        if desktop_credentials::load(&data, &owner.base_url)?.access != token
+            || job.owner.as_ref() != Some(&owner) || job.scope.as_ref() != Some(&scope)
+            || !job.matches_create_package(&key, &digest)
+        {
+            return Err("本机批次标识已改变。".into());
+        }
         if job.batch_id.is_some_and(|saved| saved != batch_id) { return Err("本机批次标识已改变。".into()); }
         let job = current.upload_queue.iter_mut().find(|item| item.id == job_id).ok_or("找不到上传任务。")?;
         job.batch_id = Some(batch_id);
@@ -4501,6 +4533,8 @@ async fn sign_out_local_session(data: &Path) -> Result<Option<(String, desktop_c
     // fails its compare-and-set even when the lease could not be drained in time.
     desktop_credentials::clear_with_identity_lock(data)?;
     drop(identity);
+    chat::session_pages::clear(data);
+    commands::chat::pending::clear(data);
     settings::update(data,|s|{s.runtime.logout_pending=false;Ok(())})?;
     Ok(base.and_then(|base| stored.map(|credentials| (base, credentials))))
 }
@@ -4890,6 +4924,14 @@ fn apply_completed_uploads(value: &mut settings::AppSettings) {
             job.continue_sync = false;
         }
         for (username, chunk) in std::mem::take(&mut job.initial_chunks) {
+            // The server's completion is still valid evidence of ingestion.
+            // Do not let the old first-history checkpoint skip a newly expanded
+            // history range or overwrite a newer partial position.
+            if job.initial_policies.get(&username).is_some_and(|original| original.as_ref()
+                != value.chat.initial_ranges.get(&job.account_id).and_then(|ranges| ranges.get(&username)))
+            {
+                continue;
+            }
             if chunk.final_chunk {
                 let cursors = value.sync.cursors.entry(job.account_id.clone()).or_default();
                 let replace = cursors.get(&username).map_or(true, |old| (chunk.baseline.time, chunk.baseline.local_id) > (old.time, old.local_id)
@@ -5292,6 +5334,9 @@ async fn reconcile_owned_job(data: &Path, owner: &settings::UploadOwner, token: 
             (Ok(_), false) => (Outcome::Skipped, "no_progress_applied"),
         };
         let _ = flow::record(data, "upload_progress", "background", &id, outcome, reason, None);
+        if update.is_ok() && applied && snapshot.continuation_manual == Some(false) {
+            TASK_WAKE.notify_one();
+        }
     }
     update.map(|_| ())
 }
@@ -5358,6 +5403,7 @@ fn sync_job(
         covered: BTreeMap::new(),
         initial_baselines: BTreeMap::new(),
         initial_chunks: BTreeMap::new(),
+        initial_policies: BTreeMap::new(),
         sync_advance: false,
         continue_sync: false,
         continuation_manual: None,
@@ -5403,13 +5449,14 @@ async fn devify_sync_now(app: AppHandle, scope_confirmation: Option<String>) -> 
     let data=app_data(&app);let value=settings::load(&data)?;
     let owner=config_runtime::local_owner(&data,&value,&value.active_account_id)?;
     if !config_runtime::ready(&value,&owner) {return Err("请先完成连接设置；若已暂停，请在任务中继续备份。".into());}
-    settings::update(&data,|s|{if let Some(source)=s.runtime.sources.get_mut(&owner.account_id) {source.last_run_at=None;source.scan_remaining=0;}Ok(())})?;
+    settings::update(&data,|s|{if let Some(source)=s.runtime.sources.get_mut(&owner.account_id) {source.last_run_at=None;source.last_full_scan_at=None;source.scan_remaining=0;}Ok(())})?;
     TASK_WAKE.notify_one();
     Ok(ChatSyncSummary {status:"queued".into(),uploaded:0,skipped:0,message_count:0,batch_ids:Vec::new(),error:None})
 }
 
 
 static TASK_WAKE:tokio::sync::Notify=tokio::sync::Notify::const_new();
+static BACKUP_STATUS_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[derive(Serialize)]
 struct AppSettingsView {
@@ -5436,9 +5483,14 @@ async fn app_settings_save(
     app: AppHandle,
     mut value: settings::AppSettings,
 ) -> Result<settings::AppSettings, String> {
+    settings::validate(&value)?;
+    let data = app_data(&app);
+    config_transport::preflight(&data, &value).await?;
     let mut stopped_backup = false;
+    let mut revoked = false;
+    let mut changed_accounts = HashSet::new();
     let mut context_changed = false;
-    let saved = settings::update(&app_data(&app), |stored| {
+    let saved = settings::update(&data, |stored| {
         if value.user_settings_revision != stored.user_settings_revision {
             return Err("SETTINGS_CONFLICT: 设置已在其他位置更改，请重新加载后重试。".into());
         }
@@ -5459,9 +5511,20 @@ async fn app_settings_save(
         stopped_backup = config_runtime::backup_enabled(stored) && !sync_enabled;
         value.sync = stored.sync.clone();
         config_runtime::set_backup_enabled(&mut value, sync_enabled);
+        for (account, old_names) in &stored.chat.allowed_usernames {
+            let names = value.chat.allowed_usernames.get(account);
+            if names != Some(old_names) {
+                let names: HashSet<_> = names.into_iter().flatten().collect();
+                revoked |= old_names.iter().any(|name| !names.contains(name));
+            }
+        }
+        changed_accounts.extend(value.chat.allowed_usernames.keys().chain(stored.chat.allowed_usernames.keys())
+            .filter(|account| account_backup_changed(stored, &value, account)).cloned());
+        // Saving an unchanged selection is also an explicit retry of that source.
+        changed_accounts.insert(value.active_account_id.clone());
         for (account,ranges) in &value.chat.initial_ranges {
             if let Some(progress)=value.sync.initial_progress.get_mut(account) {
-                progress.retain(|name,_|serde_json::to_value(ranges.get(name)).ok()==serde_json::to_value(stored.chat.initial_ranges.get(account).and_then(|r|r.get(name))).ok());
+                progress.retain(|name,_| ranges.get(name) == stored.chat.initial_ranges.get(account).and_then(|r|r.get(name)));
             }
         }
         invalidate_unsent_backups(stored, &mut value);
@@ -5473,19 +5536,33 @@ async fn app_settings_save(
         value.automation.last_schedule_sync_at = stored.automation.last_schedule_sync_at.clone();
         value.automation.last_schedule_signature = stored.automation.last_schedule_signature.clone();
         value.automation.last_schedule_error = stored.automation.last_schedule_error.clone();
+        let restrictive = config_transport::restricts_consent(stored, &value);
         *stored = value;
-        config_runtime::enqueue_current_sources(&app_data(&app), stored, stopped_backup)?;
+        config_runtime::enqueue_current_sources(&app_data(&app), stored, restrictive)?;
         Ok(())
     })?;
     if context_changed {
         summary_config::refresh_in_background(&app);
     }
-    if stopped_backup { abort_in_flight_uploads(); }
+    if stopped_backup || revoked { abort_in_flight_uploads(); }
+    TASK_WAKE.notify_one();
     emit_task_runtime(&app);
     if build_flavor::DEVELOPMENT { let _ = app.emit("development-service-changed", saved.devify.base_url.clone()); }
-    if let Err(error)=flush_config_outbox(&app).await {return Err(format!("设置已在本地保存，等待同步：{error}"));}
-    config_runtime::activate_profile(&app_data(&app))?;
-    let saved=settings::load(&app_data(&app)).unwrap_or(saved);
+    let committed_revision = saved.user_settings_revision;
+    let result = flush_config_outbox(&app).await;
+    config_runtime::activate_profile(&data)?;
+    let saved = settings::load(&data).unwrap_or(saved);
+    if saved.user_settings_revision != committed_revision {
+        return Err("SETTINGS_CONFLICT: 设置已在其他位置更改，请重新加载后重试。".into());
+    }
+    if !context_changed && saved.runtime.pending.iter().any(|m| changed_accounts.contains(&m.owner.account_id)
+            && config_runtime::local_owner(&data, &saved, &m.owner.account_id)
+                .is_ok_and(|current| config_runtime::same_principal(&current, &m.owner)))
+    {
+        return Err(format!("设置已在本地保存，等待同步：{}", result.err()
+            .or_else(|| saved.runtime.last_error.clone())
+            .unwrap_or_else(|| "服务端未确认本次设置，请重试。".into())));
+    }
     TASK_WAKE.notify_one();
     // Connecting or disconnecting WeChat changes whether the loopback service should exist.
     tauri::async_runtime::spawn(async move {
@@ -7334,10 +7411,17 @@ pub fn run() {
             let status_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let _=flush_config_outbox(&status_handle).await;
                     task_runtime::reconcile_current_jobs(&status_handle).await;
+                    let _=flush_config_outbox(&status_handle).await;
                     emit_task_runtime(&status_handle);
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+                        _ = BACKUP_STATUS_WAKE.notified() => {
+                            // This early check is coalesced per submission. If the
+                            // server is still processing, return to the normal poll.
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    }
                 }
             });
             #[cfg(target_os = "macos")]
@@ -7346,9 +7430,10 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut wake_pending = Vec::new();
                 let mut skips = diagnostics::wechat_backup::Skips::default();
+                let mut activity = HashMap::new();
                 loop {
                     summary_jobs::tick(&sync_handle).await;
-                    let delay = task_runtime::backup_tick(&sync_handle, &mut wake_pending, &mut skips).await;
+                    let delay = task_runtime::backup_tick(&sync_handle, &mut wake_pending, &mut skips, &mut activity).await;
                     emit_task_runtime(&sync_handle);
                     let idle=sync_handle.state::<UploadState>().syncing.uploading_accounts().is_ok_and(|v|v.is_empty());
                     if idle {let data=app_data(&sync_handle);let _=tauri::async_runtime::spawn_blocking(move||task_store::idle_maintenance(&data)).await;}
@@ -7476,6 +7561,7 @@ pub fn run() {
             commands::chat::remote::chat_remote_image,
             commands::chat::local::chat_sessions,
             wechat_upload_state,
+            commands::chat::pending::chat_pending_sessions,
             commands::chat::local::wechat_avatars,
             commands::chat::local::wechat_account_profile,
             commands::chat::local::wechat_session_catalog,

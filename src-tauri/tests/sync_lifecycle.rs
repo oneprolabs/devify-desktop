@@ -22,11 +22,15 @@ mod sync_lifecycle_regression {
                 }],
             )]),
         };
-        settings::UploadJob {
-            id: "fixture-id".into(), space_id: "1".into(), account_id: "test-account".into(),
-            owner: Some(owner()), create_started: Some(false), status: "running".into(),
-            scope: Some(scope), ..Default::default()
-        }
+        let mut job = settings::UploadJob::default();
+        job.id = "fixture-id".into();
+        job.space_id = "1".into();
+        job.account_id = "test-account".into();
+        job.owner = Some(owner());
+        job.create_started = Some(false);
+        job.status = "running".into();
+        job.scope = Some(scope);
+        job
     }
 
     fn run_fixture(source: &str) {
