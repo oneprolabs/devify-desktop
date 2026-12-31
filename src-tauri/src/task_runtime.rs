@@ -429,8 +429,6 @@ pub(super) async fn backup_tick(
     skips.retain_sources(&value.runtime.sources);
     let enabled = config_runtime::backup_enabled(&value);
     if !enabled || value.backup.mode == "manual" {
-        #[cfg(target_os = "macos")]
-        crate::desktop_lifecycle::set_network_wait(app, false);
         wake_pending.clear();
         activity.clear();
         let reason = if enabled {
@@ -466,8 +464,6 @@ pub(super) async fn backup_tick(
     // normal coordinator so live sync, pause, network and ownership gates win.
     let mut audit_delay = std::time::Duration::from_secs(30);
     let mut wifi_allowed = None;
-    #[cfg(target_os = "macos")]
-    let mut network_wait = false;
     for account in accounts {
         if app_exiting() {
             break;
@@ -517,10 +513,6 @@ pub(super) async fn backup_tick(
         } else if value.backup.wifi_only
             && !*wifi_allowed.get_or_insert_with(|| network::allow_upload(true))
         {
-            #[cfg(target_os = "macos")]
-            {
-                network_wait = true;
-            }
             Some(Skip::Network)
         } else if entitlements::require(&data, &value.devify.base_url, capabilities::INGEST_AUTO)
             .is_err()
@@ -566,8 +558,6 @@ pub(super) async fn backup_tick(
         };
         value = updated;
     }
-    #[cfg(target_os = "macos")]
-    crate::desktop_lifecycle::set_network_wait(app, network_wait);
     runtime_commands::publish_task_runtime(app, &data, &value);
     scheduler_delay(&value.runtime.sources, Utc::now()).min(audit_delay)
 }

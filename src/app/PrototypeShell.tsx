@@ -376,15 +376,6 @@ function Shell() {
     .filter(item => !(wechatGuide || whatsappGuide) || item.group === 'main' || item.id === 'feedback' || item.id === 'about')
     .filter(item => item.id === 'agent' ? showAgentHub : item.id !== 'history' || internalAccount);
   const openSettings = useCallback((page: SettingsPage, guide = false, edit = guide) => { wizardResumeEpoch.current += 1; setWizardResuming(false); setWechatRecoveryAccount(null); setAnalysisFocus(undefined); setSettingsPage(page); setWhatsappGuide(false); setWechatGuide(guide); setWechatGuideEdit(edit); setWizardManual(false); setWizardStep('wizard-method'); setSection('settings'); }, []);
-  useEffect(() => {
-    if (!isTauri() || authState !== 'authed') return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void listen('open-backup-settings', () => {
-      if (!disposed) openSettings('backup');
-    }, { target: 'main' }).then(cleanup => { if (disposed) cleanup(); else unlisten = cleanup; }).catch(() => {});
-    return () => { disposed = true; unlisten?.(); };
-  }, [authState, openSettings]);
   const handleChatUnlock = useCallback(() => openSettings('connectors', true), [openSettings]);
   const recoverWechatKeys = (accountId: string) => {
     openSettings('connectors', true);
