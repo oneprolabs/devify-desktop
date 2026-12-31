@@ -48,6 +48,7 @@ pub struct AppSettings {
     pub settings_revision: u64,
     /// Version of user-editable fields, unaffected by background queue/status writes.
     pub user_settings_revision: u64,
+    pub background_hint_seen: bool,
     pub active_account_id: String,
     pub chat: ChatPolicy,
     pub connectors: ConnectorSettings,
@@ -742,6 +743,7 @@ impl Default for AppSettings {
         Self {
             settings_revision: 0,
             user_settings_revision: 0,
+            background_hint_seen: false,
             active_account_id: String::new(),
             chat: ChatPolicy::default(),
             connectors: ConnectorSettings::default(),
@@ -897,6 +899,33 @@ impl ReadPolicy {
         &self.0.connectors
     }
 
+    pub(crate) fn chat_interval(&self) -> u64 {
+        self.0.chat.sync_interval_seconds
+    }
+
+    pub(crate) fn chat_display(&self, active: bool) -> serde_json::Value {
+        let state = &self.0;
+        serde_json::json!({
+            "active_account_id": state.active_account_id,
+            "user_settings_revision": state.user_settings_revision,
+            "connectors": {
+                "wechat_enabled": state.connectors.wechat_enabled,
+                "whatsapp_enabled": state.connectors.whatsapp_enabled
+            },
+            "chat": {
+                "allowed_usernames": state.chat.allowed_usernames,
+                "sync_interval_seconds": state.chat.sync_interval_seconds
+            },
+            "devify": {
+                "base_url": state.devify.base_url,
+                "active_space_id": state.devify.active_space_id
+            },
+            "sync": { "enabled": state.sync.enabled },
+            "backup": { "mode": state.backup.mode },
+            "has_active_uploads": active
+        })
+    }
+
     pub(crate) fn browse_names(&self, account: &str) -> Vec<String> {
         crate::config_runtime::browse_names(&self.0, account)
     }
@@ -975,17 +1004,28 @@ pub fn save(app_data: &Path, settings: &AppSettings) -> Result<(), String> {
 
 /// Mutate only the caller's fields while holding the shared settings transaction lock.
 pub fn update(app_data: &Path, mutate: impl FnOnce(&mut AppSettings) -> Result<(), String>) -> Result<AppSettings, String> {
+    Ok(update_if(app_data, |settings| {
+        mutate(settings)?;
+        Ok(true)
+    })?.expect("unconditional settings update"))
+}
+
+/// A caller that observes the desired state under the transaction lock need not write.
+pub(crate) fn update_if(
+    app_data: &Path,
+    mutate: impl FnOnce(&mut AppSettings) -> Result<bool, String>,
+) -> Result<Option<AppSettings>, String> {
     let _guard = SETTINGS_LOCK.lock().map_err(|_| "无法锁定应用策略。")?;
     let current = load_shared(app_data)?;
     let mut updated = (*current).clone();
-    mutate(&mut updated)?;
+    if !mutate(&mut updated)? { return Ok(None); }
     store_base_url(&mut updated);
     validate(&updated)?;
     let _identity = identity_write_guard(&current, &updated)?;
     assign_revisions(&current, &mut updated)?;
     save_unlocked(app_data, &current, &mut updated)?;
     if _identity.is_some() { crate::desktop_credentials::advance_generation_locked()?; }
-    Ok(updated)
+    Ok(Some(updated))
 }
 
 /// Identity transactions use the settings, identity, credentials lock order.

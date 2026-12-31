@@ -5,3 +5,8 @@
 # "上传期间无法切换账号、服务、空间或设备". One test thread is the supported mode.
 [env]
 RUST_TEST_THREADS = "1"
+
+# RustCrypto aes 0.8 defaults to software AES on ARM unless this backend is enabled.
+# Select it only for Apple Silicon; runtime detection retains the software fallback.
+[target.aarch64-apple-darwin]
+rustflags = ["--cfg", "aes_armv8"]

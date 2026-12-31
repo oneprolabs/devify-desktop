@@ -156,6 +156,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decrypt_page_matches_aes256_cbc_known_answer() {
+        // NIST SP 800-38A F.2.5, AES-256-CBC: independent known-answer vector.
+        let key = hex::decode("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+            .unwrap();
+        let iv = hex::decode("000102030405060708090a0b0c0d0e0f").unwrap();
+        let ciphertext = hex::decode(concat!(
+            "f58c4c04d6e5f1ba779eabfb5f7bfbd6",
+            "9cfc4e967edb808d679f777bc6702c7d",
+            "39f23369a9d9bacfa530e26304231461",
+            "b2eb05e2c39be9fcda6c19078c6a9d1b",
+        ))
+        .unwrap();
+        let plaintext = hex::decode(concat!(
+            "6bc1bee22e409f96e93d7e117393172a",
+            "ae2d8a571e03ac9c9eb76fac45af8e51",
+            "30c81c46a35ce411e5fbc1191a0a52ef",
+            "f69f2445df4f9b17ad2b417be66c3710",
+        ))
+        .unwrap();
+        let mut page = [0; PAGE_SIZE];
+        page[..ciphertext.len()].copy_from_slice(&ciphertext);
+        page[PAGE_SIZE - RESERVE_LEN..PAGE_SIZE - HMAC_LEN].copy_from_slice(&iv);
+        let decoded = decrypt_page(&page, &key, 2).unwrap();
+        assert_eq!(&decoded[..plaintext.len()], plaintext.as_slice());
+        assert_eq!(&decoded[PAGE_SIZE - RESERVE_LEN..], &[0; RESERVE_LEN]);
+    }
+
+    #[test]
     fn mac_key_is_deterministic_and_key_sized() {
         let key = [7u8; KEY_LEN];
         let salt = [9u8; SALT_LEN];

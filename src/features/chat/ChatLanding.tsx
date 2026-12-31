@@ -105,7 +105,7 @@ export function ChatEntry({ visible, onConnect, onConnectWhatsApp, onImport, onB
       try {
         const [found, settings, keyStatus] = await Promise.all([
           invoke<ChatAccount[]>('chat_accounts'),
-          invoke<Settings>('app_settings_get'),
+          invoke<Settings>('chat_display_settings'),
           invoke<KeyStatus>('wechat_key_status'),
         ]);
         if (!active) return;

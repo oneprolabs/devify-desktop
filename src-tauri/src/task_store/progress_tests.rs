@@ -479,6 +479,27 @@ fn policy_reads_preserve_legacy_scope_and_skip_decoding_v2_progress_and_jobs() {
 }
 
 #[test]
+fn large_scope_display_reads_revision_and_active_upload_without_progress_hydration() {
+    let data = tempfile::tempdir().unwrap();
+    let mut before = fixture();
+    before.chat.allowed_usernames.insert(
+        "large-fixture".into(),
+        (0..30_000).map(|i| format!("chat-{i}")).collect(),
+    );
+    let conn = v1(data.path(), before);
+    settings::update(data.path(), |_| Ok(())).unwrap();
+    assert_eq!(version(&conn), 2);
+    conn.execute("UPDATE sync_progress SET body='invalid'", []).unwrap();
+    let display = super::chat_display(data.path()).unwrap().unwrap();
+    assert_eq!(display["user_settings_revision"], 3);
+    assert_eq!(display["has_active_uploads"], true);
+    assert_eq!(display["chat"]["allowed_usernames"]["large-fixture"].as_array().unwrap().len(), 30_000);
+    assert!(settings::load(data.path()).is_err());
+    conn.execute("UPDATE uploads SET body=json_set(body,'$.status','completed')", []).unwrap();
+    assert_eq!(super::chat_display(data.path()).unwrap().unwrap()["has_active_uploads"], false);
+}
+
+#[test]
 fn ordinary_profile_remains_legacy_compatible_until_large_scope_and_never_downgrades() {
     let data = tempfile::tempdir().unwrap();
     let mut ordinary = fixture();

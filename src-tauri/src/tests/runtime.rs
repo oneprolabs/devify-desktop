@@ -1021,7 +1021,9 @@ fn backup_switch_repairs_real_state_and_durably_submits_each_owned_source() {
     assert!(opened.runtime.sources["wa@s.whatsapp.net"].draft);
     assert!(!opened.runtime.sources["wa@s.whatsapp.net"].completed);
     runtime_commands::set_backup_paused(data, false).unwrap();
-    assert_eq!(settings::load(data).unwrap().runtime.pending.len(), 2, "repeated enabling does not duplicate configuration tasks");
+    let duplicate = settings::load(data).unwrap();
+    assert_eq!(duplicate.runtime.pending.len(), 2, "repeated enabling does not duplicate configuration tasks");
+    assert_eq!(duplicate.settings_revision, opened.settings_revision, "duplicate resume does not write");
     // Acknowledge exactly the immutable requests the service would confirm.
     settings::update(data, |s| {
         for m in s.runtime.pending.drain(..) {
@@ -1124,7 +1126,9 @@ fn backup_pause_reserves_a_stop_intent_without_rewriting_a_full_outbox() {
     assert!(config_runtime::same_principal(&after.runtime.pending[128].owner, &owner));
     assert_eq!(after.runtime.pending[128].body["payload"]["enabled"], false);
     runtime_commands::set_backup_paused(data, true).unwrap();
-    assert_eq!(settings::load(data).unwrap().runtime.pending.len(), 129, "repeated pauses deduplicate");
+    let duplicate = settings::load(data).unwrap();
+    assert_eq!(duplicate.runtime.pending.len(), 129, "repeated pauses deduplicate");
+    assert_eq!(duplicate.settings_revision, after.settings_revision, "duplicate pause does not write");
     assert!(runtime_commands::set_backup_paused(data, false).is_err(), "normal enabling is still capacity-limited");
     assert!(!config_runtime::backup_enabled(&settings::load(data).unwrap()));
     // Other edits cannot use the stop reserve to grow the disabled queue forever.

@@ -622,17 +622,6 @@ fn messages_from(
     Ok(messages)
 }
 
-pub fn upload_page(
-    data: &Path,
-    chat: &str,
-    since: Option<i64>,
-    until: Option<i64>,
-    after: Option<MessageCursor>,
-    limit: usize,
-) -> Result<Vec<MessageItem>, String> {
-    read_upload_page(&*open(data)?, chat, since, until, after, limit)
-}
-
 pub(super) fn history_repair_page(
     data: &Path,
     chat: &str,
@@ -1312,9 +1301,39 @@ fn stanza_keys(conn: &Connection, messages: &[MessageItem]) -> HashMap<i64, Stri
     keys
 }
 
+/// One guarded read-only snapshot for a bounded list of backup/badge queries.
+pub(crate) struct BackupReader(SnapshotConnection);
+
+impl BackupReader {
+    pub(crate) fn open(data: &Path) -> Result<Self, String> {
+        Ok(Self(open(data)?))
+    }
+
+    pub(crate) fn latest_position(&self, chat: &str) -> Result<Option<(i64, i64)>, String> {
+        latest_position_from(&self.0, chat)
+    }
+
+    pub(crate) fn count_at_time(&self, chat: &str, time: i64) -> Result<usize, String> {
+        count_at_time_from(&self.0, chat, time)
+    }
+
+    pub(crate) fn count_after(&self, chat: &str, time: i64, local_id: i64) -> Result<usize, String> {
+        count_after_from(&self.0, chat, time, local_id)
+    }
+
+    pub(crate) fn upload_page(
+        &self, chat: &str, since: Option<i64>, until: Option<i64>, limit: usize,
+    ) -> Result<Vec<MessageItem>, String> {
+        read_upload_page(&self.0, chat, since, until, None, limit)
+    }
+}
+
 /// Messages sharing the given second, for a correct coverage boundary.
 pub fn count_at_time(app_data: &Path, chat: &str, time: i64) -> Result<usize, String> {
-    let conn = open(app_data)?;
+    count_at_time_from(&*open(app_data)?, chat, time)
+}
+
+fn count_at_time_from(conn: &Connection, chat: &str, time: i64) -> Result<usize, String> {
     let session_pk: i64 = conn
         .query_row(
             "SELECT Z_PK FROM ZWACHATSESSION WHERE ZCONTACTJID = ?1 LIMIT 1",
@@ -1335,8 +1354,7 @@ pub fn count_at_time(app_data: &Path, chat: &str, time: i64) -> Result<usize, St
 
 
 /// Messages newer than a `(time, local id)` position, used for the "new since last upload" badge.
-pub fn count_after(app_data: &Path, chat: &str, time: i64, local_id: i64) -> Result<usize, String> {
-    let conn = open(app_data)?;
+fn count_after_from(conn: &Connection, chat: &str, time: i64, local_id: i64) -> Result<usize, String> {
     let session_pk: i64 = conn
         .query_row(
             "SELECT Z_PK FROM ZWACHATSESSION WHERE ZCONTACTJID = ?1 LIMIT 1",
@@ -1382,6 +1400,28 @@ fn latest_position_from(conn: &Connection, chat: &str) -> Result<Option<(i64, i6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_reader_keeps_one_snapshot_and_refreshes_on_the_next_read() {
+        let fixture = crate::runtime_tests::WhatsappBackupFixture::new();
+        let now = 1_800_000_000;
+        fixture.message(1, now, "first synthetic message");
+        fixture.message(2, now, "second synthetic message");
+        let reader = BackupReader::open(&fixture.data).unwrap();
+        assert_eq!(reader.latest_position("chat@g.us").unwrap(), Some((now, 2)));
+        assert_eq!(reader.count_at_time("chat@g.us", now).unwrap(), 2);
+        assert_eq!(reader.count_after("chat@g.us", now, 1).unwrap(), 1);
+        assert_eq!(reader.latest_position("empty@g.us").unwrap(), None);
+        fixture.message(3, now + 1, "new synthetic message");
+        // The live database may advance, but one bounded badge/planning read uses
+        // the same copied database for its latest position and boundary count.
+        assert_eq!(reader.latest_position("chat@g.us").unwrap(), Some((now, 2)));
+        assert_eq!(reader.upload_page("chat@g.us", None, None, 10).unwrap().len(), 2);
+        drop(reader);
+        let refreshed = BackupReader::open(&fixture.data).unwrap();
+        assert_eq!(refreshed.latest_position("chat@g.us").unwrap(), Some((now + 1, 3)));
+        assert_eq!(refreshed.count_after("chat@g.us", now, 2).unwrap(), 1);
+    }
 
     fn fixture() -> (tempfile::TempDir, Connection) {
         let root = tempfile::tempdir().unwrap();

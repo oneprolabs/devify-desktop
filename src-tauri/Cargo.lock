@@ -4955,6 +4955,7 @@ dependencies = [
  "libc",
  "mach2",
  "md-5",
+ "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "pbkdf2",

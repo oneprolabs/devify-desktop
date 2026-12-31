@@ -192,7 +192,7 @@ function reportType(report: ReportItem): string {
 function reportBadge(report: ReportItem): string {
   return { 日报: t("日"), 周报: t("周"), 月报: t("月") }[reportKind(report.title)] ?? t("报");
 }
-export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAnalysisSettings, onSignInAgain, authRecheckError }: { kind: Kind; userId: number | null; focusId?: number | null; onOpenEvent?: (eventId: number) => void; onOpenAnalysisSettings?: () => void; onSignInAgain?: () => void; authRecheckError?: string }) {
+export function CloudAnalysisPage({ kind, userId, presented = true, focusId, onOpenEvent, onOpenAnalysisSettings, onSignInAgain, authRecheckError }: { kind: Kind; userId: number | null; presented?: boolean; focusId?: number | null; onOpenEvent?: (eventId: number) => void; onOpenAnalysisSettings?: () => void; onSignInAgain?: () => void; authRecheckError?: string }) {
   const defaultFilter = kind === 'events' && focusId == null ? 'my_todo' : 'all';
   const [spaceId, setSpaceId] = useState<string | null>(null);
   const [resolvedScope, setResolvedScope] = useState<ListScope | null>(null);
@@ -442,6 +442,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
     resetDetailUi();
   }, [eventKey]);
   useEffect(() => {
+    if (!presented) return;
     // A cached selection is visible while settings confirm the source for the new request.
     if (kind === 'events' && detailId !== null && !detailScope) return;
     if (!isTauri() || !detailScope || !spaceId || detailId == null) { setDetail(null); setDetailPending(false); setError(''); return; }
@@ -494,7 +495,7 @@ export function CloudAnalysisPage({ kind, userId, focusId, onOpenEvent, onOpenAn
       active = false;
       clearTimeout(timer);
     };
-  }, [kind, spaceId, detailId, detailScope, eventKey, detailReloadKey, userId]);
+  }, [kind, spaceId, detailId, detailScope, eventKey, detailReloadKey, userId, presented]);
   useEffect(() => {
     if (detailId == null) { notesOwner.current = null; setEventNotes(NO_NOTES); setNotesError(''); }
     if (!isTauri() || !eventKey || !spaceId || detailId == null) return;

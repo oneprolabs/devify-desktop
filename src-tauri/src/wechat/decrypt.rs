@@ -114,18 +114,38 @@ fn save_meta(cache: &Path, meta: &SyncMeta) {
     }
 }
 
-fn mtime_nanos(path: &Path) -> u64 {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
+fn signature_from_metadata(metadata: &fs::Metadata) -> (u64, u64) {
+    let modified = metadata.modified()
         .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
-        .unwrap_or(0)
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
+    (metadata.len(), modified)
 }
 
 fn file_signature(path: &Path) -> (u64, u64) {
-    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    (size, mtime_nanos(path))
+    fs::metadata(path).as_ref().map(signature_from_metadata).unwrap_or((0, 0))
+}
+
+/// Make an independent copy of an existing local cache file. On APFS the two
+/// files can share blocks until edited. Keep the regular copy fallback for
+/// other volumes and for a temporary file left by an interrupted attempt.
+fn copy_local_snapshot(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        if let (Ok(src), Ok(dst)) = (
+            CString::new(source.as_os_str().as_bytes()),
+            CString::new(destination.as_os_str().as_bytes()),
+        ) {
+            // Both C strings live through the call. clonefile creates a distinct
+            // file, so editing the temporary snapshot does not change the source.
+            if unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+                return Ok(());
+            }
+        }
+    }
+    fs::copy(source, destination).map(|_| ())
 }
 
 /// Another reader (e.g. automatic backup) can update the cache before a chat poll.
@@ -375,7 +395,7 @@ fn decrypt_file(
 
     let base = base_path(out);
     let base_part = sidecar(&tmp, ".base.part");
-    if let Err(error) = fs::copy(&tmp, &base_part) {
+    if let Err(error) = copy_local_snapshot(&tmp, &base_part) {
         remove_if_exists(&tmp);
         remove_if_exists(&base_part);
         return fail(
@@ -449,7 +469,7 @@ fn refresh_wal(
         crypto::derive_mac_key(enc_key, salt).map_err(|error| (ReadFailure::Decrypt, error))?;
     let tmp = out.with_extension("db.refresh.part");
     let result = (|| {
-        fs::copy(base, &tmp)
+        copy_local_snapshot(base, &tmp)
             .map_err(|e| (ReadFailure::SnapshotIo, format!("复制解密基线失败：{e}")))?;
         let outcome = replay_snapshot_wal(db, &tmp, enc_key, &mac_key)
             .map_err(|error| (ReadFailure::Wal, error))?;
@@ -535,6 +555,7 @@ pub(crate) fn decrypt_account_with_recovery(
     let cache = cache_dir(app_data_dir, &account.id);
     let _ = fs::create_dir_all(&cache);
     let mut meta = load_meta(&cache);
+    let mut meta_changed = false;
     let mut outcomes = Vec::new();
 
     for db in account
@@ -547,9 +568,9 @@ pub(crate) fn decrypt_account_with_recovery(
             let _ = fs::create_dir_all(parent);
         }
         let src = Path::new(&db.path);
-        let source_size = fs::metadata(src).map(|m| m.len());
-        let src_size = source_size.as_ref().copied().unwrap_or(0);
-        let src_mtime = mtime_nanos(src);
+        let source_metadata = fs::metadata(src);
+        let (src_size, src_mtime) = source_metadata.as_ref()
+            .map(signature_from_metadata).unwrap_or((0, 0));
         let (wal_size, wal_mtime) = file_signature(&wal_path(&db.path));
         let replay_wal = apply_wal && db.encrypted && wal_size > 0;
         if src_size < crypto::PAGE_SIZE as u64
@@ -558,7 +579,7 @@ pub(crate) fn decrypt_account_with_recovery(
             outcomes.push(failed(
                 &account.id,
                 &db.rel,
-                source_size
+                source_metadata
                     .err()
                     .map_or(ReadFailure::ShortRead, |e| e.kind().into()),
                 "数据库无法读取或包含不完整的页面，稍后重新读取。",
@@ -617,6 +638,7 @@ pub(crate) fn decrypt_account_with_recovery(
             }) {
                 match refresh_wal(db, &out, salt, enc_key, &base_path(&out)) {
                     Ok(wal) => {
+                        meta_changed = true;
                         meta.entries.insert(
                             db.rel.clone(),
                             SyncEntry {
@@ -655,6 +677,7 @@ pub(crate) fn decrypt_account_with_recovery(
         let Some((salt, enc_key, did_recover)) = key else {
             match copy_plaintext(db, &out) {
                 Ok(size) => {
+                    meta_changed = true;
                     meta.entries.insert(
                         db.rel.clone(),
                         SyncEntry {
@@ -715,6 +738,7 @@ pub(crate) fn decrypt_account_with_recovery(
                 }
             }
             let out_size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            meta_changed = true;
             meta.entries.insert(
                 db.rel.clone(),
                 SyncEntry {
@@ -731,7 +755,9 @@ pub(crate) fn decrypt_account_with_recovery(
         outcomes.push(outcome);
     }
 
-    save_meta(&cache, &meta);
+    if meta_changed {
+        save_meta(&cache, &meta);
+    }
     outcomes
 }
 
@@ -804,6 +830,22 @@ mod tests {
             keys::lookup(&saved, account, rel),
             keys::lookup(&imported, account, rel)
         );
+    }
+
+    #[test]
+    fn local_snapshot_copy_is_independent_and_replaces_a_stale_temporary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("base.db");
+        let staging = temp.path().join("staging.db");
+        fs::write(&source, b"cached snapshot").unwrap();
+
+        copy_local_snapshot(&source, &staging).unwrap();
+        assert_eq!(fs::read(&staging).unwrap(), b"cached snapshot");
+        fs::write(&staging, b"updated").unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"cached snapshot");
+
+        copy_local_snapshot(&source, &staging).unwrap();
+        assert_eq!(fs::read(&staging).unwrap(), b"cached snapshot");
     }
 
     #[test]
@@ -938,7 +980,7 @@ mod tests {
         fs::write(base_path(&out), b"previous base").unwrap();
         let salt = "a".repeat(crypto::SALT_LEN);
         let mut entry = cached(&"61".repeat(crypto::SALT_LEN));
-        entry.src_mtime = mtime_nanos(&source);
+        entry.src_mtime = file_signature(&source).1;
         save_meta(&cache, &SyncMeta { entries: BTreeMap::from([(rotated.rel, entry)]) });
 
         for wal_changed in [false, true] {
@@ -985,7 +1027,7 @@ mod tests {
         fs::write(&out, b"previous snapshot").unwrap();
         let mut entry = cached(&hex::encode(&old_salt));
         entry.src_size = page.len() as u64;
-        entry.src_mtime = mtime_nanos(&source);
+        entry.src_mtime = file_signature(&source).1;
         save_meta(
             &cache,
             &SyncMeta {

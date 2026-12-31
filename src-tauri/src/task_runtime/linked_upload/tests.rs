@@ -100,6 +100,7 @@ fn canceled_batch_is_confirmed_by_readback_without_advancing_sync() {
                         Err(error) => panic!("{error}"),
                     }
                 };
+                // macOS may inherit O_NONBLOCK from the listener; honor the read timeout.
                 stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))

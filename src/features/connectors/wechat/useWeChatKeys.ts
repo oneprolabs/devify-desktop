@@ -4,8 +4,8 @@ import { t, tf } from '../../../shared/i18n/locale';
 import type { Account, KeyStatus, SavedKeySource, KeyImportResult } from './nativeTypes';
 import type { ConnectionFeedback } from './connectionTypes';
 
-export function useWeChatKeys({ account, wizard, recoveringKeys, setNotice, setError, setBusy }: ConnectionFeedback & {
-  account: Account | null; wizard: boolean; recoveringKeys?: boolean;
+export function useWeChatKeys({ account, wizard, presented, recoveringKeys, setNotice, setError, setBusy }: ConnectionFeedback & {
+  account: Account | null; wizard: boolean; presented: boolean; recoveringKeys?: boolean;
 }) {
   const [keyStatus, setKeyStatus] = useState<KeyStatus | null>(null);
   const [savedKeySource, setSavedKeySource] = useState<SavedKeySource | null>(null);
@@ -39,9 +39,10 @@ export function useWeChatKeys({ account, wizard, recoveringKeys, setNotice, setE
     setKeyStatus(await invoke<KeyStatus>('wechat_key_status'));
   }, []);
 
-  const refreshSavedKeySource = useCallback(async () => {
+  const refreshSavedKeySource = useCallback(async (canApply?: () => boolean) => {
     try {
       const next = await invoke<SavedKeySource>('wechat_key_source_status');
+      if(canApply?.() === false) return next;
       const seen = sourceSeen.current;
       if(seen && next.exists && (!seen.exists || (next.modified_at ?? 0) > (seen.modifiedAt ?? 0))) {
         setFreshSource(true);
@@ -63,11 +64,18 @@ export function useWeChatKeys({ account, wizard, recoveringKeys, setNotice, setE
   // While the guide is open (or before any key exists) watch the extractor's well-known
   // output file. It is a cheap local stat; no chat data and no passphrase is read here.
   useEffect(() => {
-    if(wizard || (!showKeyGuide && !noKeysYet)) return;
-    void refreshSavedKeySource();
-    const timer = window.setInterval(() => void refreshSavedKeySource(), 3000);
-    return () => window.clearInterval(timer);
-  }, [wizard, showKeyGuide, noKeysYet, refreshSavedKeySource]);
+    if(!presented || wizard || (!showKeyGuide && !noKeysYet)) return;
+    let active = true;
+    let checking = false;
+    const check = () => {
+      if(checking) return;
+      checking = true;
+      void refreshSavedKeySource(() => active).finally(() => { checking = false; });
+    };
+    check();
+    const timer = window.setInterval(check, 3000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [presented, wizard, showKeyGuide, noKeysYet, refreshSavedKeySource]);
 
   const applyImportResult = async (result: KeyImportResult) => {
     setKeyImport(result);
