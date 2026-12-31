@@ -32,9 +32,10 @@ import { LoginGate } from '../features/auth/LoginGate';
 import { Feedback, FeedbackSettings } from '../features/feedback/Feedback';
 import { requestFeedback } from '../shared/api/desktopInvoke';
 import { registerDevifyDevice } from '../shared/api/devifyDevice';
-import { resetTaskRuntime, useTaskRuntime } from '../features/tasks/taskRuntime';
+import { refreshTaskRuntime, resetTaskRuntime, useTaskRuntime } from '../features/tasks/taskRuntime';
+import { useMainWindowPresented } from './windowPresentation';
 import { clearTaskSnapshot } from '../features/tasks/taskSnapshot';
-import { clearPageSnapshots } from '../shared/state/pageSnapshots';
+import { clearPageSnapshots, trimBackgroundSnapshots } from '../shared/state/pageSnapshots';
 import { granted, refreshEntitlements, useInternalAccount } from '../features/auth/entitlements';
 import { applyLanguage, useUiLanguage, t, tf, ctf } from '../shared/i18n/locale';
 import { errorText, nativeErrorCode } from '../shared/i18n/errorText';
@@ -105,6 +106,13 @@ export default function PrototypeShell() {
 
 function Shell() {
   useUiLanguage();
+  const presented = useMainWindowPresented();
+  const wasPresented = useRef(presented);
+  useEffect(() => {
+    if (presented && !wasPresented.current) void refreshTaskRuntime().catch(() => {});
+    if (!presented) trimBackgroundSnapshots();
+    wasPresented.current = presented;
+  }, [presented]);
   const [section, setSection] = useState<Section>('chat');
   const [feedbackRequest, setFeedbackRequest] = useState<{ category: string; page: string; relatedBatchIds: number[] } | null>(null);
   useEffect(() => {
@@ -124,7 +132,7 @@ function Shell() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [updateDialogOpen]);
   useEffect(() => {
-    if (DEVELOPMENT_APP) return;
+    if (DEVELOPMENT_APP || !presented) return;
     const refresh = () => { void checkForUpdates(true); };
     refresh();
     window.addEventListener('focus', refresh);
@@ -135,7 +143,7 @@ function Shell() {
       window.removeEventListener('online', refresh);
       window.clearInterval(timer);
     };
-  }, []);
+  }, [presented]);
   const [eventFocusId, setEventFocusId] = useState<number | null>(null);
   const [chatReady, setChatReady] = useState(false);
   const [chatSource, setChatSource] = useState('wechat');
@@ -267,12 +275,12 @@ function Shell() {
     };
   }, [checkAuth, recheckSessionEnd]);
   useEffect(() => {
-    if (authState !== 'unavailable') return;
+    if (authState !== 'unavailable' || !presented) return;
     const retry = () => checkAuth();
     const timer = window.setInterval(retry, 30000);
     window.addEventListener('online', retry);
     return () => { window.clearInterval(timer); window.removeEventListener('online', retry); };
-  }, [authState, checkAuth]);
+  }, [authState, checkAuth, presented]);
   const openNewUpload = () => { setStartTaskCreate(true); setSection('tasks'); };
   const finishWechatGuide = async (skipBackup = false) => {
     if (connectionFinishing) return;
@@ -287,17 +295,22 @@ function Shell() {
     } catch (error) { setConnectionFinishError(tf("无法启用微信连接：{0}", errorText(error))); }
     finally { setConnectionFinishing(false); }
   };
+  const lastHeartbeat = useRef<{ epoch: number; at: number }>();
   // Keep the server's last-seen time fresh while this logged-in client is running.
   useEffect(() => {
-    if (authState !== 'authed') return;
+    if (authState !== 'authed' || !presented) return;
     const heartbeat = () => {
       const epoch = authEpoch.current;
+      const at = performance.now();
+      if (lastHeartbeat.current?.epoch === epoch && at - lastHeartbeat.current.at < 30_000) return;
+      lastHeartbeat.current = { epoch, at };
       void registerDevifyDevice().then(() => {
         if (!authMounted.current || epoch !== authEpoch.current) return;
         setConnectionState('connected');
         setConnectionError('');
       }, async error => {
         if (!authMounted.current || epoch !== authEpoch.current) return;
+        lastHeartbeat.current = undefined;
         setConnectionState('unavailable');
         setConnectionError(error instanceof Error ? error.message : String(error ?? ''));
         try {
@@ -312,7 +325,7 @@ function Shell() {
     const timer = window.setInterval(heartbeat, 2 * 60 * 1000);
     window.addEventListener('focus', heartbeat);
     return () => { window.clearInterval(timer); window.removeEventListener('focus', heartbeat); };
-  }, [authState]);
+  }, [authState, presented]);
   // Entitlements are per account and per server, so every successful sign-in refreshes them
   // once. A server without the endpoint answers 404 and the app keeps its legacy behaviour.
   useEffect(() => {
@@ -363,6 +376,15 @@ function Shell() {
     .filter(item => !(wechatGuide || whatsappGuide) || item.group === 'main' || item.id === 'feedback' || item.id === 'about')
     .filter(item => item.id === 'agent' ? showAgentHub : item.id !== 'history' || internalAccount);
   const openSettings = useCallback((page: SettingsPage, guide = false, edit = guide) => { wizardResumeEpoch.current += 1; setWizardResuming(false); setWechatRecoveryAccount(null); setAnalysisFocus(undefined); setSettingsPage(page); setWhatsappGuide(false); setWechatGuide(guide); setWechatGuideEdit(edit); setWizardManual(false); setWizardStep('wizard-method'); setSection('settings'); }, []);
+  useEffect(() => {
+    if (!isTauri() || authState !== 'authed') return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen('open-backup-settings', () => {
+      if (!disposed) openSettings('backup');
+    }, { target: 'main' }).then(cleanup => { if (disposed) cleanup(); else unlisten = cleanup; }).catch(() => {});
+    return () => { disposed = true; unlisten?.(); };
+  }, [authState, openSettings]);
   const handleChatUnlock = useCallback(() => openSettings('connectors', true), [openSettings]);
   const recoverWechatKeys = (accountId: string) => {
     openSettings('connectors', true);
@@ -419,7 +441,7 @@ function Shell() {
     settingsContentRef.current?.scrollTo({ top: 0, behavior: 'auto' });
   }, [wechatGuide, whatsappGuide, wizardStep]);
   const openEvent = (eventId: number) => { setEventFocusId(eventId); setSection('events'); };
-  return <main className={`prototype-shell${DEVELOPMENT_APP ? ' prototype-shell-dev' : ''}${isTauri() && /Mac/.test(navigator.platform) ? ' prototype-shell-macos' : ''}`} onMouseDown={handleWindowDrag}>
+  return <main data-display-paused={!presented || undefined} className={`prototype-shell${DEVELOPMENT_APP ? ' prototype-shell-dev' : ''}${isTauri() && /Mac/.test(navigator.platform) ? ' prototype-shell-macos' : ''}`} onMouseDown={handleWindowDrag}>
     {DEVELOPMENT_APP && <DevelopmentEnvironment authenticated={authState === 'authed'} />}
     <div className="prototype-titlebar" aria-hidden="true" />
     <NavigationRail section={section} authenticated={authState === 'authed'} accountName={currentUser} onAccount={() => openSettings('account')}
@@ -481,7 +503,7 @@ function Shell() {
             <div className="first-backup-actions"><button className="chat-landing-primary" onClick={() => { setStartFirstBackup(true); setFirstBackupStep('none'); setChatReady(true); }}>{t("立即开始首次备份")} <span aria-hidden="true">→</span></button><button className="first-backup-later" onClick={() => { setFirstBackupStep('none'); setChatReady(true); }}>{t("稍后自动备份")}</button></div>
           </section><p className="first-backup-note">{t("备份进度可以在「任务」中查看，首次备份时间取决于记录数量和网络情况。")}</p>
         </div></div>}
-        {chatReady && firstBackupStep !== 'confirm' && <ChatWorkbench key={`workbench-${chatKey}`} visible={section === 'chat'} startFirstBackup={startFirstBackup} onFirstBackupStarted={() => setStartFirstBackup(false)} onOpenData={() => openSettings('connectors', true)} onRecoverWechatKeys={recoverWechatKeys} wechatRecovery={wechatRecovery} onOpenWhitelist={() => openSettings('imports')} onNewUpload={openNewUpload} onOpenTasks={() => { setStartTaskCreate(false); setSection('tasks'); }} onSchedule={() => openSettings('backup')} onOpenAccount={() => openSettings('account')} onOpenEvent={openEvent} onAddPlatform={() => openSettings('connectors')} onSignInAgain={signInAgain} authRecheckError={authError} />}
+        {chatReady && firstBackupStep !== 'confirm' && <ChatWorkbench key={`workbench-${chatKey}`} visible={section === 'chat'} presented={presented} startFirstBackup={startFirstBackup} onFirstBackupStarted={() => setStartFirstBackup(false)} onOpenData={() => openSettings('connectors', true)} onRecoverWechatKeys={recoverWechatKeys} wechatRecovery={wechatRecovery} onOpenWhitelist={() => openSettings('imports')} onNewUpload={openNewUpload} onOpenTasks={() => { setStartTaskCreate(false); setSection('tasks'); }} onSchedule={() => openSettings('backup')} onOpenAccount={() => openSettings('account')} onOpenEvent={openEvent} onAddPlatform={() => openSettings('connectors')} onSignInAgain={signInAgain} authRecheckError={authError} />}
       </div>
       {section === 'tasks' && <Tasks startCreating={startTaskCreate} onNewUpload={() => openSettings('account')} onContinueSetup={continueSetup} onRecoverWechatKeys={recoverWechatKeys} />}
       {section === 'settings' && <div className="prototype-settings-layout">
@@ -515,7 +537,7 @@ function Shell() {
               <button type="button" className="wizard-skip" disabled={connectionFinishing} onClick={() => void finishWechatGuide(true)}>{t("暂不备份，进入聊天")}</button>
             </section> : wizardStep === 'wizard-backup' ? <section className="wizard-settings-step">
               <BackupSchedule wizard onBack={() => setWizard('wizard-sessions')} onOpenConnectors={() => setWizard('wizard-connect')} onContinue={async () => { const current = await invoke<AppSettings>('app_settings_get'); await invoke('connector_setup_state', { accountId: current.active_account_id, completed: true }); setWizard('wizard-done'); }} />
-            </section> : wizardStep === 'wizard-done' ? <WeChatWizardComplete edit={wechatGuideEdit} onBack={() => setWizard('wizard-connect')} onFinish={() => { setWechatGuide(false); setFirstBackupStep('none'); setChatReady(true); setChatKey(value => value + 1); setSection('chat'); }} /> : <WeChatLocal mode="settings" wizard wizardStep={wizardStep} wizardManual={wizardManual} wizardFinishing={connectionFinishing} accountId={wechatRecoveryAccount}
+            </section> : wizardStep === 'wizard-done' ? <WeChatWizardComplete edit={wechatGuideEdit} onBack={() => setWizard('wizard-connect')} onFinish={() => { setWechatGuide(false); setFirstBackupStep('none'); setChatReady(true); setChatKey(value => value + 1); setSection('chat'); }} /> : <WeChatLocal presented={presented} mode="settings" wizard wizardStep={wizardStep} wizardManual={wizardManual} wizardFinishing={connectionFinishing} accountId={wechatRecoveryAccount}
               wizardInstall={{ ready: wechatInstall.checking ? null : wechatInstall.canProceed, message: wechatInstall.detect?.message ?? '' }} onWizardInstallRecheck={() => wechatInstall.recheck()}
               onWizardStep={step => {
                 if (step !== 'wizard-sessions') { setWizard(step); return; }
@@ -540,10 +562,10 @@ function Shell() {
         </div>
         </div>
       </div>}
-      {section === 'events' && <CloudAnalysisPage kind="events" userId={currentUserId} focusId={eventFocusId} onOpenEvent={openEvent} onOpenAnalysisSettings={() => { openSettings('analysis'); setAnalysisFocus('events'); }} onSignInAgain={signInAgain} authRecheckError={authError} />}
-      {section === 'reports' && <CloudAnalysisPage kind="reports" userId={currentUserId} />}
+      {section === 'events' && <CloudAnalysisPage kind="events" presented={presented} userId={currentUserId} focusId={eventFocusId} onOpenEvent={openEvent} onOpenAnalysisSettings={() => { openSettings('analysis'); setAnalysisFocus('events'); }} onSignInAgain={signInAgain} authRecheckError={authError} />}
+      {section === 'reports' && <CloudAnalysisPage kind="reports" presented={presented} userId={currentUserId} />}
       {section === 'topics' && <TopicsPage userId={currentUserId} onOpenEvent={openEvent} />}
-      {section === 'ask' && <AskPage onOpenEvent={openEvent} />}
+      {section === 'ask' && <AskPage presented={presented} onOpenEvent={openEvent} />}
       </>}
     </section>
     {feedbackRequest && <Feedback category={feedbackRequest.category} page={feedbackRequest.page} relatedBatchIds={feedbackRequest.relatedBatchIds} onClose={() => setFeedbackRequest(null)} />}

@@ -61,7 +61,7 @@ export function ChatPlatformBar({ platforms, selected, onSelect, onAddPlatform, 
     };
   }, [measure, stop]);
   useEffect(() => {
-    if (!visible) stop();
+    if (!visible) { stop(); return; }
     const node = track.current;
     const button = [...node?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? []].find(item => item.dataset.platform === selected);
     if (node && button) {

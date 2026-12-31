@@ -72,6 +72,7 @@ const byClass = (tree, className) => find(tree, node => node.props?.className ==
 let invoke = () => { throw Error('unexpected IPC before setup'); };
 const feedbackRequests = [];
 const reportTimers = new Map();
+const askTimers = new Map();
 const setReportTimer = callback => {
   const id = Symbol();
   reportTimers.set(id, callback);
@@ -109,10 +110,15 @@ const load = path => {
     throw Error(`unexpected import: ${id}`);
   };
   const isReportPage = path.endsWith('/CloudAnalysis.tsx');
+  const isAskPage = path.endsWith('/Ask.tsx');
   new Function('require', 'module', 'exports', 'setTimeout', 'clearTimeout', compiled)(
     requireMock, module, module.exports,
-    isReportPage ? setReportTimer : setTimeout,
-    isReportPage ? clearReportTimer : clearTimeout,
+    isReportPage ? setReportTimer : isAskPage ? callback => {
+      const id = Symbol();
+      askTimers.set(id, callback);
+      return id;
+    } : setTimeout,
+    isReportPage ? clearReportTimer : isAskPage ? id => askTimers.delete(id) : clearTimeout,
   );
   return module.exports;
 };
@@ -855,6 +861,40 @@ find(renderAsk(), node => node.props?.['aria-label'] === '发送').props.onClick
 const pendingAsk = renderAsk();
 assert.ok(text(pendingAsk).includes(question.answer), 'A pending answer must not hide earlier turns');
 assert.ok(byClass(byClass(pendingAsk, 'ask-pending'), 'ask-spinner'));
+
+// A submitted server question waits quietly while hidden and refreshes once on reopen.
+const queuedQuestion = { ...question, id: 702, status: 'queued', answer: '' };
+let answerCheck;
+let detailCalls = 0;
+invoke = async command => {
+  if (command === 'app_settings_get') return { devify: { active_space_id: 'ask-fixture' } };
+  if (command === 'devify_questions') return [queuedQuestion];
+  if (command === 'devify_question_detail') { detailCalls++; return answerCheck(); }
+  throw Error(command);
+};
+const queuedAskInstance = { hooks: [] };
+const queuedAsk = presented => renderPage(queuedAskInstance, () => AskPage({ presented }));
+queuedAsk(false); await flush(); queuedAsk(false);
+assert.equal(detailCalls, 0);
+answerCheck = () => queuedQuestion;
+queuedAsk(true); await flush();
+assert.equal(detailCalls, 1);
+assert.equal(askTimers.size, 1);
+queuedAsk(false);
+assert.equal(askTimers.size, 0, 'hide cancels the scheduled Ask detail check');
+let staleAnswer;
+answerCheck = () => new Promise(resolve => { staleAnswer = resolve; });
+queuedAsk(true);
+assert.equal(detailCalls, 2);
+queuedAsk(false);
+staleAnswer({ ...queuedQuestion, status: 'completed', answer: '过期响应' });
+await flush();
+assert.doesNotMatch(text(queuedAsk(false)), /过期响应/);
+answerCheck = () => ({ ...queuedQuestion, status: 'completed', answer: '恢复后确认' });
+queuedAsk(true); await flush();
+assert.equal(detailCalls, 3);
+assert.match(text(queuedAsk(true)), /恢复后确认/);
+assert.equal(askTimers.size, 0);
 
 const { TopicsPage } = load('../src/features/analysis/Topics.tsx');
 const topics = [

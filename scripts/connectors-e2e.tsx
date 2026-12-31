@@ -109,6 +109,18 @@ Object.assign(window,{__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},
   const clone=<T,>(x:T):T=>structuredClone(x);
   switch(command){
    case 'plugin:resources|close':return null;
+   case 'main_window_presented':return true;
+   case 'chat_display_switches':return clone({connectors:state.settings.connectors,chat:{sync_interval_seconds:state.settings.chat.sync_interval_seconds}});
+   case 'chat_display_settings':return clone({
+    active_account_id:state.settings.active_account_id,
+    user_settings_revision:state.settings.user_settings_revision,
+    connectors:state.settings.connectors,
+    chat:{allowed_usernames:state.settings.chat.allowed_usernames,sync_interval_seconds:state.settings.chat.sync_interval_seconds},
+    devify:state.settings.devify,
+    sync:{enabled:state.settings.sync.enabled},
+    backup:{mode:state.settings.backup.mode},
+    has_active_uploads:false,
+   });
    case 'app_settings_get':{
     if(query.has('startup-language')&&!state.resumeStartupSettings){
      await new Promise<void>(resolve=>{state.resumeStartupSettings=resolve;});

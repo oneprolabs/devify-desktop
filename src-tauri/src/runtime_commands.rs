@@ -5,18 +5,20 @@ static CONFIG_SUBMIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 
 pub(super) async fn flush_config_outbox(app: &AppHandle) -> Result<(), String> {
     let _serial = CONFIG_SUBMIT.lock().await;
+    if app_exiting() {
+        return Ok(());
+    }
     let data = app_data(app);
-    config_runtime::activate_profile(&data)?;
-    let initial = settings::load(&data)?;
-    let legacy: Vec<_> = initial
+    let mut value = config_runtime::activate_profile(&data)?;
+    let legacy: Vec<_> = value
         .sync
         .owners
         .values()
-        .filter(|o| !initial.runtime.sources.contains_key(&o.account_id) && initial.sync.enabled)
+        .filter(|o| !value.runtime.sources.contains_key(&o.account_id) && value.sync.enabled)
         .cloned()
         .collect();
     if !legacy.is_empty() {
-        settings::update(&data, |s| {
+        value = settings::update(&data, |s| {
             for old in legacy {
                 if config_runtime::local_owner(&data, s, &old.account_id)
                     .is_ok_and(|o| config_runtime::same_principal(&o, &old))
@@ -29,8 +31,15 @@ pub(super) async fn flush_config_outbox(app: &AppHandle) -> Result<(), String> {
     }
     let mut failed: Vec<settings::UploadOwner> = Vec::new();
     let mut first_error = None;
+    let mut initial = Some(value);
     for _ in 0..128 {
-        let value = settings::load(&data)?;
+        if app_exiting() {
+            return Ok(());
+        }
+        let value = match initial.take() {
+            Some(value) => value,
+            None => settings::load(&data)?,
+        };
         let now = Utc::now().timestamp();
         let eligible = |owner: &settings::UploadOwner| {
             !failed
@@ -151,7 +160,7 @@ pub(super) async fn flush_config_outbox(app: &AppHandle) -> Result<(), String> {
             failed.push(owner.clone());
             continue;
         }
-        settings::update(&data, |s| {
+        let saved = settings::update(&data, |s| {
             let live = config_runtime::local_owner(&data, s, &owner.account_id)?;
             if !config_runtime::same_principal(&live, owner) {
                 return Err("登录状态已改变。".into());
@@ -191,6 +200,7 @@ pub(super) async fn flush_config_outbox(app: &AppHandle) -> Result<(), String> {
             }
             Ok(())
         })?;
+        publish_task_runtime(app, &data, &saved);
     }
     first_error.map_or(Ok(()), Err)
 }
@@ -266,12 +276,26 @@ pub(super) async fn connector_setup_state(
 
 #[tauri::command]
 pub(super) fn task_runtime_pause(app: AppHandle, paused: bool) -> Result<(), String> {
-    set_backup_paused(&app_data(&app), paused)?;
+    apply_backup_pause(app, paused, |_| Ok(()))
+}
+
+pub(super) fn apply_backup_pause(
+    app: AppHandle,
+    paused: bool,
+    check: impl FnOnce(&settings::AppSettings) -> Result<(), String>,
+) -> Result<(), String> {
+    if app_exiting() {
+        return Err("应用正在退出。".into());
+    }
+    let data = app_data(&app);
+    let Some(value) = set_backup_paused_if(&data, paused, check)? else {
+        return Ok(());
+    };
     if paused {
         abort_in_flight_uploads();
     }
     TASK_WAKE.notify_one();
-    emit_task_runtime(&app);
+    publish_task_runtime(&app, &data, &value);
     // The durable local switch takes effect immediately, including while offline.
     // Scheduling waits for this same transaction's configuration acknowledgement.
     tauri::async_runtime::spawn(async move {
@@ -282,18 +306,40 @@ pub(super) fn task_runtime_pause(app: AppHandle, paused: bool) -> Result<(), Str
     Ok(())
 }
 
+fn set_backup_paused_if(
+    data: &Path,
+    paused: bool,
+    check: impl FnOnce(&settings::AppSettings) -> Result<(), String>,
+) -> Result<Option<settings::AppSettings>, String> {
+    settings::update_if(data, |s| {
+        check(s)?;
+        let enabled = !paused;
+        if s.sync.enabled == enabled && s.runtime.paused == paused {
+            return Ok(false);
+        }
+        config_runtime::set_backup_enabled(s, enabled);
+        config_runtime::enqueue_current_sources(data, s, paused)?;
+        Ok(true)
+    })
+}
+
+#[cfg(test)]
 pub(super) fn set_backup_paused(data: &Path, paused: bool) -> Result<(), String> {
-    settings::update(data, |s| {
-        config_runtime::set_backup_enabled(s, !paused);
-        config_runtime::enqueue_current_sources(data, s, paused)
-    })?;
-    Ok(())
+    set_backup_paused_if(data, paused, |_| Ok(())).map(|_| ())
 }
 
 #[tauri::command]
 pub(super) fn task_runtime_status(app: AppHandle) -> Result<serde_json::Value, String> {
     let data = app_data(&app);
     let s = settings::load_shared(&data)?;
+    runtime_snapshot(&app, &data, &s)
+}
+
+fn runtime_snapshot(
+    app: &AppHandle,
+    data: &Path,
+    s: &settings::AppSettings,
+) -> Result<serde_json::Value, String> {
     let accounts: HashSet<_> = s
         .upload_queue
         .iter()
@@ -303,7 +349,7 @@ pub(super) fn task_runtime_status(app: AppHandle) -> Result<serde_json::Value, S
     let owners: HashMap<_, _> = accounts
         .into_iter()
         .filter_map(|a| {
-            config_runtime::local_owner(&data, &s, &a)
+            config_runtime::local_owner(data, s, &a)
                 .ok()
                 .map(|o| (a, o))
         })
@@ -377,7 +423,7 @@ pub(super) fn task_runtime_status(app: AppHandle) -> Result<serde_json::Value, S
         .last_error
         .clone()
         .or_else(|| (!errors.is_empty()).then(|| errors.join("；")));
-    let context = desktop_credentials::load(&data, &s.devify.base_url)
+    let context = desktop_credentials::load(data, &s.devify.base_url)
         .ok()
         .and_then(|c| {
             access_token_claim(&c.access, "user_id").map(|user| {
@@ -398,13 +444,13 @@ pub(super) fn task_runtime_status(app: AppHandle) -> Result<serde_json::Value, S
         .uploading_accounts()
         .map(|v| !v.is_empty())
         .unwrap_or(false);
-    let summaries=summary_jobs::snapshots(&app);
+    let summaries = summary_jobs::snapshots(app);
     let running=running || summaries.iter().any(|j|matches!(j["status"].as_str(),Some("queued"|"running"|"processing")));
     let mut jobs=serde_json::to_value(&jobs).map_err(|e|e.to_string())?.as_array().cloned().unwrap_or_default();
     jobs.extend(summaries);
-    let sources = source_snapshots(&s, &owners);
+    let sources = source_snapshots(s, &owners);
     Ok(
-        serde_json::json!({"context":context,"revision":s.settings_revision,"sources":sources,"paused":!config_runtime::backup_enabled(&s),"running":running,"pending_config":s.runtime.pending.iter().filter(|m|config_runtime::local_owner(&data,&s,&m.owner.account_id).is_ok_and(|o|config_runtime::same_principal(&o,&m.owner))).count(),"error":error,"jobs":jobs}),
+        serde_json::json!({"context":context,"revision":s.settings_revision,"sources":sources,"paused":!config_runtime::backup_enabled(s),"running":running,"pending_config":s.runtime.pending.iter().filter(|m|config_runtime::local_owner(data,s,&m.owner.account_id).is_ok_and(|o|config_runtime::same_principal(&o,&m.owner))).count(),"error":error,"jobs":jobs}),
     )
 }
 
@@ -547,7 +593,21 @@ mod source_snapshot_tests {
     }
 }
 pub(super) fn emit_task_runtime(app: &AppHandle) {
-    if let Ok(value) = task_runtime_status(app.clone()) {
-        let _ = app.emit("task-runtime", value);
+    let data = app_data(app);
+    if let Ok(value) = settings::load_shared(&data) {
+        publish_task_runtime(app, &data, &value);
+    }
+}
+
+pub(super) fn publish_task_runtime(app: &AppHandle, data: &Path, value: &settings::AppSettings) {
+    #[cfg(target_os = "macos")]
+    {
+        crate::desktop_lifecycle::update_menu(app, data, value);
+        if !crate::desktop_lifecycle::presented(app) {
+            return;
+        }
+    }
+    if let Ok(snapshot) = runtime_snapshot(app, data, value) {
+        let _ = app.emit("task-runtime", snapshot);
     }
 }

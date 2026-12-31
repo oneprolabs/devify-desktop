@@ -6,8 +6,8 @@ import type { Account, CaptureStatus, CaptureImport, LaunchDiagnosis, PrepareRes
 import type { ConnectionFeedback } from './connectionTypes';
 import type { WeChatKeys } from './useWeChatKeys';
 
-export function useWeChatCapture({ account, wizard, wizardStep, recoveringKeys, onWizardStep, showKeyGuide, noKeysYet, refreshKeys, refreshSavedKeySource, recordCaptureResult, setNotice, setError }: Pick<ConnectionFeedback, 'setNotice' | 'setError'> & Pick<WeChatKeys, 'showKeyGuide' | 'noKeysYet' | 'refreshKeys' | 'refreshSavedKeySource' | 'recordCaptureResult'> & {
-  account: Account | null; wizard: boolean; wizardStep: string; recoveringKeys?: boolean;
+export function useWeChatCapture({ account, wizard, wizardStep, presented, recoveringKeys, onWizardStep, showKeyGuide, noKeysYet, refreshKeys, refreshSavedKeySource, recordCaptureResult, setNotice, setError }: Pick<ConnectionFeedback, 'setNotice' | 'setError'> & Pick<WeChatKeys, 'showKeyGuide' | 'noKeysYet' | 'refreshKeys' | 'refreshSavedKeySource' | 'recordCaptureResult'> & {
+  account: Account | null; wizard: boolean; wizardStep: string; presented: boolean; recoveringKeys?: boolean;
   onWizardStep?: (step: string) => void;
 }) {
   /** In-app capture: environment/state from the backend plus the step currently running. */
@@ -50,23 +50,29 @@ export function useWeChatCapture({ account, wizard, wizardStep, recoveringKeys, 
     }
   }, []);
 
-  useEffect(() => {
-    if(wizard || (!showKeyGuide && !noKeysYet)) return;
-    void refreshCaptureStatus();
-    const timer = window.setInterval(() => void refreshCaptureStatus(), 1500);
-    return () => window.clearInterval(timer);
-  }, [wizard, showKeyGuide, noKeysYet, refreshCaptureStatus]);
-
-  useEffect(() => {
-    if(wizard && wizardStep === 'wizard-permission') void refreshCaptureStatus();
-  }, [wizard, wizardStep, refreshCaptureStatus]);
-
   const captureRunning = captureBusy === 'start' || captureStatus?.stage === 'capturing';
+  const pollCapture = wizard ? captureRunning : showKeyGuide || noKeysYet;
+  const showPermission = wizard && wizardStep === 'wizard-permission';
   useEffect(() => {
-    if(!wizard || !captureRunning) return;
-    const timer = window.setInterval(() => void refreshCaptureStatus(), 1500);
-    return () => window.clearInterval(timer);
-  }, [wizard, captureRunning, refreshCaptureStatus]);
+    if(!presented || (!pollCapture && !showPermission)) return;
+    let request: number | undefined;
+    const check = () => {
+      if(request !== undefined) return;
+      const result = refreshCaptureStatus();
+      request = captureStatusRequest.current;
+      void result.finally(() => { request = undefined; });
+    };
+    check();
+    const timer = pollCapture ? window.setInterval(check, 1500) : undefined;
+    return () => {
+      if(timer !== undefined) window.clearInterval(timer);
+      // Invalidate only this effect's read, not a newer explicit capture action.
+      if(request === captureStatusRequest.current) {
+        captureStatusRequest.current++;
+        setCaptureStatusChecking(false);
+      }
+    };
+  }, [presented, pollCapture, showPermission, refreshCaptureStatus]);
 
   /** Verify, back up and temporarily re-sign WeChat. Nothing is launched here. */
   const prepareCapture = async () => {

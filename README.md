@@ -60,7 +60,14 @@ Chat reads use local records; cloud-result requests use the desktop's current lo
 On explicit request, an Agent can ask to mark one existing event as done in the
 current space. The server uses the desktop login and the same per-event edit
 permissions as the desktop button. It cannot delete events or turn off event generation.
-The desktop must stay open and signed in, and the Agent must be able to access its local service.
+The desktop must stay running and signed in, and the Agent must be able to access its local service.
+On macOS, closing the main window (red button or Command–W) hides it without stopping
+scheduled backups or the local service. Full-screen windows leave full screen first.
+The window remains hidden without a background popup. The menu-bar icon shows
+the current backup state and offers separate Pause and Resume actions. Use the Dock
+or menu-bar icon to reopen the window.
+Command–Q or Quit in the menu bar stops local backups and releases the local service;
+already submitted work can still finish on the server.
 
 AIMyChats can also call supported Agent CLIs to generate chat summaries in the app.
 **Calling a local CLI does not guarantee an offline model**: its model and provider

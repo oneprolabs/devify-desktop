@@ -51,7 +51,7 @@ const idle = { pending: false, stage: 'idle', platform_supported: true, lldb_ava
 const state = { notice: '', error: '', busy: null, resets: 0, cacheClears: 0, loaded: [] };
 const options = {
   account: A, accountId: 'A', accountSwitching: false, mode: 'settings', wizard: true,
-  wizardStep: 'wizard-permission', wizardManual: false,
+  wizardStep: 'wizard-permission', wizardManual: false, presented: true,
   setNotice: value => { state.notice = value; }, setError: value => { state.error = value; }, setBusy: value => { state.busy = value; },
   loadSessions: async id => { state.loaded.push(id); }, resetReader: () => { state.resets++; },
   clearMessageCache: () => { state.cacheClears++; }, clearing: { current: false },
@@ -203,6 +203,29 @@ await connection.decryption.decrypt(); connection = render();
 connection.resetAccountResult(); options.account = { ...A, id: 'B' }; options.accountId = 'B'; connection = render();
 assert.equal(connection.keys.keyImport, null); assert.equal(connection.decryption.outcomes.length, 0);
 assert.equal(connection.keys.keyText, 'keep-editable-input');
+// Only status probes pause: hiding drops the timers and ignores in-flight display replies.
+const staleCapture = deferred(), staleSource = deferred();
+options.wizard = false;
+handlers.wechat_capture_status = () => staleCapture.promise;
+handlers.wechat_key_source_status = () => staleSource.promise;
+connection = render();
+assert.deepEqual([...timers.values()].map(x => x.interval).sort(), [1500, 3000]);
+options.presented = false;
+connection = render();
+assert.equal(timers.size, 0);
+staleCapture.resolve({ ...idle, stage: 'hidden-stale' });
+staleSource.resolve({ exists: true, modified_at: 999 });
+await flush(); connection = render();
+assert.notEqual(connection.capture.captureStatus.stage, 'hidden-stale');
+assert.equal(connection.keys.savedKeySource.exists, false);
+const beforeShow = calls.length;
+options.presented = true;
+handlers.wechat_capture_status = async () => ({ ...idle, stage: 'shown' });
+delete handlers.wechat_key_source_status;
+connection = render(); await flush(); connection = render();
+assert.deepEqual(calls.slice(beforeShow).map(x => x.command).sort(), ['wechat_capture_status', 'wechat_key_source_status']);
+assert.equal(connection.capture.captureStatus.stage, 'shown');
+assert.equal(timers.size, 2);
 for (const value of owner.hooks) value?.cleanup?.();
 assert.equal(timers.size, 0);
 console.log('WeChat connection ownership, probe ordering, polling, import, recovery, account and snapshot boundaries passed');

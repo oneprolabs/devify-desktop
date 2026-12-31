@@ -16,7 +16,9 @@ use chrono::{Local, TimeZone};
 use super::app_message::AppMessage;
 
 pub(crate) mod audit;
+mod backup_plan;
 pub(crate) mod pending;
+pub(crate) use backup_plan::BackupPlanReader;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionItem {
@@ -1668,6 +1670,7 @@ fn messages_inner(
     )
 }
 
+#[cfg(test)]
 pub fn upload_page(
     cache: &Path,
     username: &str,

@@ -79,11 +79,13 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 system-configuration = "0.7"
 mach2 = "0.4"
 block2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSLocale", "NSNotification", "NSOperation", "NSString", "block2"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSPanel", "NSScreen", "NSTextView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSLocale", "NSNotification", "NSOperation", "NSString", "NSTimer", "block2"] }
 
 # Local database decryption is CPU-bound (AES + HMAC per 4 KiB page). Optimizing only the
 # dependencies keeps debug builds usable without giving up debug info for this crate.

@@ -35,6 +35,8 @@ mod chat;
 use chat::access::{account_root, allowed_usernames, validate_account_id, whatsapp_allowed_usernames};
 use chat::LOCAL_READ_BUDGET;
 mod desktop_credentials;
+#[cfg(target_os = "macos")]
+mod desktop_lifecycle;
 mod diagnostics;
 mod devify_http;
 mod feedback;
@@ -218,6 +220,9 @@ fn begin_retry<'a>(state: &'a UploadState, id: &str) -> Result<RetryGuard<'a>, S
 }
 
 fn begin_account_upload<'a>(state: &'a UploadState, account: &str) -> Result<update_gate::UploadGuard<'a>, String> {
+    if app_exiting() {
+        return Err("应用正在退出。".into());
+    }
     state.syncing.begin_upload(account)
 }
 
@@ -432,6 +437,38 @@ fn upload_aborted(epoch: u64) -> bool {
 /// Ask every in-flight upload to stop at its next checkpoint.
 fn abort_in_flight_uploads() {
     UPLOAD_ABORT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+static APP_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn app_exiting() -> bool {
+    APP_EXITING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(target_os = "macos")]
+fn stop_app_runtime(app: &AppHandle) {
+    if APP_EXITING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    // Queued intents, archives and confirmed progress are already durable.
+    // Don't wait on uploads or change the user's persistent backup switch.
+    abort_in_flight_uploads();
+    TASK_WAKE.notify_waiters();
+    tauri::async_runtime::block_on(async {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(400),
+            mcp::runtime::stop_local_service(app),
+        )
+        .await;
+    });
+}
+
+#[tauri::command]
+fn main_window_presented(_app: AppHandle) -> bool {
+    #[cfg(target_os = "macos")]
+    return desktop_lifecycle::presented(&_app);
+    #[cfg(not(target_os = "macos"))]
+    true
 }
 
 async fn devify_access_token_async(app_data: &Path, base_url: &str) -> Result<String, DevifyTokenError> {
@@ -4190,6 +4227,16 @@ struct DevifyDeviceResult {
 /// the web console's 设备与设置 page.
 #[tauri::command]
 async fn devify_device_register(app: AppHandle) -> Result<DevifyDeviceResult, String> {
+    let _registration = DEVICE_REGISTRATION.lock().await;
+    register_device(app).await
+}
+
+static DEVICE_REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn register_device(app: AppHandle) -> Result<DevifyDeviceResult, String> {
+    if app_exiting() {
+        return Err("应用正在退出。".into());
+    }
     let mut result = devify_device_register_for(app.clone(), None).await?;
     let data = app_data(&app);
     let base = settings::load(&data)?.devify.resolved_base_url()?;
@@ -4199,6 +4246,30 @@ async fn devify_device_register(app: AppHandle) -> Result<DevifyDeviceResult, St
         summary_config::refresh_in_background(&app);
     }
     Ok(result)
+}
+
+#[cfg(target_os = "macos")]
+async fn background_device_heartbeat(app: AppHandle) {
+    let Ok(_registration) = DEVICE_REGISTRATION.try_lock() else {
+        return;
+    };
+    let data = app_data(&app);
+    let Ok(value) = settings::load(&data) else {
+        return;
+    };
+    if desktop_lifecycle::presented(&app)
+        || app_exiting()
+        || value.runtime.logout_pending
+        || desktop_credentials::load(&data, &value.devify.base_url).is_err()
+    {
+        return;
+    }
+    // Reuse the ordinary identity-checked heartbeat. Transport errors must not
+    // sign out the user, and revocation must not rely on a visible WebView.
+    if register_device(app.clone()).await.is_err() && !app_exiting() {
+        let _ = devify_auth_status(app.clone()).await;
+        reconcile_local_service(&app).await;
+    }
 }
 
 async fn establish_device_session(data: &Path, base: &str, result: &DevifyDeviceResult) -> Result<(desktop_credentials::Credentials, u64), String> {
@@ -5321,6 +5392,9 @@ async fn reconcile_owned_job(data: &Path, owner: &settings::UploadOwner, token: 
             task_runtime::wechat_repair::confirm(current, owner, index, &batch);
             if let Some(source) = current.runtime.sources.get_mut(&owner.account_id) {
                 if source.owner.as_ref().is_some_and(|old| config_runtime::same_principal(old, owner)) {
+                    if ingested_messages > 0 {
+                        source.last_backup_confirmed_at = Some(processed.updated_at.clone());
+                    }
                     task_runtime::note_confirmed_backup(source, &snapshot.id, ingested_messages);
                 }
             }
@@ -5446,6 +5520,9 @@ fn should_pause_sync_for_owner_change(manual: bool, continuation_only: bool) -> 
 #[tauri::command]
 async fn devify_sync_now(app: AppHandle, scope_confirmation: Option<String>) -> Result<ChatSyncSummary, String> {
     let _=scope_confirmation;
+    if app_exiting() {
+        return Err("应用正在退出。".into());
+    }
     let data=app_data(&app);let value=settings::load(&data)?;
     let owner=config_runtime::local_owner(&data,&value,&value.active_account_id)?;
     if !config_runtime::ready(&value,&owner) {return Err("请先完成连接设置；若已暂停，请在任务中继续备份。".into());}
@@ -5463,6 +5540,31 @@ struct AppSettingsView {
     #[serde(flatten)]
     settings: settings::AppSettings,
     system_ui_language: &'static str,
+}
+
+#[tauri::command]
+fn chat_display_switches(app: AppHandle) -> Result<serde_json::Value, String> {
+    let (wechat, whatsapp, interval) = task_store::chat_switches(&app_data(&app))?;
+    Ok(serde_json::json!({
+        "connectors": { "wechat_enabled": wechat, "whatsapp_enabled": whatsapp },
+        "chat": { "sync_interval_seconds": interval }
+    }))
+}
+
+#[tauri::command]
+fn chat_display_settings(app: AppHandle) -> Result<serde_json::Value, String> {
+    let data = app_data(&app);
+    if let Some(display) = task_store::chat_display(&data)? {
+        return Ok(display);
+    }
+    let state = settings::load_shared(&data)?;
+    let active = state.upload_queue.iter().any(|job| {
+        matches!(
+            job.status.as_str(),
+            "queued" | "running" | "processing" | "uploading"
+        )
+    });
+    Ok(settings::ReadPolicy::from_snapshot(state).chat_display(active))
 }
 
 #[tauri::command]
@@ -7270,31 +7372,42 @@ async fn wechat_upload_state(
         .map_err(|_| "本地记录正在读取，请稍后重试。".to_string())?;
     // The remaining work only reads the local database, so the sign-out lease is released
     // before a long list scan can hold it.
-    let cache = decrypt::cache_dir(&data, &account_id);
     tauri::async_runtime::spawn_blocking(move || {
         let _budget = budget;
-        let reader = (!whatsapp_source).then(|| query::UploadStateReader::new(&cache));
+        let wa_reader = match whatsapp_source
+            .then(|| whatsapp::BackupReader::open(&data))
+            .transpose()
+        {
+            Ok(reader) => reader,
+            Err(_) => return Vec::new(), // Leave the last confirmed badges in place.
+        };
+        let reader = (!whatsapp_source)
+            .then(|| query::UploadStateReader::new(&decrypt::cache_dir(&data, &account_id)));
         let mut states = Vec::new();
         for username in requested {
             // A conversation without a local readable message cannot say anything about new
             // records; leaving it out keeps the client's last known badge instead of guessing.
-            let position = if whatsapp_source {
-                whatsapp::latest_position(&data, &username)
+            let position = if let Some(reader) = &wa_reader {
+                reader.latest_position(&username)
             } else {
                 reader.as_ref().unwrap().latest_position(&username)
             };
             let Ok(Some((time, local_id))) = position else {
                 continue;
             };
-            let count_at = |time: i64| if whatsapp_source {
-                whatsapp::count_at_time(&data, &username, time)
-            } else {
-                reader.as_ref().unwrap().count_at_time(&username, time)
+            let count_at = |time: i64| {
+                if let Some(reader) = &wa_reader {
+                    reader.count_at_time(&username, time)
+                } else {
+                    reader.as_ref().unwrap().count_at_time(&username, time)
+                }
             };
-            let count_after = |time: i64, id: i64| if whatsapp_source {
-                whatsapp::count_after(&data, &username, time, id)
-            } else {
-                reader.as_ref().unwrap().count_after(&username, time, id)
+            let count_after = |time: i64, id: i64| {
+                if let Some(reader) = &wa_reader {
+                    reader.count_after(&username, time, id)
+                } else {
+                    reader.as_ref().unwrap().count_after(&username, time, id)
+                }
             };
             let (state, new_messages) = match coverage.get(&username).copied() {
                 Some(position) if count_at(time).ok().is_some_and(|count| position.covers_boundary((time, local_id), count)) => ("synced", 0),
@@ -7395,6 +7508,10 @@ pub fn run() {
                 }
             }
             app.manage(mcp_state);
+            #[cfg(target_os = "macos")]
+            if let Err(error) = desktop_lifecycle::setup(app) {
+                eprintln!("Unable to initialize the AIMyChats status item: {error}");
+            }
             let reconcile_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 // The port starts only after a signed-in account with a bridge capability is
@@ -7410,7 +7527,18 @@ pub fn run() {
             // database/voice batch. This monitor never plans or sends an archive.
             let status_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                loop {
+                #[cfg(target_os = "macos")]
+                let mut last_heartbeat = Instant::now();
+                while !app_exiting() {
+                    #[cfg(target_os = "macos")]
+                    if !desktop_lifecycle::presented(&status_handle)
+                        && last_heartbeat.elapsed() >= Duration::from_secs(120)
+                    {
+                        last_heartbeat = Instant::now();
+                        tauri::async_runtime::spawn(background_device_heartbeat(
+                            status_handle.clone(),
+                        ));
+                    }
                     task_runtime::reconcile_current_jobs(&status_handle).await;
                     let _=flush_config_outbox(&status_handle).await;
                     emit_task_runtime(&status_handle);
@@ -7431,12 +7559,22 @@ pub fn run() {
                 let mut wake_pending = Vec::new();
                 let mut skips = diagnostics::wechat_backup::Skips::default();
                 let mut activity = HashMap::new();
-                loop {
+                let mut maintenance_due = Instant::now();
+                while !app_exiting() {
                     summary_jobs::tick(&sync_handle).await;
+                    if app_exiting() {
+                        break;
+                    }
                     let delay = task_runtime::backup_tick(&sync_handle, &mut wake_pending, &mut skips, &mut activity).await;
-                    emit_task_runtime(&sync_handle);
                     let idle=sync_handle.state::<UploadState>().syncing.uploading_accounts().is_ok_and(|v|v.is_empty());
-                    if idle {let data=app_data(&sync_handle);let _=tauri::async_runtime::spawn_blocking(move||task_store::idle_maintenance(&data)).await;}
+                    if idle && Instant::now() >= maintenance_due && !app_exiting() {
+                        maintenance_due = Instant::now() + Duration::from_secs(60);
+                        let data = app_data(&sync_handle);
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            task_store::idle_maintenance(&data)
+                        })
+                        .await;
+                    }
                     reconcile_local_service(&sync_handle).await;
                     // Wake at the next database retry. The cap stays at 30 seconds so a daily
                     // schedule is still checked within a minute.
@@ -7446,6 +7584,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            main_window_presented,
             feedback::feedback_draft_get,
             feedback::feedback_draft_save,
             feedback::feedback_draft_discard,
@@ -7526,6 +7665,8 @@ pub fn run() {
             runtime_commands::task_runtime_pause,
             runtime_commands::task_runtime_status,
             app_settings_get,
+            chat_display_switches,
+            chat_display_settings,
             app_settings_save,
             network_connection::network_connection_get,
             network_connection::network_connection_check,
@@ -7599,8 +7740,12 @@ pub fn run() {
             commands::summary_history::summary_history_add,
             commands::summary_history::summary_history_delete
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Tauri application")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            desktop_lifecycle::on_event(_app, _event);
+        });
 }
 
 #[cfg(test)]

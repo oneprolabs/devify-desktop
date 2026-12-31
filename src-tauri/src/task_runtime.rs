@@ -1,6 +1,8 @@
 //! The single coordinator for durable automatic backups.
 use super::*;
-use diagnostics::wechat_backup::{Check, Retry, Skip, Skips, Stage, StateWrite, Trigger, UploadOutcome};
+use diagnostics::wechat_backup::{
+    Check, PhaseTimer, Retry, Skip, Skips, Stage, StateWrite, Trigger, UploadOutcome,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -102,6 +104,10 @@ pub(super) async fn reconcile_current_jobs(app: &AppHandle) {
         .collect();
     accounts.sort();
     accounts.dedup();
+    if accounts.is_empty() {
+        runtime_commands::publish_task_runtime(app, &data, &s);
+        return;
+    }
     // Rotate a bounded account window so additional sources cannot starve.
     static ROUND: AtomicUsize = AtomicUsize::new(0);
     let count = accounts.len();
@@ -138,6 +144,8 @@ pub(super) async fn reconcile_current_jobs(app: &AppHandle) {
         )
         .await;
     }
+    // Remote reconciliation may have changed durable jobs during the awaits.
+    emit_task_runtime(app);
 }
 
 /// End the current wait and run the same authenticated check again.
@@ -275,11 +283,12 @@ pub(super) async fn task_runtime_retry(app: AppHandle, job_id: String) -> Result
     Ok(())
 }
 
-async fn recover_due_wechat_accounts(app: &AppHandle, skips: &mut Skips) {
+async fn recover_due_wechat_accounts(
+    app: &AppHandle,
+    skips: &mut Skips,
+    value: &settings::AppSettings,
+) {
     let data = app_data(app);
-    let Ok(value) = settings::load(&data) else {
-        return;
-    };
     let accounts: Vec<_> = value
         .runtime
         .sources
@@ -287,8 +296,8 @@ async fn recover_due_wechat_accounts(app: &AppHandle, skips: &mut Skips) {
         .filter(|(account, source)| {
             !whatsapp::is_account(account)
                 && source.wechat_key_failure.is_some()
-                && config_runtime::local_owner(&data, &value, account)
-                    .is_ok_and(|owner| config_runtime::database_check_allowed(&value, &owner))
+                && config_runtime::local_owner(&data, value, account)
+                    .is_ok_and(|owner| config_runtime::database_check_allowed(value, &owner))
         })
         .map(|(account, _)| account.clone())
         .collect();
@@ -398,15 +407,30 @@ pub(super) async fn backup_tick(
     skips: &mut Skips,
     activity: &mut HashMap<String, activity::Activity>,
 ) -> std::time::Duration {
-    recover_due_wechat_accounts(app, skips).await;
     let data = app_data(app);
-    let Ok(value) = settings::load_shared(&data) else {
+    let Ok(mut value) = settings::load_shared(&data) else {
         return std::time::Duration::from_secs(30);
     };
+    // Reuse this tick's snapshot for synchronous eligibility checks. Recovery and
+    // actual runs can change settings, so refresh after each of those awaits.
+    if value
+        .runtime
+        .sources
+        .values()
+        .any(|s| s.wechat_key_failure.is_some())
+    {
+        recover_due_wechat_accounts(app, skips, &value).await;
+        let Ok(updated) = settings::load_shared(&data) else {
+            return std::time::Duration::from_secs(30);
+        };
+        value = updated;
+    }
     let woke = backup_wake::take();
     skips.retain_sources(&value.runtime.sources);
     let enabled = config_runtime::backup_enabled(&value);
     if !enabled || value.backup.mode == "manual" {
+        #[cfg(target_os = "macos")]
+        crate::desktop_lifecycle::set_network_wait(app, false);
         wake_pending.clear();
         activity.clear();
         let reason = if enabled {
@@ -417,6 +441,7 @@ pub(super) async fn backup_tick(
         for account in value.runtime.sources.keys() {
             skips.record(&data, account, reason, None);
         }
+        runtime_commands::publish_task_runtime(app, &data, &value);
         return scheduler_delay(&value.runtime.sources, Utc::now());
     }
     let accounts: Vec<_> = value.runtime.sources.keys().cloned().collect();
@@ -440,10 +465,13 @@ pub(super) async fn backup_tick(
     // Only shorten the next pass after a successful page. Re-enter via the
     // normal coordinator so live sync, pause, network and ownership gates win.
     let mut audit_delay = std::time::Duration::from_secs(30);
+    let mut wifi_allowed = None;
+    #[cfg(target_os = "macos")]
+    let mut network_wait = false;
     for account in accounts {
-        let Ok(value) = settings::load_shared(&data) else {
-            return std::time::Duration::from_secs(30);
-        };
+        if app_exiting() {
+            break;
+        }
         let Ok(owner) = config_runtime::local_owner(&data, &value, &account) else {
             skips.record(&data, &account, Skip::SourceNotReady, None);
             continue;
@@ -469,11 +497,30 @@ pub(super) async fn backup_tick(
             skips.record(&data, &account, Skip::Backoff, Some(source));
             continue;
         }
+        let wake_scan = wake_pending
+            .iter_mut()
+            .find_map(|(pending, scan)| (*pending == owner).then_some(scan));
+        let wake_due = wake_scan
+            .as_ref()
+            .is_some_and(|scan| scan.is_due(Instant::now()));
+        let now = Local::now();
+        let extra_work = backup::automatic_allowed_now(&value.backup, now) && priority.pending();
+        // A not-due account doesn't need networksetup/ifconfig probes.
         let skip = if !value.sync.enabled {
             Some(Skip::Disabled)
         } else if value.backup.mode == "manual" {
             Some(Skip::ManualMode)
-        } else if !network::allow_upload(value.backup.wifi_only) {
+        } else if let Some(reason) = source_skip(&value, &owner, now, wake_due)
+            .filter(|reason| !matches!(reason, Skip::NotDue) || !extra_work)
+        {
+            Some(reason)
+        } else if value.backup.wifi_only
+            && !*wifi_allowed.get_or_insert_with(|| network::allow_upload(true))
+        {
+            #[cfg(target_os = "macos")]
+            {
+                network_wait = true;
+            }
             Some(Skip::Network)
         } else if entitlements::require(&data, &value.devify.base_url, capabilities::INGEST_AUTO)
             .is_err()
@@ -483,19 +530,6 @@ pub(super) async fn backup_tick(
             None
         };
         if let Some(reason) = skip {
-            skips.record(&data, &account, reason, Some(source));
-            continue;
-        }
-        let wake_scan = wake_pending
-            .iter_mut()
-            .find_map(|(pending, scan)| (*pending == owner).then_some(scan));
-        let wake_due = wake_scan
-            .as_ref()
-            .is_some_and(|scan| scan.is_due(Instant::now()));
-        let now = Local::now();
-        let extra_work = backup::automatic_allowed_now(&value.backup, now) && priority.pending();
-        if let Some(reason) = source_skip(&value, &owner, now, wake_due)
-            .filter(|reason| !matches!(reason, Skip::NotDue) || !extra_work) {
             skips.record(&data, &account, reason, Some(source));
             continue;
         }
@@ -527,11 +561,15 @@ pub(super) async fn backup_tick(
                 &result, (!whatsapp::is_account(&account)).then_some(check),
             );
         }
+        let Ok(updated) = settings::load_shared(&data) else {
+            return std::time::Duration::from_secs(30);
+        };
+        value = updated;
     }
-    emit_task_runtime(app);
-    settings::load_shared(&data)
-        .map(|value| scheduler_delay(&value.runtime.sources, Utc::now()).min(audit_delay))
-        .unwrap_or(std::time::Duration::from_secs(30))
+    #[cfg(target_os = "macos")]
+    crate::desktop_lifecycle::set_network_wait(app, network_wait);
+    runtime_commands::publish_task_runtime(app, &data, &value);
+    scheduler_delay(&value.runtime.sources, Utc::now()).min(audit_delay)
 }
 
 /// Check the local schedule before network identity verification or the activity
@@ -762,6 +800,7 @@ async fn run_source_tick(
     audit_delay: &mut std::time::Duration,
     activity: &mut activity::Activity,
 ) -> Result<(), SourceTickError> {
+    let preflight = PhaseTimer::start();
     let data = app_data(app);
     let account = &expected.account_id;
     if whatsapp::is_account(account) && whatsapp::account().is_none_or(|a| a.id != *account) {
@@ -780,11 +819,16 @@ async fn run_source_tick(
         return Ok(());
     }
     if value.sync.owners.get(account) != Some(&owner) {
-        value = std::sync::Arc::new(settings::update(&data, |s| {
+        if let Some(updated) = settings::update_if(&data, |s| {
             validate_owner_state(s, &owner, &token)?;
+            if s.sync.owners.get(account) == Some(&owner) {
+                return Ok(false);
+            }
             s.sync.activate_owner(&owner);
-            Ok(())
-        })?);
+            Ok(true)
+        })? {
+            value = std::sync::Arc::new(updated);
+        }
     }
     let pending: Vec<_> = value
         .upload_queue
@@ -970,6 +1014,9 @@ async fn run_source_tick(
     let mut index_read = None;
     let mut inventory = None;
     let whatsapp_source = whatsapp::is_account(account);
+    if !whatsapp_source {
+        check.phase_costs.insert("preflight", preflight.finish());
+    }
     let probe = activity.probe_due(now) || start_wake;
     let mut stamp = if probe && whatsapp_source { whatsapp::backup_stamp().ok() } else { None };
     // Use the same coalesced, guarded snapshot refresh as the existing scheduler
@@ -978,6 +1025,7 @@ async fn run_source_tick(
         let _lease = RecoveryLease::begin(account).ok_or(SourceTickError::RecoveryBusy)?;
         let request = recovery_request_token(account);
         let checked = |issue| SourceTickError::WechatCheck { issue, input: None, request };
+        let discovery = PhaseTimer::start();
         let scan = discover::scan();
         check.capture_discovery(&scan, account);
         let mut local = scan
@@ -1007,6 +1055,8 @@ async fn run_source_tick(
         }
         let (store, status) = keys::load_with_status(&keys::store_path(&data));
         check.key_store = Some(status);
+        check.phase_costs.insert("discovery", discovery.finish());
+        let refresh = PhaseTimer::start();
         let app = app.clone();
         let copy = data.clone();
         let outcomes = tauri::async_runtime::spawn_blocking(move || {
@@ -1028,6 +1078,7 @@ async fn run_source_tick(
         .map_err(checked)?;
         index_read = include_attachments.then_some(index);
         stamp = Some(decrypt::snapshot_revision(&outcomes));
+        check.phase_costs.insert("local_refresh", refresh.finish());
     }
     if probe {
         if stamp.is_none() || stamp != activity.stamp {
@@ -1071,7 +1122,6 @@ async fn run_source_tick(
     let selected: Vec<_> = if use_live { live } else { (0..scan_count)
         .map(|i| scan_names[(start + i) % scan_names.len()].clone())
         .collect() };
-    let value = std::sync::Arc::new(value);
     let source = &value.runtime.sources[account];
     check.stage = Some(Stage::Planning);
     check.checkpoint_present = Some(
@@ -1082,6 +1132,7 @@ async fn run_source_tick(
                 .get(account)
                 .is_some_and(|cursors| selected.iter().any(|name| cursors.contains_key(name))),
     );
+    let planning = PhaseTimer::start();
     let mut job = if selected.is_empty() { None } else {
         let snapshot = value.clone();
         let owner_copy = owner.clone();
@@ -1098,6 +1149,9 @@ async fn run_source_tick(
                 BatchPlanError::Plan(error) => scan_error(error),
             })?
     };
+    if !whatsapp_source {
+        check.phase_costs.insert("planning", planning.finish());
+    }
     if upload_aborted(epoch) {
         check.stage = Some(Stage::Cancelled);
         return Ok(());
@@ -1107,6 +1161,7 @@ async fn run_source_tick(
         j.message = "等待后台备份".into();
     }
     check.stage = Some(Stage::CommitPlan);
+    let commit = PhaseTimer::start();
     let persisted = settings::update(&data, |s| {
         if !config_runtime::ready(s, &owner)
             || desktop_credentials::load(&data, &owner.base_url)?.access != token
@@ -1175,6 +1230,9 @@ async fn run_source_tick(
         }
         Ok(())
     })?;
+    if !whatsapp::is_account(account) {
+        check.phase_costs.insert("commit_plan", commit.finish());
+    }
     // Failure to save a disposable hint repeats the probe after restart, but can
     // never undo the committed task or count a message as uploaded.
     let _ = activity.remember_empty(&data, &owner, &value, &selected, job.as_ref());
@@ -1264,18 +1322,24 @@ fn plan_automatic_batch_with_budget(
     names: &[String],
     message_budget: usize,
 ) -> Result<Option<settings::UploadJob>, BatchPlanError> {
-    let cache = decrypt::cache_dir(data, &owner.account_id);
     let wa = whatsapp::is_account(&owner.account_id);
+    let wa_reader = wa.then(|| whatsapp::BackupReader::open(data)).transpose()?;
+    let reader = (!wa)
+        .then(|| query::BackupPlanReader::open(&decrypt::cache_dir(data, &owner.account_id)))
+        .transpose()
+        .map_err(BatchPlanError::CacheRead)?;
     let mut selection = BTreeMap::new();
     let mut chunks = BTreeMap::new();
     let per_chat = message_budget / names.len().max(1);
     for name in names {
-        // Session lists may outlive a deleted local transcript. It has nothing
-        // to upload, but must not prevent the other selected chats from backing up.
-        // The presence probe still propagates unreadable/corrupt database errors.
-        if !wa && !query::chat_present(&cache, name).map_err(BatchPlanError::CacheRead)? {
-            continue;
-        }
+        let latest_whatsapp = if let Some(reader) = &wa_reader {
+            let Some(latest) = reader.latest_position(name)? else {
+                continue;
+            };
+            Some(latest)
+        } else {
+            None
+        };
         let cursor = value
             .sync
             .cursors
@@ -1295,57 +1359,68 @@ fn plan_automatic_batch_with_budget(
         let window = crate::chat::backup_checks::Window::new(cursor, progress, range);
         let position = window.position;
         let since = window.since(Utc::now().timestamp());
-        let latest = if wa {
-            whatsapp::latest_position(data, name)?
-        } else {
-            query::latest_position(&cache, name).map_err(BatchPlanError::CacheRead)?
-        };
-        let Some((latest_time, latest_id)) = latest else {
-            continue;
-        };
-        let mut baseline = progress
-            .map(|p| p.baseline)
-            .unwrap_or(settings::SyncCursor {
-                time: latest_time,
-                local_id: latest_id,
-                boundary_count: None,
-            });
-        if cursor.is_none() && baseline.boundary_count.is_none() {
-            baseline.boundary_count = Some(if wa {
-                whatsapp::count_at_time(data, name, baseline.time)?
-            } else {
-                query::count_at_time(&cache, name, baseline.time)
-                    .map_err(BatchPlanError::CacheRead)?
-            });
-        }
-        let until = if cursor.is_none() {
-            Some(
-                window.until.unwrap_or(baseline.time.saturating_add(1)),
-            )
-        } else {
+        let baseline = if cursor.is_some() {
             None
+        } else {
+            let mut baseline = match progress {
+                Some(progress) => progress.baseline,
+                None => {
+                    let latest = if let Some(reader) = &reader {
+                        reader
+                            .latest_position(name)
+                            .map_err(BatchPlanError::CacheRead)?
+                    } else {
+                        latest_whatsapp
+                    };
+                    let Some((time, local_id)) = latest else {
+                        continue;
+                    };
+                    settings::SyncCursor {
+                        time,
+                        local_id,
+                        boundary_count: None,
+                    }
+                }
+            };
+            if baseline.boundary_count.is_none() {
+                baseline.boundary_count = Some(if let Some(reader) = &reader {
+                    reader
+                        .count_at_time(name, baseline.time)
+                        .map_err(BatchPlanError::CacheRead)?
+                } else {
+                    wa_reader
+                        .as_ref()
+                        .unwrap()
+                        .count_at_time(name, baseline.time)?
+                });
+            }
+            Some(baseline)
         };
+        let until =
+            baseline.map(|baseline| window.until.unwrap_or(baseline.time.saturating_add(1)));
         // Read a bounded oldest-first page; do not build a full-history inventory.
-        let after = None;
         let read_limit =
             (per_chat + position.and_then(|p| p.boundary_count).unwrap_or(0) + 1).min(1001);
-        let rows = if wa {
-            whatsapp::upload_page(data, name, since, until, after, read_limit)?
-        } else {
-            query::upload_page(&cache, name, since, until, after, read_limit)
+        let refs = if let Some(reader) = &reader {
+            reader
+                .page(name, since, until, read_limit)
                 .map_err(BatchPlanError::CacheRead)?
+        } else {
+            wa_reader
+                .as_ref()
+                .unwrap()
+                .upload_page(name, since, until, read_limit)?
+                .into_iter()
+                .map(|m| settings::MessageRef {
+                    time: m.time,
+                    local_id: m.local_id,
+                    source_shard: m.source_shard,
+                })
+                .collect()
         };
-        if rows.is_empty() {
+        if refs.is_empty() {
             continue;
         }
-        let refs: Vec<_> = rows
-            .iter()
-            .map(|m| settings::MessageRef {
-                time: m.time,
-                local_id: m.local_id,
-                source_shard: m.source_shard.clone(),
-            })
-            .collect();
         let plan = plan_sync_batch(&refs, position, per_chat)?;
         if plan.messages.is_empty() {
             continue;
@@ -1364,9 +1439,9 @@ fn plan_automatic_batch_with_budget(
             settings::InitialChunk {
                 since,
                 until,
-                baseline: if cursor.is_none() { baseline } else { pos },
+                baseline: baseline.unwrap_or(pos),
                 position: pos,
-                final_chunk: !plan.has_more && rows.len() < read_limit,
+                final_chunk: !plan.has_more && refs.len() < read_limit,
                 space_id: owner.space_id.clone(),
                 base_url: owner.base_url.clone(),
             },

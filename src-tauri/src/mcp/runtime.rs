@@ -80,10 +80,16 @@ fn local_service_idle_reason(data: &Path) -> String {
 /// settings changes and on the periodic tick, so the port tracks state instead of the app's
 /// lifetime.
 pub(crate) async fn reconcile_local_service(app: &AppHandle) {
+    if crate::app_exiting() {
+        return;
+    }
     let state = app.state::<McpState>();
     let data = app_data(app);
     let allowed = mcp::bridge_listen_allowed(&data);
     let mut slot = state.task.lock().await;
+    if crate::app_exiting() {
+        return;
+    }
 
     if allowed {
         if slot.is_some() {
@@ -152,6 +158,28 @@ pub(crate) async fn reconcile_local_service(app: &AppHandle) {
             status.running = false;
             status.error = None;
             status.reason = Some(local_service_idle_reason(&data));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn stop_local_service(app: &AppHandle) {
+    let Some(state) = app.try_state::<McpState>() else {
+        return;
+    };
+    let running = state.task.lock().await.take();
+    if let Some(RunningService {
+        shutdown,
+        mut handle,
+    }) = running
+    {
+        let _ = shutdown.send(());
+        // An attached SSE client may hold graceful shutdown open.
+        if tokio::time::timeout(Duration::from_millis(200), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
         }
     }
 }
